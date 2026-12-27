@@ -1,9 +1,7 @@
 velors start video credits
 
-Desktop wallpaper: "Aurora Curtains Over a Quiet Fjord" by Jonatan Pie on Unsplash.
-https://unsplash.com/photos/e2MnKlEFcTg
-
-Interface icons: Lucide Icons, ISC License.
-https://lucide.dev
-
+Paper texture: "Layer Texture 2, Paper" by Feodora Umarov, Wikimedia Commons (CC BY).
+Crumpled paper texture: Wikimedia Commons (CC BY).
+Interface icons: Lucide Icons, ISC License. https://lucide.dev
 Fonts: Space Grotesk and JetBrains Mono, SIL Open Font License 1.1.
+Console log: recorded from a real velors run.
