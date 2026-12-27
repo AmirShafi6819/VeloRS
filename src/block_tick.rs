@@ -1170,6 +1170,216 @@ pub trait BlockWorld {
     {
         None
     }
+    /// Plugin gate (lane 17, block.spread): synchronous
+    /// before-event at a spread write (grass/mycelium/
+    /// mushroom/vine/fire). `None` = cancelled, no write;
+    /// `Some(name)` = write that block (mutation honoured,
+    /// coordinator validates the name). Default allows the
+    /// vanilla write unchanged, so non-plugin worlds and
+    /// tests keep exact vanilla behaviour.
+    fn gate_block_spread(&mut self, _dim: i32,
+        _source_pos: Pos, _source: &str, _pos: Pos,
+        new_block: &str) -> Option<String>
+    {
+        Some(new_block.to_string())
+    }
+    /// Plugin after-event for an applied spread write.
+    fn after_block_spread(&mut self, _dim: i32,
+        _source_pos: Pos, _source: &str, _pos: Pos,
+        _new_block: &str) {}
+    /// Plugin gate (lane 17, block.burn): fire is about to
+    /// destroy the flammable block at `pos` (checkBurnOut,
+    /// replaced by fire or air; TNT primes only when this
+    /// allows). False = cancelled, block survives.
+    fn gate_block_burn(&mut self, _dim: i32, _pos: Pos,
+        _block: &str) -> bool { true }
+    /// Plugin after-event for a block fire destroyed.
+    fn after_block_burn(&mut self, _dim: i32, _pos: Pos,
+        _block: &str) {}
+    /// Plugin gate (lane 20, block.fluid_flow): synchronous
+    /// before-event at a vanilla water/lava flow write --
+    /// flow down, sideways spread, and the solid a flow
+    /// into the opposite fluid forms (stone/obsidian/
+    /// cobblestone). `from` is the flowing cell, `to` the
+    /// cell flowed into, `new_block` what vanilla would
+    /// write there (for a side contact that converts the
+    /// flowing lava cell itself the write lands on `from`,
+    /// the event still reports the flow `from` -> `to`).
+    /// `None` = cancelled, no write and no wash-away
+    /// drops; `Some(view)` = write that view (mutation
+    /// honoured, coordinator validates the name). Default
+    /// allows the vanilla write unchanged, so non-plugin
+    /// worlds and tests keep exact vanilla behaviour.
+    /// Level recompute/recede/source-forming of a fluid's
+    /// own cell, nether evaporation and own-cell
+    /// interaction (basalt etc.) are not flow into
+    /// another cell and never reach this gate.
+    fn gate_fluid_flow(&mut self, _dim: i32, _from: Pos,
+        _to: Pos, new_block: &BlockView) -> Option<BlockView>
+    {
+        Some(new_block.clone())
+    }
+    /// Plugin after-event for an applied fluid-flow write
+    /// (`block` = final written name).
+    fn after_fluid_flow(&mut self, _dim: i32, _from: Pos,
+        _to: Pos, _block: &str) {}
+    /// Plugin gate (lane 22, block.sponge_absorb):
+    /// synchronous before-event at a vanilla dry-sponge
+    /// absorption (BFS depth 6, at most 64 cells, owned
+    /// by `velors_world::level::bedrock_sponge_absorb`).
+    /// `blocks` is the planned absorb list in walk order
+    /// (water / kelp / seagrass / waterlogged cells).
+    /// `None` = cancelled: no cell drained, sponge stays
+    /// dry, no absorb sound. `Some(kept)` = absorb only
+    /// those cells (mutation honoured; the coordinator
+    /// intersects with the plan, so invented cells are
+    /// dropped and cells removed from the list keep
+    /// their water); an empty kept list absorbs nothing
+    /// and the sponge stays dry. Default allows the
+    /// full vanilla plan, so non-plugin worlds and
+    /// tests keep exact vanilla behaviour.
+    fn gate_sponge_absorb(&mut self, _dim: i32, _pos: Pos,
+        blocks: &[Pos]) -> Option<Vec<Pos>>
+    {
+        Some(blocks.to_vec())
+    }
+    /// Plugin after-event for an applied absorption
+    /// (`blocks` = cells actually drained, with the
+    /// block name each held before draining).
+    fn after_sponge_absorb(&mut self, _dim: i32, _pos: Pos,
+        _blocks: &[(Pos, String)]) {}
+    /// Plugin gate (lane 23, block.sculk_bloom):
+    /// synchronous before-event when a sculk catalyst is
+    /// about to absorb a death's XP as charge and bloom.
+    /// `charge` is the XP offered; `None` = cancelled (no
+    /// charge, no bloom, no spread -- the coordinator
+    /// drops the XP orbs normally, exactly as if no
+    /// catalyst were in range); `Some(c)` = absorb `c`
+    /// charge instead (mutation honoured, clamped >= 0
+    /// by the engine; 0 = XP absorbed, no bloom/spread).
+    /// Default allows the vanilla charge unchanged, so
+    /// non-plugin worlds and tests keep exact vanilla
+    /// behaviour.
+    fn gate_sculk_bloom(&mut self, _dim: i32, _pos: Pos,
+        charge: i32) -> Option<i32>
+    {
+        Some(charge)
+    }
+    /// Plugin after-event for an applied bloom
+    /// (`charge` = final absorbed charge).
+    fn after_sculk_bloom(&mut self, _dim: i32, _pos: Pos,
+        _charge: i32) {}
+}
+
+
+/// Lane 23 native sculk spread: behaviour of a cell
+/// (`SculkBehaviour` dispatch: sculk / vein / default).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SculkBehaviour { Default, Sculk, Vein }
+
+#[derive(Clone, Copy)]
+enum SculkSpread { SamePosition, SamePlane, WrapAround }
+const SCULK_ALL_SPREADS: [SculkSpread; 3] = [
+    SculkSpread::SamePosition, SculkSpread::SamePlane,
+    SculkSpread::WrapAround,
+];
+
+fn sculk_behaviour_of(short: &str) -> SculkBehaviour {
+    match short {
+        "sculk" => SculkBehaviour::Sculk,
+        "sculk_vein" => SculkBehaviour::Vein,
+        _ => SculkBehaviour::Default,
+    }
+}
+
+/// Direction index 0..6 = Down, Up, North, South, West,
+/// East (vendored `Direction::ALL` order; opposite is
+/// `i ^ 1`, axis is `i / 2`, vein bit is `1 << i` --
+/// the Bedrock `multi_face_direction_bits` mask).
+fn sculk_rel(pos: Pos, dir: usize) -> Pos {
+    let n = [[0,-1,0],[0,1,0],[0,0,-1],[0,0,1],[-1,0,0],[1,0,0]][dir];
+    (pos.0 + n[0], pos.1 + n[1], pos.2 + n[2])
+}
+
+fn vein_bits(view: &BlockView) -> i64 {
+    if view.short() == "sculk_vein" {
+        view.int("multi_face_direction_bits", 0) & 0x3f
+    } else {
+        0
+    }
+}
+
+/// `MultifaceBlock.canAttachTo` Bedrock read: a solid
+/// block face (partial-face limit named on
+/// `process_catalyst_spread_native`).
+fn sculk_can_attach(view: &BlockView) -> bool {
+    is_solid_name(view.short())
+}
+
+fn sculk_valid_for_placement(
+    world: &dyn BlockWorld, dim: i32, old: &BlockView,
+    pos: Pos, face: usize,
+) -> bool {
+    if vein_bits(old) & (1 << face) != 0 {
+        return false;
+    }
+    sculk_can_attach(&world.block(dim, sculk_rel(pos, face)))
+}
+
+fn sculk_state_for_placement(
+    world: &dyn BlockWorld, dim: i32, old: &BlockView,
+    pos: Pos, face: usize,
+) -> Option<BlockView> {
+    if !sculk_valid_for_placement(world, dim, old, pos, face) {
+        return None;
+    }
+    let bits = vein_bits(old) | (1 << face);
+    Some(BlockView::new("minecraft:sculk_vein")
+        .with_int("multi_face_direction_bits", bits))
+}
+
+/// `#minecraft:sculk_replaceable`: the 24-name palette
+/// subset `features.rs` binds, plus Bedrock aliases
+/// (`dirt_with_roots`, `snow`).
+fn sculk_replaceable(short: &str) -> bool {
+    matches!(short,
+        "stone" | "granite" | "diorite" | "andesite"
+        | "tuff" | "deepslate" | "dirt" | "grass_block"
+        | "podzol" | "coarse_dirt" | "mycelium"
+        | "rooted_dirt" | "dirt_with_roots" | "moss_block"
+        | "pale_moss_block" | "mud" | "muddy_mangrove_roots"
+        | "clay" | "gravel" | "sand" | "red_sand"
+        | "snow_block" | "snow" | "powder_snow" | "calcite"
+        | "dripstone_block")
+}
+
+fn sculk_unobstructed_move(
+    world: &dyn BlockWorld, dim: i32, from: Pos, to: Pos,
+) -> bool {
+    let manhattan = (from.0 - to.0).abs()
+        + (from.1 - to.1).abs() + (from.2 - to.2).abs();
+    if manhattan == 1 {
+        return true;
+    }
+    let delta = [to.0 - from.0, to.1 - from.1, to.2 - from.2];
+    // Direction indices toward `to` per axis.
+    let dir = [
+        if delta[0] < 0 { 4 } else { 5 },
+        if delta[1] < 0 { 0 } else { 1 },
+        if delta[2] < 0 { 2 } else { 3 },
+    ];
+    let (a, c) = if delta[0] == 0 {
+        (dir[1], dir[2])
+    } else if delta[1] == 0 {
+        (dir[0], dir[2])
+    } else {
+        (dir[0], dir[1])
+    };
+    let free = |d: usize| {
+        !is_solid_name(
+            world.block(dim, sculk_rel(from, d)).short())
+    };
+    free(a) || free(c)
 }
 
 /// Leaf block by Bedrock name. Every registry leaf ends
@@ -1178,6 +1388,59 @@ pub trait BlockWorld {
 /// miss -- it then never decays and reads fire-inert/opaque.
 pub fn is_leaves(short: &str) -> bool {
     short.ends_with("_leaves") || short == "azalea_leaves_flowered"
+}
+
+/// Vanilla `#prevents_nearby_leaf_decay` (the logs tag):
+/// every log/wood (incl. stripped), crimson/warped stem and
+/// hyphae (incl. stripped) and mushroom stem. A bare
+/// `_stem` suffix test also claimed melon/pumpkin stems
+/// (and their attached forms), which do NOT support
+/// leaves in vanilla -- a leaf beside only a melon stem
+/// must still decay.
+pub fn prevents_leaf_decay(short: &str) -> bool {
+    short.ends_with("_log")
+        || short.ends_with("_wood")
+        || short.ends_with("_hyphae")
+        || matches!(short,
+            "crimson_stem" | "warped_stem"
+            | "stripped_crimson_stem" | "stripped_warped_stem"
+            | "mushroom_stem")
+}
+
+/// Vanilla leaf `distance` (1..=7) of the leaf at `pos`:
+/// 1 beside a supporting log, one more per leaf step away
+/// (BFS through leaves only -- a log behind stone/air does
+/// not count, and persistent leaves still conduct distance
+/// even though they never decay themselves), capped at 7.
+/// Distance 7 = unsupported = decays on its tick.
+pub fn leaf_decay_distance(
+    world: &dyn BlockWorld, dim: i32, pos: Pos,
+) -> i32 {
+    let mut seen: HashSet<Pos> = HashSet::new();
+    let mut queue: VecDeque<(Pos, i32)> = VecDeque::new();
+    seen.insert(pos);
+    queue.push_back((pos, 0));
+    while let Some((p, dist)) = queue.pop_front() {
+        // Expanding a node 6 steps out could only prove
+        // distance 7, which is the decay verdict already.
+        if dist >= 6 { continue; }
+        for d in DIRS6 {
+            let n = add(p, d);
+            if !seen.insert(n) { continue; }
+            // Borrow the short name from the owned view
+            // instead of allocating a String per BFS
+            // neighbour; only suffix tests follow.
+            let nview = world.block(dim, n);
+            let bs = nview.short();
+            if prevents_leaf_decay(bs) {
+                return dist + 1;
+            }
+            if is_leaves(bs) {
+                queue.push_back((n, dist + 1));
+            }
+        }
+    }
+    7
 }
 
 /// Level of a canonical Bedrock `light_block_0..=15` name.
@@ -1347,8 +1610,25 @@ impl Rng {
 /// Side effects for the coordinator, in emission order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    /// Spawn item entities (support pop, leaf decay, fire burn).
+    /// Spawn item entities (support pop, fire burn).
     Drop { dim: i32, pos: Pos, item: String, count: i32 },
+    /// Lane19 block.leaves_decay: a non-persistent leaf at
+    /// distance 7 from any log is ready to decay. The engine
+    /// does NOT clear the cell or spawn `drops` itself: the
+    /// coordinator gates `block.leaves_decay` before (cancel
+    /// = leaf stays, no drops), may rewrite `drops`, then
+    /// clears the cell, notifies neighbours, spawns the
+    /// final drops and fires after. `block` is the full
+    /// `minecraft:*_leaves` name re-checked live by the
+    /// coordinator (the cell may have changed since the
+    /// engine sampled it). Drops are the already-rolled
+    /// vanilla decay loot (sapling/apple/stick chances).
+    LeavesDecay {
+        dim: i32,
+        pos: Pos,
+        block: String,
+        drops: Vec<(String, i32)>,
+    },
     /// Replace the (already cleared) cell with a falling-block entity.
     SpawnFalling { dim: i32, pos: Pos, block: String },
     /// Grow a tree/mushroom at a sapling (coordinator runs worldgen;
@@ -2417,10 +2697,12 @@ impl BlockTickEngine {
     /// `Some((catalyst_pos, cursors_added))` tells the
     /// coordinator to suppress the XP drop. `None` = no
     /// catalyst in range, XP drops normally. Cursor spread
-    /// itself runs in `tick` while the Velors bridge is
-    /// attached (vendored `sculk_update_cursors`); native
-    /// ticks retain charge and run only the bloom pulse --
-    /// no native spread is faked here.
+    /// itself runs in `tick`: vendored
+    /// `sculk_update_cursors` while the Velors bridge is
+    /// attached, the lane-23 native harmonization
+    /// (`process_catalyst_spread_native`) otherwise. The
+    /// block.sculk_bloom plugin gate runs here, before any
+    /// charge is absorbed.
     pub fn catalyst_death_charge(
         &mut self, world: &mut dyn BlockWorld, dim: i32,
         death_pos: Pos, xp: i32, now: u64,
@@ -2471,14 +2753,26 @@ impl BlockTickEngine {
         }
         let pos = crate::live48::sculk::nearest_catalyst(
             live.into_iter(), dim, death_pos)?;
+        // Lane 23 block.sculk_bloom gate: cancelled = no
+        // charge/bloom/spread and the XP drops normally
+        // (None, same as no catalyst in range); a charge
+        // rewrite is honoured (clamped >= 0; 0 absorbs
+        // the XP with no bloom or cursors).
+        let charge = world.gate_sculk_bloom(dim, pos, xp)?
+            .max(0);
+        if charge == 0 {
+            world.after_sculk_bloom(dim, pos, 0);
+            return Some((pos, 0));
+        }
         let added = self.catalysts.entry((dim, pos))
-            .or_default().add_charge(death_pos, xp, now);
+            .or_default().add_charge(death_pos, charge, now);
         let view = world.block(dim, pos);
         if view.int("bloom", 0) == 0 {
             world.set_block(dim, pos,
                 &view.with_int("bloom", 1));
         }
         self.on_block_changed(dim, pos);
+        world.after_sculk_bloom(dim, pos, charge);
         Some((pos, added))
     }
 
@@ -2508,6 +2802,536 @@ impl BlockTickEngine {
                 self.on_block_changed(dim, pos);
             }
         }
+    }
+
+
+    /// Lane 23: native (no attached bridge) catalyst
+    /// cursor spread -- the Bedrock harmonization of the
+    /// vendored `SculkSpreader.updateCursors` /
+    /// `ChargeCursor.update` / `SculkBehaviour` /
+    /// `SculkVeinBlock` / `SculkBlock` algorithm in
+    /// `crates/velors-world/src/level/sculk.rs`, run on
+    /// `BlockView`s so the default bedrock engine spreads
+    /// sculk/vein and grows sensors/shriekers exactly as
+    /// the attached-bridge path does, instead of merely
+    /// retaining charge. Constants are the vendored ones
+    /// (growth cost 10, no-growth radius 4, decay rates
+    /// 10/5, cursor range 1024 Manhattan, merge cap
+    /// 1000). Named Bedrock limits: face-sturdy reads
+    /// `is_solid_name` (partial faces of slabs/stairs
+    /// read sturdy), waterlogged non-water blocks are
+    /// invisible to the single-layer cell (vein replaces
+    /// air/replaceable/source-water only), the
+    /// `sculk_replaceable` list is the same 24-name
+    /// palette subset `features.rs` binds (plus Bedrock
+    /// aliases), and the 3006 charge particles have no
+    /// native effect channel yet.
+    fn process_catalyst_spread_native(
+        &mut self, world: &mut dyn BlockWorld,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !self.catalysts.values().any(|st| !st.idle()) {
+            return;
+        }
+        let mut catalysts = std::mem::take(&mut self.catalysts);
+        let mut keys: Vec<(i32, Pos)> =
+            catalysts.keys().copied().collect();
+        keys.sort_unstable();
+        for (dim, origin) in keys {
+            let Some(st) = catalysts.get_mut(&(dim, origin))
+            else { continue };
+            if st.idle() {
+                continue;
+            }
+            if !crate::live48::sculk::is_catalyst(
+                world.block(dim, origin).short())
+            {
+                st.spreader.cursors.clear();
+                continue;
+            }
+            self.sculk_update_cursors_native(
+                world, dim, origin, &mut st.spreader, effects);
+        }
+        self.catalysts = catalysts;
+    }
+
+    fn sculk_update_cursors_native(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        origin: Pos,
+        spreader: &mut crate::live48::sculk::SculkSpreader,
+        effects: &mut Vec<Effect>,
+    ) {
+        use crate::live48::sculk::ChargeCursor;
+        let cursors = std::mem::take(&mut spreader.cursors);
+        let mut processed: Vec<ChargeCursor> = Vec::new();
+        let mut mergeable: Vec<(Pos, usize)> = Vec::new();
+        for mut cursor in cursors {
+            let cpos = (cursor.pos.x, cursor.pos.y, cursor.pos.z);
+            let manhattan = (cpos.0 as i64 - origin.0 as i64).abs()
+                + (cpos.1 as i64 - origin.1 as i64).abs()
+                + (cpos.2 as i64 - origin.2 as i64).abs();
+            if manhattan > 1024 {
+                continue;
+            }
+            self.sculk_cursor_update_native(
+                world, dim, origin, &mut cursor, effects);
+            if cursor.charge <= 0 {
+                continue;
+            }
+            let pos = (cursor.pos.x, cursor.pos.y, cursor.pos.z);
+            match mergeable.iter().position(|(p, _)| *p == pos) {
+                None => {
+                    mergeable.push((pos, processed.len()));
+                    processed.push(cursor);
+                }
+                Some(slot) => {
+                    let index = mergeable[slot].1;
+                    // mergeWith only within the 1000 cap.
+                    if let Some(merged) = processed[index].charge
+                        .checked_add(cursor.charge)
+                        .filter(|t| *t <= 1000)
+                    {
+                        processed[index].charge = merged;
+                        processed[index].update_delay =
+                            processed[index].update_delay
+                                .min(cursor.update_delay);
+                    } else {
+                        let smaller =
+                            cursor.charge < processed[index].charge;
+                        processed.push(cursor);
+                        if smaller {
+                            mergeable[slot].1 = processed.len() - 1;
+                        }
+                    }
+                }
+            }
+        }
+        spreader.cursors = processed;
+    }
+
+    fn sculk_cursor_update_native(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        origin: Pos,
+        cursor: &mut crate::live48::sculk::ChargeCursor,
+        effects: &mut Vec<Effect>,
+    ) {
+        if cursor.charge <= 0 {
+            return;
+        }
+        if cursor.update_delay > 0 {
+            cursor.update_delay -= 1;
+            return;
+        }
+        let pos = (cursor.pos.x, cursor.pos.y, cursor.pos.z);
+        let mut view = world.block(dim, pos);
+        let mut behaviour = sculk_behaviour_of(view.short());
+        if self.sculk_attempt_spread_vein_native(
+            world, dim, behaviour, pos, &view, &cursor.facings,
+            effects)
+        {
+            if behaviour != SculkBehaviour::Sculk {
+                view = world.block(dim, pos);
+                behaviour = sculk_behaviour_of(view.short());
+            }
+            effects.push(Effect::Sound {
+                dim, pos, name: "block.sculk.spread",
+            });
+        }
+        cursor.charge = self.sculk_attempt_use_charge_native(
+            world, dim, behaviour, pos, cursor.charge,
+            cursor.decay_delay, origin, effects);
+        if cursor.charge <= 0 {
+            self.sculk_on_discharged_native(
+                world, dim, behaviour, pos);
+            return;
+        }
+        if let Some(target) =
+            self.sculk_valid_movement_native(world, dim, pos)
+        {
+            self.sculk_on_discharged_native(
+                world, dim, behaviour, pos);
+            cursor.pos = velors_core::position::BlockPos::new(
+                target.0, target.1, target.2);
+            view = world.block(dim, target);
+        }
+        if sculk_behaviour_of(view.short())
+            != SculkBehaviour::Default
+        {
+            cursor.facings = Some(
+                crate::live48::sculk::unpack_faces(
+                    vein_bits(&view) as i32));
+        }
+        cursor.decay_delay = match behaviour {
+            SculkBehaviour::Default =>
+                (cursor.decay_delay - 1).max(0),
+            _ => 1,
+        };
+        cursor.update_delay = 1;
+    }
+
+    fn sculk_attempt_spread_vein_native(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        behaviour: SculkBehaviour, pos: Pos, view: &BlockView,
+        facings: &Option<Vec<crate::live48::sculk::SculkDirection>>,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        if behaviour == SculkBehaviour::Default {
+            match facings {
+                None => {
+                    let current = world.block(dim, pos);
+                    return self.sculk_spread_all_native(
+                        world, dim, &current, pos,
+                        &[SculkSpread::SamePosition], effects) > 0;
+                }
+                Some(faces) if !faces.is_empty() => {
+                    // Regrow only into air / the water block.
+                    if !(view.is_air()
+                        || view.short() == "water")
+                    {
+                        return false;
+                    }
+                    return self.sculk_regrow_native(
+                        world, dim, pos, view, faces);
+                }
+                Some(_) => {}
+            }
+        }
+        self.sculk_spread_all_native(
+            world, dim, view, pos, &SCULK_ALL_SPREADS, effects) > 0
+    }
+
+    fn sculk_regrow_native(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, existing: &BlockView,
+        faces: &[crate::live48::sculk::SculkDirection],
+    ) -> bool {
+        let mut bits = 0i64;
+        for face in faces {
+            let i = *face as usize;
+            if sculk_can_attach(
+                &world.block(dim, sculk_rel(pos, i)))
+            {
+                bits |= 1i64 << i;
+            }
+        }
+        if bits == 0 {
+            return false;
+        }
+        let _ = existing;
+        world.set_block(dim, pos, &BlockView::new(
+            "minecraft:sculk_vein")
+            .with_int("multi_face_direction_bits", bits));
+        self.on_block_changed(dim, pos);
+        true
+    }
+
+    fn sculk_spread_all_native(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        view: &BlockView, pos: Pos, types: &[SculkSpread],
+        _effects: &mut Vec<Effect>,
+    ) -> i64 {
+        let other_source = view.short() != "sculk_vein";
+        let bits = vein_bits(view);
+        let mut count = 0;
+        for face in 0..6usize {
+            if !(other_source || bits & (1 << face) != 0) {
+                continue;
+            }
+            for direction in 0..6usize {
+                if direction / 2 == face / 2 {
+                    continue;
+                }
+                if !(other_source
+                    || (bits & (1 << face) != 0
+                        && bits & (1 << direction) == 0))
+                {
+                    continue;
+                }
+                let mut target = None;
+                for kind in types {
+                    let candidate = match kind {
+                        SculkSpread::SamePosition =>
+                            (pos, direction),
+                        SculkSpread::SamePlane =>
+                            (sculk_rel(pos, direction), face),
+                        SculkSpread::WrapAround => (
+                            sculk_rel(
+                                sculk_rel(pos, direction), face),
+                            direction ^ 1),
+                    };
+                    if self.sculk_can_spread_into_native(
+                        world, dim, pos, candidate.0, candidate.1)
+                    {
+                        target = Some(candidate);
+                        break;
+                    }
+                }
+                let Some((target, face_to)) = target else {
+                    continue;
+                };
+                let old = world.block(dim, target);
+                let Some(new) = sculk_state_for_placement(
+                    world, dim, &old, target, face_to)
+                else { continue };
+                world.set_block(dim, target, &new);
+                self.on_block_changed(dim, target);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn sculk_can_spread_into_native(
+        &self, world: &dyn BlockWorld, dim: i32, source: Pos,
+        target: Pos, face: usize,
+    ) -> bool {
+        let existing = world.block(dim, target);
+        let against = world.block(dim, sculk_rel(target, face));
+        if matches!(against.short(),
+            "sculk" | "sculk_catalyst" | "moving_block")
+        {
+            return false;
+        }
+        let manhattan = (source.0 - target.0).abs()
+            + (source.1 - target.1).abs()
+            + (source.2 - target.2).abs();
+        if manhattan == 2 {
+            let neighbour = sculk_rel(source, face ^ 1);
+            if is_solid_name(
+                world.block(dim, neighbour).short())
+            {
+                return false;
+            }
+        }
+        if matches!(existing.short(),
+            "lava" | "flowing_lava" | "fire" | "soul_fire")
+        {
+            return false;
+        }
+        let replaceable = is_replaceable(existing.short())
+            || existing.is_air()
+            || existing.short() == "sculk_vein"
+            || existing.short() == "water";
+        replaceable && sculk_valid_for_placement(
+            world, dim, &existing, target, face)
+    }
+
+    fn sculk_attempt_use_charge_native(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        behaviour: SculkBehaviour, pos: Pos, charge: i32,
+        decay_delay: i32, origin: Pos,
+        effects: &mut Vec<Effect>,
+    ) -> i32 {
+        match behaviour {
+            SculkBehaviour::Default => {
+                if decay_delay > 0 { charge } else { 0 }
+            }
+            SculkBehaviour::Vein => {
+                if self.sculk_place_sculk_native(
+                    world, dim, pos, effects)
+                {
+                    charge - 1
+                } else if self.rng.below(10) == 0 {
+                    (charge as f32 * 0.5).floor() as i32
+                } else {
+                    charge
+                }
+            }
+            SculkBehaviour::Sculk => {
+                if charge == 0 || self.rng.below(10) != 0 {
+                    return charge;
+                }
+                let dist_sqr = ((pos.0 as i64 - origin.0 as i64)
+                    .pow(2)
+                    + (pos.1 as i64 - origin.1 as i64).pow(2)
+                    + (pos.2 as i64 - origin.2 as i64).pow(2))
+                    as f64;
+                let close = dist_sqr < 16.0;
+                if !close
+                    && self.sculk_can_place_growth_native(
+                        world, dim, pos)
+                {
+                    if self.rng.below(10) < charge {
+                        let growth_pos = (pos.0, pos.1 + 1, pos.2);
+                        // 1/11 shrieker (can_summon stays
+                        // off: catalyst-grown), else sensor.
+                        let growth = if self.rng.below(11) == 0 {
+                            "minecraft:sculk_shrieker"
+                        } else {
+                            "minecraft:sculk_sensor"
+                        };
+                        world.set_block(dim, growth_pos,
+                            &BlockView::new(growth));
+                        self.on_block_changed(dim, growth_pos);
+                        effects.push(Effect::Sound {
+                            dim, pos: growth_pos,
+                            name: "block.sculk.spread",
+                        });
+                    }
+                    return (charge - 10).max(0);
+                }
+                if self.rng.below(5) != 0 {
+                    return charge;
+                }
+                let penalty = if close {
+                    1
+                } else {
+                    let outer =
+                        (dist_sqr.sqrt() as f32 - 4.0).powi(2);
+                    let factor = 1.0f32.min(outer / 400.0);
+                    1.max((charge as f32 * factor * 0.5) as i32)
+                };
+                charge - penalty
+            }
+        }
+    }
+
+    fn sculk_can_place_growth_native(
+        &self, world: &dyn BlockWorld, dim: i32, pos: Pos,
+    ) -> bool {
+        let above = world.block(dim, (pos.0, pos.1 + 1, pos.2));
+        if !(above.is_air() || above.short() == "water") {
+            return false;
+        }
+        let mut matched = 0;
+        for dz in -4..=4 {
+            for dy in 0..=2 {
+                for dx in -4..=4 {
+                    let short = world.block(dim, (
+                        pos.0 + dx, pos.1 + dy, pos.2 + dz));
+                    if matches!(short.short(),
+                        "sculk_sensor" | "sculk_shrieker")
+                    {
+                        matched += 1;
+                        if matched >= 3 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn sculk_place_sculk_native(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, effects: &mut Vec<Effect>,
+    ) -> bool {
+        let view = world.block(dim, pos);
+        let bits = vein_bits(&view);
+        let mut directions: [usize; 6] = [0, 1, 2, 3, 4, 5];
+        for i in (2..=6usize).rev() {
+            let swap = self.rng.below(i as i32) as usize;
+            directions.swap(i - 1, swap);
+        }
+        for support in directions {
+            if bits & (1 << support) == 0 {
+                continue;
+            }
+            let support_pos = sculk_rel(pos, support);
+            let support_view = world.block(dim, support_pos);
+            if !sculk_replaceable(support_view.short()) {
+                continue;
+            }
+            let sculk = BlockView::new("minecraft:sculk");
+            world.set_block(dim, support_pos, &sculk);
+            self.on_block_changed(dim, support_pos);
+            effects.push(Effect::Sound {
+                dim, pos: support_pos,
+                name: "block.sculk.spread",
+            });
+            self.sculk_spread_all_native(
+                world, dim, &sculk, support_pos,
+                &SCULK_ALL_SPREADS, effects);
+            for direction in 0..6usize {
+                if direction == support ^ 1 {
+                    continue;
+                }
+                let vein_pos = sculk_rel(support_pos, direction);
+                if world.block(dim, vein_pos).short()
+                    == "sculk_vein"
+                {
+                    self.sculk_on_discharged_native(
+                        world, dim, SculkBehaviour::Vein,
+                        vein_pos);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn sculk_on_discharged_native(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        behaviour: SculkBehaviour, pos: Pos,
+    ) {
+        if behaviour != SculkBehaviour::Vein {
+            return;
+        }
+        let view = world.block(dim, pos);
+        if view.short() != "sculk_vein" {
+            return;
+        }
+        let mut bits = vein_bits(&view);
+        for direction in 0..6usize {
+            if bits & (1 << direction) != 0
+                && world.block(dim, sculk_rel(pos, direction))
+                    .short() == "sculk"
+            {
+                bits &= !(1 << direction);
+            }
+        }
+        if bits == 0 {
+            world.set_block(dim, pos, &BlockView::air());
+        } else if bits != vein_bits(&view) {
+            world.set_block(dim, pos, &view.with_int(
+                "multi_face_direction_bits", bits));
+        } else {
+            return;
+        }
+        self.on_block_changed(dim, pos);
+    }
+
+    fn sculk_valid_movement_native(
+        &mut self, world: &dyn BlockWorld, dim: i32, pos: Pos,
+    ) -> Option<Pos> {
+        // ChargeCursor.getValidMovementPos offsets (face +
+        // edge neighbours), shuffled as vendored.
+        let mut offsets: [[i32; 3]; 18] = [
+            [0, -1, -1], [-1, 0, -1], [0, 0, -1], [1, 0, -1],
+            [0, 1, -1], [-1, -1, 0], [0, -1, 0], [1, -1, 0],
+            [-1, 0, 0], [1, 0, 0], [-1, 1, 0], [0, 1, 0],
+            [1, 1, 0], [0, -1, 1], [-1, 0, 1], [0, 0, 1],
+            [1, 0, 1], [0, 1, 1],
+        ];
+        for i in (2..=offsets.len()).rev() {
+            let swap = self.rng.below(i as i32) as usize;
+            offsets.swap(i - 1, swap);
+        }
+        let mut best = pos;
+        for o in offsets {
+            let neighbour =
+                (pos.0 + o[0], pos.1 + o[1], pos.2 + o[2]);
+            let view = world.block(dim, neighbour);
+            if sculk_behaviour_of(view.short())
+                == SculkBehaviour::Default
+                || !sculk_unobstructed_move(world, dim, pos, neighbour)
+            {
+                continue;
+            }
+            best = neighbour;
+            if view.short() == "sculk_vein" {
+                let bits = vein_bits(&view);
+                if (0..6usize).any(|d| {
+                    bits & (1 << d) != 0
+                        && sculk_replaceable(world.block(
+                            dim, sculk_rel(neighbour, d)).short())
+                }) {
+                    break;
+                }
+            }
+        }
+        (best != pos).then_some(best)
     }
 
     /// BH sculk lane: learn/drop listeners from this tick's
@@ -3196,8 +4020,11 @@ impl BlockTickEngine {
         // last, so a sensor placed or a block changed this
         // tick is already in its final state when scanned.
         self.process_vibrations(world, now, &mut effects);
-        // BH catalyst lane: native bloom pulse expiry
-        // (cursor spread needs the attached bridge, above).
+        // Lane 23: native catalyst cursor spread (vein /
+        // sculk conversion / growth / decay) so the
+        // bedrock engine spreads without the attached
+        // bridge, then bloom pulse expiry.
+        self.process_catalyst_spread_native(world, &mut effects);
         self.process_catalyst_bloom(world, now);
         effects
     }
@@ -3338,6 +4165,25 @@ impl BlockTickEngine {
                 });
             if !plan.is_empty() {
                 use velors_world::level::BedrockSpongeAction as Act;
+                // block.sponge_absorb gate: cancelled or
+                // an emptied blocks list = nothing drained,
+                // sponge stays dry, no sound; a trimmed
+                // list keeps the removed cells' water.
+                let planned: Vec<Pos> = plan.iter()
+                    .map(|(c, _)| (c.x, c.y, c.z)).collect();
+                let Some(kept) =
+                    world.gate_sponge_absorb(dim, pos, &planned)
+                else { return };
+                let plan: Vec<_> = plan.into_iter()
+                    .filter(|(c, _)| {
+                        kept.contains(&(c.x, c.y, c.z))
+                    }).collect();
+                if plan.is_empty() { return; }
+                let absorbed: Vec<(Pos, String)> = plan
+                    .iter().map(|(c, _)| {
+                        let cell = (c.x, c.y, c.z);
+                        (cell, world.block(dim, cell).name)
+                    }).collect();
                 for (cell, action) in plan {
                     let cell_pos = (cell.x, cell.y, cell.z);
                     match action {
@@ -3369,6 +4215,7 @@ impl BlockTickEngine {
                     dim, pos, name: "block.sponge.absorb",
                 });
                 self.on_block_changed(dim, pos);
+                world.after_sponge_absorb(dim, pos, &absorbed);
                 return;
             }
         }
@@ -4314,6 +5161,40 @@ pub fn fluid_empty_sound(kind: FluidKind) -> &'static str {
 }
 
 impl BlockTickEngine {
+    /// Gated fluid-flow write (lane 20): plugin before may
+    /// cancel (no write, no wash-away drops, no schedule)
+    /// or rewrite the block; after fires on apply. The
+    /// write lands on `write_pos` (`to`, except a side
+    /// contact converting the flowing lava cell itself).
+    /// A rewritten fluid keeps a fluid tick scheduled at
+    /// its own delay; a rewritten solid does not. Returns
+    /// whether the write was applied.
+    fn fluid_flow_write(&mut self, world: &mut dyn BlockWorld,
+                        now: u64, dim: i32, from: Pos, to: Pos,
+                        write_pos: Pos, view: BlockView,
+                        effects: &mut Vec<Effect>) -> bool {
+        let Some(view) = world.gate_fluid_flow(
+            dim, from, to, &view) else { return false };
+        let replaced = world.block(dim, write_pos);
+        if is_water_breakable(replaced.short()) {
+            for (item, count) in pop_drops(&replaced) {
+                effects.push(Effect::Drop {
+                    dim, pos: write_pos, item, count });
+            }
+        }
+        let name = view.name.clone();
+        let is_fluid = fluid_info(&view).is_some();
+        let delay = fluid_delay(&view, dim);
+        world.set_block(dim, write_pos, &view);
+        if is_fluid {
+            self.schedule(now, dim, write_pos, delay,
+                          TickKind::Fluid, 0);
+        }
+        self.on_block_changed(dim, write_pos);
+        world.after_fluid_flow(dim, from, to, &name);
+        true
+    }
+
     fn fluid_tick(&mut self, world: &mut dyn BlockWorld, now: u64,
                   dim: i32, pos: Pos, effects: &mut Vec<Effect>) {
         let view = world.block(dim, pos);
@@ -4386,26 +5267,27 @@ impl BlockTickEngine {
                             "minecraft:cobblestone"
                         }
                     };
-                    world.set_block(dim, below_pos,
-                                    &BlockView::new(solid));
-                    effects.push(Effect::Sound {
-                        dim, pos: below_pos, name: "random.fizz",
-                    });
-                    self.on_block_changed(dim, below_pos);
+                    // block.fluid_flow gate: cancelled =
+                    // no conversion (and no fizz).
+                    if self.fluid_flow_write(
+                        world, now, dim, pos, below_pos,
+                        below_pos, BlockView::new(solid),
+                        effects) {
+                        effects.push(Effect::Sound {
+                            dim, pos: below_pos,
+                            name: "random.fizz",
+                        });
+                    }
                     return;
                 }
             }
-            if is_water_breakable(below.short()) {
-                for (item, count) in pop_drops(&below) {
-                    effects.push(Effect::Drop {
-                        dim, pos: below_pos, item, count });
-                }
-            }
+            // block.fluid_flow gate: cancelled = no flow
+            // down this tick (sideways still only with 3+
+            // source neighbours, as vanilla's branch).
             let nv = fluid_view(info.kind, 1, true);
-            world.set_block(dim, below_pos, &nv);
-            self.schedule(now, dim, below_pos, fluid_delay(&nv, dim),
-                          TickKind::Fluid, 0);
-            self.on_block_changed(dim, below_pos);
+            self.fluid_flow_write(world, now, dim, pos,
+                                  below_pos, below_pos, nv,
+                                  effects);
             let sources = DIRS4.iter().filter(|d| {
                 fluid_info(&world.block(dim, add(pos, **d)))
                     .map(|f| f.is_source() && f.kind == info.kind)
@@ -4490,28 +5372,27 @@ impl BlockTickEngine {
                     } else {
                         np
                     };
-                    world.set_block(dim, target, &BlockView::new(solid));
-                    effects.push(Effect::Sound {
-                        dim, pos: target, name: "random.fizz",
-                    });
-                    self.on_block_changed(dim, target);
+                    // block.fluid_flow gate: cancelled =
+                    // no conversion; other sides continue.
+                    if self.fluid_flow_write(
+                        world, now, dim, pos, np, target,
+                        BlockView::new(solid), effects) {
+                        effects.push(Effect::Sound {
+                            dim, pos: target,
+                            name: "random.fizz",
+                        });
+                    }
                     continue;
                 }
                 if nf.is_source() || nf.level <= next_level {
                     continue;
                 }
             }
-            if is_water_breakable(nv_block.short()) {
-                for (item, count) in pop_drops(&nv_block) {
-                    effects.push(Effect::Drop {
-                        dim, pos: np, item, count });
-                }
-            }
+            // block.fluid_flow gate per direction:
+            // cancelled = that side only, others flow.
             let nv = fluid_view(info.kind, next_level, false);
-            world.set_block(dim, np, &nv);
-            self.schedule(now, dim, np, fluid_delay(&nv, dim),
-                          TickKind::Fluid, 0);
-            self.on_block_changed(dim, np);
+            self.fluid_flow_write(world, now, dim, pos, np,
+                                  np, nv, effects);
         }
     }
 
@@ -4942,6 +5823,28 @@ pub fn is_infiniburn(short: &str, dim: i32) -> bool {
 }
 
 impl BlockTickEngine {
+    /// Gated spread write shared by grass/mycelium,
+    /// mushroom and vine spread: plugin before may cancel
+    /// or rewrite the block name; after fires on apply.
+    /// A rewrite drops the vanilla states (name-only
+    /// mutation, same contract as other block rewrites).
+    fn spread_write(&mut self, world: &mut dyn BlockWorld,
+                    dim: i32, source_pos: Pos, source: &str,
+                    pos: Pos, view: BlockView) -> bool {
+        let Some(name) = world.gate_block_spread(
+            dim, source_pos, source, pos, &view.name)
+        else { return false };
+        let name = if name.contains(':') { name }
+            else { format!("minecraft:{name}") };
+        let view = if name == view.name { view }
+            else { BlockView::new(&name) };
+        world.set_block(dim, pos, &view);
+        self.on_block_changed(dim, pos);
+        world.after_block_spread(dim, source_pos, source,
+                                 pos, &name);
+        true
+    }
+
     /// Velors `fire_tick` (level/tick.rs:741) adapted to Bedrock:
     /// delay 30+rand(10); rain-out 0.2+age*0.03 when rain is at or
     /// beside the cell; age += rand(3)/2 capped 15; invalid location
@@ -5042,6 +5945,11 @@ impl BlockTickEngine {
             let (_, burn) = flammability(nv.short());
             let was_tnt = nv.short() == "tnt";
             if burn == 0 || self.rng.below(chance) >= burn { continue; }
+            // block.burn gate: cancelled = block survives
+            // (no fire/air replacement, TNT does not prime).
+            if !world.gate_block_burn(dim, n, &nv.name) {
+                continue;
+            }
             if self.rng.below(age + 10) < 5 && !near_rain {
                 let spread_age = 15.min(age + self.rng.below(5) / 4);
                 self.ignite(world, now, dim, n, spread_age);
@@ -5049,6 +5957,7 @@ impl BlockTickEngine {
                 world.set_block(dim, n, &BlockView::air());
                 self.on_block_changed(dim, n);
             }
+            world.after_block_burn(dim, n, &nv.name);
             if was_tnt {
                 effects.push(Effect::PrimeTnt { dim, pos: n });
             }
@@ -5072,7 +5981,47 @@ impl BlockTickEngine {
                         && !near_rain {
                         let spread_age =
                             15.min(age + self.rng.below(5) / 4);
-                        self.ignite(world, now, dim, np, spread_age);
+                        // block.spread gate (fire): cancel =
+                        // no ignition here; rewrite to a
+                        // non-fire block writes it plainly,
+                        // fire/soul_fire keeps age+schedule.
+                        let below = world.block(
+                            dim, add(np, (0, -1, 0)));
+                        let fire_name =
+                            if matches!(below.short(),
+                                "soul_soil" | "soul_sand") {
+                                "minecraft:soul_fire"
+                            } else { "minecraft:fire" };
+                        if let Some(name) =
+                            world.gate_block_spread(
+                                dim, pos, &view.name, np,
+                                fire_name)
+                        {
+                            let name = if name.contains(':') {
+                                name
+                            } else {
+                                format!("minecraft:{name}")
+                            };
+                            if matches!(name.as_str(),
+                                "minecraft:fire"
+                                | "minecraft:soul_fire") {
+                                world.set_block(dim, np,
+                                    &BlockView::new(&name)
+                                        .with_int("age",
+                                            spread_age as i64));
+                                let delay = 30
+                                    + self.rng.below(10) as u64;
+                                self.schedule(now, dim, np,
+                                    delay, TickKind::Fire, 0);
+                            } else {
+                                world.set_block(dim, np,
+                                    &BlockView::new(&name));
+                            }
+                            self.on_block_changed(dim, np);
+                            world.after_block_spread(
+                                dim, pos, &view.name, np,
+                                &name);
+                        }
                     }
                 }
             }
@@ -5285,9 +6234,9 @@ impl BlockTickEngine {
                     if world.block(dim, np).short() == "dirt"
                         && world.light(dim, add(np, (0, 1, 0))) >= 9
                         && !world.is_solid(dim, add(np, (0, 1, 0))) {
-                        world.set_block(dim, np, &BlockView::new(
-                            &format!("minecraft:{}", s)));
-                        self.on_block_changed(dim, np);
+                        self.spread_write(world, dim, pos,
+                            &view.name, np, BlockView::new(
+                                &format!("minecraft:{s}")));
                     }
                 }
             }
@@ -5361,8 +6310,8 @@ impl BlockTickEngine {
                         }
                         if cur != pos
                             && world.block(dim, cur).is_air() {
-                            world.set_block(dim, cur, &view.clone());
-                            self.on_block_changed(dim, cur);
+                            self.spread_write(world, dim, pos,
+                                &view.name, cur, view.clone());
                         }
                     }
                 }
@@ -5901,40 +6850,23 @@ impl BlockTickEngine {
             || view.boolean("persistent_bit", false) {
             return;
         }
-        // Velors Leaves: decay iff distance == 7, i.e. no
-        // log/wood/stem within 6 leaf-steps (BFS through
-        // leaves only; a log behind stone/air does not count),
-        // deterministically on the random/scheduled sample.
-        {
-            let mut seen: HashSet<Pos> = HashSet::new();
-            let mut queue: VecDeque<(Pos, i32)> = VecDeque::new();
-            seen.insert(pos);
-            queue.push_back((pos, 0));
-            while let Some((p, dist)) = queue.pop_front() {
-                if dist >= 6 { continue; }
-                for d in DIRS6 {
-                    let n = add(p, d);
-                    if !seen.insert(n) { continue; }
-                    // Borrow the short name from the owned
-                    // view instead of allocating a String per
-                    // BFS neighbour; only suffix tests follow.
-                    let nview = world.block(dim, n);
-                    let bs = nview.short();
-                    if bs.ends_with("_log") || bs.ends_with("_wood")
-                        || bs.ends_with("_stem")
-                        || bs.ends_with("_hyphae") {
-                        return;
-                    }
-                    if is_leaves(bs) {
-                        queue.push_back((n, dist + 1));
-                    }
-                }
-            }
+        // Vanilla Leaves: decay iff distance == 7, i.e. no
+        // supporting log within 6 leaf-steps (see
+        // leaf_decay_distance), deterministically on the
+        // random/scheduled sample. The removal itself is
+        // deferred to the coordinator as Effect::LeavesDecay
+        // so block.leaves_decay can cancel/rewrite drops
+        // BEFORE the cell is cleared (lane19); a cancelled
+        // leaf simply re-samples on a later random tick or
+        // neighbour-armed scheduled tick, as in Bukkit.
+        if leaf_decay_distance(world, dim, pos) < 7 {
+            return;
         }
-        world.set_block(dim, pos, &BlockView::air());
-        // Decay drops: sapling 5% (2.5% jungle), apple 0.5% oak,
-        // stick 2%.
+        // Decay drops: sapling 5% (2.5% jungle), apple 0.5%
+        // oak/dark oak, stick 2% -- independent pools, rolled
+        // here so the before payload carries the real list.
         let s = view.short();
+        let mut drops: Vec<(String, i32)> = Vec::new();
         let sapling_chance = if s.starts_with("jungle") { 0.025 }
             else { 0.05 };
         // Registry drop field, not `{base}_sapling`
@@ -5942,25 +6874,19 @@ impl BlockTickEngine {
         // none (see leaf_sapling_drop).
         if let Some(sapling) = leaf_sapling_drop(s) {
             if self.rng.chance(sapling_chance) {
-                effects.push(Effect::Drop {
-                    dim, pos,
-                    item: format!("minecraft:{}", sapling),
-                    count: 1,
-                });
+                drops.push((format!("minecraft:{}", sapling), 1));
             }
         }
         if (s.starts_with("oak") || s.starts_with("dark_oak"))
             && self.rng.chance(0.005) {
-            effects.push(Effect::Drop {
-                dim, pos, item: "minecraft:apple".into(), count: 1,
-            });
+            drops.push(("minecraft:apple".into(), 1));
         }
         if self.rng.chance(0.02) {
-            effects.push(Effect::Drop {
-                dim, pos, item: "minecraft:stick".into(), count: 1,
-            });
+            drops.push(("minecraft:stick".into(), 1));
         }
-        self.on_block_changed(dim, pos);
+        effects.push(Effect::LeavesDecay {
+            dim, pos, block: view.name.clone(), drops,
+        });
     }
 
     /// Velors BambooStalk random tick via
@@ -7370,6 +8296,114 @@ mod tests {
         assert_eq!(w3.name((0, 64, 0)), "minecraft:fire");
     }
 
+    /// Lane 17 gate world: cancels/rewrites spread and
+    /// cancels burn, logging after-events.
+    struct GateWorld {
+        inner: TestWorld,
+        cancel_spread: bool,
+        rewrite_spread: Option<String>,
+        cancel_burn: bool,
+        log: Vec<String>,
+    }
+    impl BlockWorld for GateWorld {
+        fn block(&self, dim: i32, pos: Pos) -> BlockView {
+            self.inner.block(dim, pos)
+        }
+        fn set_block(&mut self, dim: i32, pos: Pos,
+                     view: &BlockView) {
+            self.inner.set_block(dim, pos, view)
+        }
+        fn is_solid(&self, dim: i32, pos: Pos) -> bool {
+            self.inner.is_solid(dim, pos)
+        }
+        fn light(&self, dim: i32, pos: Pos) -> i32 {
+            self.inner.light(dim, pos)
+        }
+        fn sky_visible(&self, dim: i32, pos: Pos) -> bool {
+            self.inner.sky_visible(dim, pos)
+        }
+        fn gate_block_spread(&mut self, _dim: i32,
+            _sp: Pos, _src: &str, _pos: Pos,
+            new_block: &str) -> Option<String> {
+            if self.cancel_spread { return None; }
+            Some(self.rewrite_spread.clone()
+                .unwrap_or_else(|| new_block.to_string()))
+        }
+        fn after_block_spread(&mut self, _dim: i32,
+            _sp: Pos, _src: &str, _pos: Pos,
+            new_block: &str) {
+            self.log.push(format!("spread:{new_block}"));
+        }
+        fn gate_block_burn(&mut self, _dim: i32,
+            _pos: Pos, _block: &str) -> bool {
+            !self.cancel_burn
+        }
+        fn after_block_burn(&mut self, _dim: i32,
+            _pos: Pos, block: &str) {
+            self.log.push(format!("burn:{block}"));
+        }
+    }
+
+    #[test]
+    fn lane17_spread_burn_gates() {
+        // Grass spread cancelled: dirt stays dirt.
+        let mut w = GateWorld {
+            inner: TestWorld::new(), cancel_spread: true,
+            rewrite_spread: None, cancel_burn: false,
+            log: Vec::new(),
+        };
+        let mut e = BlockTickEngine::new(7);
+        w.inner.put((0, 63, 0), "minecraft:grass_block");
+        for x in -1..=1 { for z in -1..=1 {
+            if (x, z) != (0, 0) {
+                w.inner.put((x, 63, z), "minecraft:dirt");
+            }
+        } }
+        let mut fx = Vec::new();
+        for _ in 0..200 {
+            e.random_tick(&mut w, 0, &TickCtx::default(),
+                          0, (0, 63, 0), &mut fx);
+        }
+        assert_eq!(w.inner.name((1, 63, 0)), "minecraft:dirt");
+        assert!(w.log.is_empty());
+        // Rewrite honoured: grass spreads as mycelium.
+        w.cancel_spread = false;
+        w.rewrite_spread =
+            Some("minecraft:mycelium".to_string());
+        for _ in 0..200 {
+            e.random_tick(&mut w, 0, &TickCtx::default(),
+                          0, (0, 63, 0), &mut fx);
+        }
+        assert!((-1..=1).any(|x| (-1..=1).any(|z|
+            w.inner.name((x, 63, z))
+                == "minecraft:mycelium")));
+        assert!(w.log.iter().any(|l|
+            l == "spread:minecraft:mycelium"));
+        // Burn cancelled: planks floor survives fire.
+        let mut w2 = GateWorld {
+            inner: TestWorld::new(), cancel_spread: false,
+            rewrite_spread: None, cancel_burn: true,
+            log: Vec::new(),
+        };
+        let mut e2 = BlockTickEngine::new(1234);
+        for x in -2..=2 { for z in -2..=2 {
+            w2.inner.put((x, 63, z), "minecraft:oak_planks");
+        } }
+        w2.inner.put((0, 64, 0), "minecraft:fire");
+        e2.on_block_changed(0, (0, 64, 0));
+        for t in 1..=600 {
+            e2.tick(&mut w2, t, &TickCtx::default(), &[]);
+        }
+        let remaining = (-2..=2).flat_map(|x| (-2..=2)
+            .map(move |z| (x, z)))
+            .filter(|(x, z)| w2.inner.name((*x, 63, *z))
+                == "minecraft:oak_planks").count();
+        assert_eq!(remaining, 25,
+            "burn-cancelled planks destroyed");
+        assert!(!w2.log.iter().any(|l|
+            l.starts_with("burn:")));
+    }
+
     #[test]
     fn random_tick_growth_decay_melt_hydrate() {
         let mut w = TestWorld::new();
@@ -7394,17 +8428,24 @@ mod tests {
         assert_eq!(w.block(0, (5, 63, 0))
             .int("moisturized_amount", 0), 7);
         // Leaves without log decay; persistent leaves don't.
+        // Lane19: the engine defers removal to the
+        // coordinator (Effect::LeavesDecay, gated by
+        // block.leaves_decay), so the cell is still leaves
+        // here and the effect carries the verdict.
         w.putv((10, 64, 0), BlockView::new("minecraft:oak_leaves")
             .with_int("persistent_bit", 0));
         w.putv((12, 64, 0), BlockView::new("minecraft:oak_leaves")
             .with_int("persistent_bit", 1));
-        for _ in 0..100 {
-            e.random_tick(&mut w, 0, &TickCtx::default(), 0,
-                          (10, 64, 0), &mut Vec::new());
-            e.random_tick(&mut w, 0, &TickCtx::default(), 0,
-                          (12, 64, 0), &mut Vec::new());
-        }
-        assert_eq!(w.name((10, 64, 0)), "minecraft:air");
+        let mut decay_fx = Vec::new();
+        e.random_tick(&mut w, 0, &TickCtx::default(), 0,
+                      (10, 64, 0), &mut decay_fx);
+        e.random_tick(&mut w, 0, &TickCtx::default(), 0,
+                      (12, 64, 0), &mut decay_fx);
+        assert_eq!(decay_fx.len(), 1, "{decay_fx:?}");
+        assert!(matches!(&decay_fx[0],
+            Effect::LeavesDecay { pos: (10, 64, 0), block, .. }
+            if block == "minecraft:oak_leaves"));
+        assert_eq!(w.name((10, 64, 0)), "minecraft:oak_leaves");
         assert_eq!(w.name((12, 64, 0)), "minecraft:oak_leaves");
         // Ice melts in bright light, water freezes when cold+dark.
         w.put((20, 64, 0), "minecraft:ice");
@@ -7502,11 +8543,12 @@ mod tests {
             .with_int("persistent_bit", 0));
         w.put((1, 64, 0), "minecraft:stone");
         w.put((2, 64, 0), "minecraft:oak_log");
-        for _ in 0..100 {
-            e.random_tick(&mut w, 0, &TickCtx::default(), 0,
-                          (0, 64, 0), &mut Vec::new());
-        }
-        assert_eq!(w.name((0, 64, 0)), "minecraft:air");
+        let mut fx = Vec::new();
+        e.random_tick(&mut w, 0, &TickCtx::default(), 0,
+                      (0, 64, 0), &mut fx);
+        assert!(fx.iter().any(|f| matches!(f,
+            Effect::LeavesDecay { pos: (0, 64, 0), .. })),
+            "log behind stone must not support: {fx:?}");
         let mut w = TestWorld::new();
         let mut e = BlockTickEngine::new(11);
         for x in 0..=3 {
@@ -7601,6 +8643,91 @@ mod tests {
         assert_eq!(w.name((2, 64, 0)), "minecraft:netherrack");
     }
 
+    /// Lane 22 gate world: cancels/trims sponge absorb,
+    /// logging after-events.
+    struct SpongeGateWorld {
+        inner: TestWorld,
+        mode: u8, // 0 vanilla, 1 cancel, 2 keep first
+        log: Vec<Vec<Pos>>,
+    }
+    impl BlockWorld for SpongeGateWorld {
+        fn block(&self, dim: i32, pos: Pos) -> BlockView {
+            self.inner.block(dim, pos)
+        }
+        fn set_block(&mut self, dim: i32, pos: Pos,
+                     view: &BlockView) {
+            self.inner.set_block(dim, pos, view)
+        }
+        fn is_solid(&self, dim: i32, pos: Pos) -> bool {
+            self.inner.is_solid(dim, pos)
+        }
+        fn gate_sponge_absorb(&mut self, _dim: i32,
+            _pos: Pos, blocks: &[Pos]) -> Option<Vec<Pos>>
+        {
+            match self.mode {
+                1 => None,
+                2 => Some(blocks[..1].to_vec()),
+                _ => Some(blocks.to_vec()),
+            }
+        }
+        fn after_sponge_absorb(&mut self, _dim: i32,
+            _pos: Pos, blocks: &[(Pos, String)]) {
+            self.log.push(blocks.iter()
+                .map(|(c, _)| *c).collect());
+        }
+    }
+
+    #[test]
+    fn lane22_sponge_absorb_gate() {
+        let run = |mode: u8| {
+            let mut w = SpongeGateWorld {
+                inner: TestWorld::new(), mode,
+                log: Vec::new(),
+            };
+            w.inner.put((0, 64, 0), "minecraft:sponge");
+            w.inner.put((1, 64, 0), "minecraft:water");
+            w.inner.put((2, 64, 0), "minecraft:water");
+            let mut e = BlockTickEngine::new(3);
+            e.on_block_changed(0, (0, 64, 0));
+            e.tick(&mut w, 1, &TickCtx::default(), &[]);
+            w
+        };
+        // Vanilla: both cells drained, sponge wet.
+        let w = run(0);
+        assert_eq!(w.inner.name((0, 64, 0)),
+                   "minecraft:wet_sponge");
+        assert_eq!(w.inner.name((1, 64, 0)), "minecraft:air");
+        assert_eq!(w.inner.name((2, 64, 0)), "minecraft:air");
+        assert_eq!(w.log.len(), 1);
+        assert_eq!(w.log[0].len(), 2);
+        // Cancelled: water kept, sponge stays dry, no after.
+        let w = run(1);
+        assert_eq!(w.inner.name((0, 64, 0)),
+                   "minecraft:sponge");
+        assert_eq!(w.inner.name((1, 64, 0)),
+                   "minecraft:water");
+        assert!(w.log.is_empty());
+        // Trimmed blocks list: only the kept cell drains.
+        let w = run(2);
+        assert_eq!(w.inner.name((0, 64, 0)),
+                   "minecraft:wet_sponge");
+        assert_eq!(w.log[0].len(), 1);
+        let kept = w.log[0][0];
+        assert_eq!(w.inner.name(kept), "minecraft:air");
+        let other = if kept == (1, 64, 0) {
+            (2, 64, 0)
+        } else { (1, 64, 0) };
+        assert_eq!(w.inner.name(other), "minecraft:water");
+        // Wet sponge dries in the nether (dim 1).
+        let mut w = TestWorld::new();
+        w.put_dim(1, (0, 64, 0), "minecraft:wet_sponge");
+        let mut e = BlockTickEngine::new(3);
+        e.on_block_changed(1, (0, 64, 0));
+        e.tick(&mut w, 1, &TickCtx::default(), &[]);
+        assert_eq!(w.block(1, (0, 64, 0)).name,
+                   "minecraft:sponge");
+    }
+
     #[test]
     fn bh_random_tick_velors_rates() {
         // Lit redstone ore decays deterministically; dry
@@ -7633,13 +8760,18 @@ mod tests {
                 .with_int("persistent_bit", 0));
         }
         w.put((6, 64, 0), "minecraft:oak_log");
+        let mut fx = Vec::new();
         e.random_tick(&mut w, 0, &TickCtx::default(), 0,
-                      (0, 64, 0), &mut Vec::new());
-        assert_eq!(w.name((0, 64, 0)), "minecraft:oak_leaves");
+                      (0, 64, 0), &mut fx);
+        assert!(fx.is_empty(), "distance 6 survives: {fx:?}");
+        assert_eq!(leaf_decay_distance(&w, 0, (0, 64, 0)), 6);
         w.put((6, 64, 0), "minecraft:stone");
         e.random_tick(&mut w, 0, &TickCtx::default(), 0,
-                      (0, 64, 0), &mut Vec::new());
-        assert_eq!(w.name((0, 64, 0)), "minecraft:air");
+                      (0, 64, 0), &mut fx);
+        assert_eq!(leaf_decay_distance(&w, 0, (0, 64, 0)), 7);
+        assert!(fx.iter().any(|f| matches!(f,
+            Effect::LeavesDecay { pos: (0, 64, 0), .. })),
+            "distance 7 decays: {fx:?}");
         // Fluid decisions delegate to vendored Velors.
         let lava = FluidInfo { kind: FluidKind::Lava,
                                level: 4, falling: false };
@@ -7746,6 +8878,93 @@ mod tests {
         }
         assert_eq!(w.name((0, 64, 0)),
                    "minecraft:oxidized_copper");
+    }
+
+    /// Lane 20 gate world: cancels/rewrites fluid flow,
+    /// logging after-events.
+    struct FluidGateWorld {
+        inner: TestWorld,
+        cancel: bool,
+        rewrite: Option<String>,
+        log: Vec<String>,
+    }
+    impl BlockWorld for FluidGateWorld {
+        fn block(&self, dim: i32, pos: Pos) -> BlockView {
+            self.inner.block(dim, pos)
+        }
+        fn set_block(&mut self, dim: i32, pos: Pos,
+                     view: &BlockView) {
+            self.inner.set_block(dim, pos, view)
+        }
+        fn is_solid(&self, dim: i32, pos: Pos) -> bool {
+            self.inner.is_solid(dim, pos)
+        }
+        fn gate_fluid_flow(&mut self, _dim: i32, _from: Pos,
+            _to: Pos, new_block: &BlockView)
+            -> Option<BlockView>
+        {
+            if self.cancel { return None; }
+            Some(match &self.rewrite {
+                Some(name) => BlockView::new(name),
+                None => new_block.clone(),
+            })
+        }
+        fn after_fluid_flow(&mut self, _dim: i32,
+            from: Pos, to: Pos, block: &str) {
+            self.log.push(format!(
+                "{from:?}->{to:?}:{block}"));
+        }
+    }
+
+    #[test]
+    fn lane20_fluid_flow_gate() {
+        let floor = |w: &mut FluidGateWorld| {
+            for x in -3..=3 {
+                for z in -3..=3 {
+                    w.inner.put((x, 63, z), "minecraft:stone");
+                }
+            }
+        };
+        // Cancelled: source spreads nowhere, no after.
+        let mut w = FluidGateWorld {
+            inner: TestWorld::new(), cancel: true,
+            rewrite: None, log: Vec::new(),
+        };
+        floor(&mut w);
+        w.inner.put((0, 64, 0), "minecraft:water");
+        let mut e = BlockTickEngine::new(7);
+        e.on_block_changed(0, (0, 64, 0));
+        for t in 1..=30 {
+            e.tick(&mut w, t, &TickCtx::default(), &[]);
+        }
+        assert_eq!(w.inner.name((1, 64, 0)), "minecraft:air");
+        assert_eq!(w.inner.name((0, 64, 0)), "minecraft:water");
+        assert!(w.log.is_empty(), "{:?}", w.log);
+        // Rewrite honoured: water flows as lava-source
+        // name written plainly, after logs the final block.
+        w.cancel = false;
+        w.rewrite = Some("minecraft:stone".into());
+        let mut e = BlockTickEngine::new(7);
+        e.on_block_changed(0, (0, 64, 0));
+        for t in 1..=6 {
+            e.tick(&mut w, t, &TickCtx::default(), &[]);
+        }
+        assert_eq!(w.inner.name((1, 64, 0)), "minecraft:stone");
+        assert!(w.log.iter().any(|l| l.ends_with(
+            ":minecraft:stone")), "{:?}", w.log);
+        // Flow down cancelled: falling water stays put.
+        let mut w = FluidGateWorld {
+            inner: TestWorld::new(), cancel: true,
+            rewrite: None, log: Vec::new(),
+        };
+        w.inner.put((0, 64, 0), "minecraft:water");
+        let mut e = BlockTickEngine::new(7);
+        e.on_block_changed(0, (0, 64, 0));
+        for t in 1..=10 {
+            e.tick(&mut w, t, &TickCtx::default(), &[]);
+        }
+        assert_eq!(w.inner.name((0, 63, 0)), "minecraft:air");
+        assert!(w.log.is_empty(), "{:?}", w.log);
     }
 
     #[test]
@@ -8868,9 +10087,9 @@ impl BlockTickEngine {
                 world.is_solid(dim, add(np, *s))
             });
         if supported {
-            world.set_block(dim, np,
-                &BlockView::new("minecraft:vine"));
-            self.on_block_changed(dim, np);
+            self.spread_write(world, dim, pos,
+                "minecraft:vine", np,
+                BlockView::new("minecraft:vine"));
         }
     }
 
@@ -9661,6 +10880,16 @@ impl BlockWorld for LightWorld<'_> {
     fn is_solid(&self, dim: i32, pos: Pos) -> bool {
         self.inner.is_solid(dim, pos)
     }
+    fn gate_sculk_bloom(&mut self, dim: i32, pos: Pos,
+        charge: i32) -> Option<i32>
+    {
+        self.inner.gate_sculk_bloom(dim, pos, charge)
+    }
+    fn after_sculk_bloom(&mut self, dim: i32, pos: Pos,
+        charge: i32)
+    {
+        self.inner.after_sculk_bloom(dim, pos, charge)
+    }
     fn light(&self, dim: i32, pos: Pos) -> i32 {
         self.cache.light(&*self.inner, dim, pos,
                          self.time_of_day)
@@ -9696,6 +10925,56 @@ impl BlockWorld for LightWorld<'_> {
         // calibrated sensors stay unread (inert) on the
         // live LightWorld path.
         self.inner.sculk_back_signal(dim, pos)
+    }
+    fn gate_block_spread(&mut self, dim: i32,
+        source_pos: Pos, source: &str, pos: Pos,
+        new_block: &str) -> Option<String>
+    {
+        self.inner.gate_block_spread(dim, source_pos,
+                                     source, pos, new_block)
+    }
+    fn after_block_spread(&mut self, dim: i32,
+        source_pos: Pos, source: &str, pos: Pos,
+        new_block: &str)
+    {
+        self.inner.after_block_spread(dim, source_pos,
+                                      source, pos, new_block)
+    }
+    fn gate_block_burn(&mut self, dim: i32, pos: Pos,
+        block: &str) -> bool
+    {
+        self.inner.gate_block_burn(dim, pos, block)
+    }
+    fn after_block_burn(&mut self, dim: i32, pos: Pos,
+        block: &str)
+    {
+        self.inner.after_block_burn(dim, pos, block)
+    }
+    fn gate_fluid_flow(&mut self, dim: i32, from: Pos,
+        to: Pos, new_block: &BlockView) -> Option<BlockView>
+    {
+        // Delegate: the coordinator's plugin gate must
+        // flow through the wrapper, or block.fluid_flow
+        // never fires on the live LightWorld path.
+        self.inner.gate_fluid_flow(dim, from, to, new_block)
+    }
+    fn after_fluid_flow(&mut self, dim: i32, from: Pos,
+        to: Pos, block: &str)
+    {
+        self.inner.after_fluid_flow(dim, from, to, block)
+    }
+    fn gate_sponge_absorb(&mut self, dim: i32, pos: Pos,
+        blocks: &[Pos]) -> Option<Vec<Pos>>
+    {
+        // Delegate: the coordinator's plugin gate must
+        // flow through the wrapper, or
+        // block.sponge_absorb never fires live.
+        self.inner.gate_sponge_absorb(dim, pos, blocks)
+    }
+    fn after_sponge_absorb(&mut self, dim: i32, pos: Pos,
+        blocks: &[(Pos, String)])
+    {
+        self.inner.after_sponge_absorb(dim, pos, blocks)
     }
 }
 
@@ -14812,6 +16091,169 @@ mod tests_bh_leaves_irregular {
     }
 }
 
+#[cfg(test)]
+mod tests_lane19_leaves_decay {
+    use super::*;
+
+    // Self-contained world (the shared TestWorld lives in
+    // the core-tests-gated `tests` module, whose build is
+    // currently broken by pre-existing errors outside this
+    // lane; these tests must run in the default build).
+    #[derive(Default)]
+    struct TestWorld {
+        blocks: HashMap<(i32, Pos), BlockView>,
+    }
+    impl TestWorld {
+        fn new() -> Self { Self::default() }
+        fn put(&mut self, pos: Pos, name: &str) {
+            self.blocks.insert((0, pos), BlockView::new(name));
+        }
+        fn name(&self, pos: Pos) -> String {
+            self.block(0, pos).name
+        }
+    }
+    impl BlockWorld for TestWorld {
+        fn block(&self, dim: i32, pos: Pos) -> BlockView {
+            self.blocks.get(&(dim, pos)).cloned()
+                .unwrap_or_else(BlockView::air)
+        }
+        fn set_block(&mut self, dim: i32, pos: Pos,
+                     view: &BlockView) {
+            if view.is_air() {
+                self.blocks.remove(&(dim, pos));
+            } else {
+                self.blocks.insert((dim, pos), view.clone());
+            }
+        }
+    }
+
+    fn leaf(w: &mut TestWorld, pos: Pos, name: &str,
+            persistent: i64) {
+        w.blocks.insert((0, pos),
+            BlockView::new(name)
+                .with_int("persistent_bit", persistent));
+    }
+
+    #[test]
+    fn lane19_distance_and_support_tag() {
+        // #prevents_nearby_leaf_decay = logs only: melon /
+        // pumpkin stems (incl. attached) do not support.
+        for yes in ["oak_log", "stripped_oak_log", "oak_wood",
+                    "stripped_dark_oak_wood", "crimson_stem",
+                    "warped_stem", "stripped_crimson_stem",
+                    "crimson_hyphae", "stripped_warped_hyphae",
+                    "mushroom_stem", "pale_oak_log"] {
+            assert!(prevents_leaf_decay(yes), "{yes}");
+        }
+        for no in ["melon_stem", "pumpkin_stem",
+                   "attached_melon_stem",
+                   "attached_pumpkin_stem", "oak_leaves",
+                   "oak_planks", "bamboo_block", "stone"] {
+            assert!(!prevents_leaf_decay(no), "{no}");
+        }
+        // Distance: 1 beside log, +1 per leaf step, 7 cap;
+        // a melon stem beside the leaf leaves it at 7.
+        let mut w = TestWorld::new();
+        for x in 0..=5 {
+            leaf(&mut w, (x, 64, 0), "minecraft:oak_leaves", 0);
+        }
+        w.put((6, 64, 0), "minecraft:oak_log");
+        assert_eq!(leaf_decay_distance(&w, 0, (5, 64, 0)), 1);
+        assert_eq!(leaf_decay_distance(&w, 0, (0, 64, 0)), 6);
+        w.put((6, 64, 0), "minecraft:melon_stem");
+        assert_eq!(leaf_decay_distance(&w, 0, (5, 64, 0)), 7);
+        assert_eq!(leaf_decay_distance(&w, 0, (0, 64, 0)), 7);
+        // Persistent leaves conduct distance (they just
+        // never decay themselves).
+        let mut w = TestWorld::new();
+        leaf(&mut w, (0, 64, 0), "minecraft:oak_leaves", 0);
+        leaf(&mut w, (1, 64, 0), "minecraft:oak_leaves", 1);
+        w.put((2, 64, 0), "minecraft:oak_log");
+        assert_eq!(leaf_decay_distance(&w, 0, (0, 64, 0)), 2);
+        // ...and a persistent unsupported leaf emits nothing.
+        let mut w = TestWorld::new();
+        let mut e = BlockTickEngine::new(19);
+        leaf(&mut w, (0, 64, 0), "minecraft:oak_leaves", 1);
+        let mut fx = Vec::new();
+        e.random_tick(&mut w, 0, &TickCtx::default(), 0,
+                      (0, 64, 0), &mut fx);
+        assert!(fx.is_empty(), "{fx:?}");
+    }
+
+    #[test]
+    fn lane19_decay_drops_vanilla_pools() {
+        // Rolled drops ride the effect; the cell is NOT
+        // cleared by the engine (coordinator gate owns it).
+        // One engine stream for all samples: fresh engines
+        // with small sequential seeds have correlated first
+        // LegacyRandom draws (never < 0.05), which would
+        // read as a 0% sapling rate.
+        let count = |name: &str, item: &str| {
+            let mut n = 0;
+            let mut e = BlockTickEngine::new(19);
+            for seed in 0..4000u64 {
+                let mut w = TestWorld::new();
+                leaf(&mut w, (0, 64, 0), name, 0);
+                let mut fx = Vec::new();
+                e.random_tick(&mut w, 0, &TickCtx::default(),
+                              0, (0, 64, 0), &mut fx);
+                assert_eq!(fx.len(), 1, "{name} seed {seed}");
+                assert_eq!(w.name((0, 64, 0)), name);
+                if let Effect::LeavesDecay { drops, .. } = &fx[0] {
+                    n += drops.iter()
+                        .filter(|(i, _)| i == item).count();
+                }
+            }
+            n
+        };
+        // Oak: sapling 5% (~200/4000), apple 0.5% (~20),
+        // stick 2% (~80). Loose deterministic bounds.
+        let sapling = count("minecraft:oak_leaves",
+                            "minecraft:oak_sapling");
+        assert!((120..=300).contains(&sapling), "{sapling}");
+        let apple = count("minecraft:oak_leaves",
+                          "minecraft:apple");
+        assert!((2..=60).contains(&apple), "{apple}");
+        let stick = count("minecraft:oak_leaves",
+                          "minecraft:stick");
+        assert!((30..=150).contains(&stick), "{stick}");
+        // Jungle sapling 2.5%: clearly below oak's rate.
+        let jungle = count("minecraft:jungle_leaves",
+                           "minecraft:jungle_sapling");
+        assert!(jungle < sapling, "{jungle} vs {sapling}");
+        // Mangrove: no sapling pool at all, stick only.
+        assert_eq!(count("minecraft:mangrove_leaves",
+                         "minecraft:mangrove_sapling"), 0);
+        assert_eq!(count("minecraft:mangrove_leaves",
+                         "minecraft:apple"), 0);
+        // Azalea drops azalea, never an invented sapling.
+        assert!(count("minecraft:azalea_leaves",
+                      "minecraft:azalea") > 0);
+        assert_eq!(count("minecraft:azalea_leaves",
+                         "minecraft:azalea_sapling"), 0);
+    }
+
+    #[test]
+    fn lane19_scheduled_decay_armed_by_neighbour() {
+        // Log broken beside a leaf: neighbour update arms
+        // the 10t LeafDecay schedule, which then emits the
+        // gated effect (production caller path, not just
+        // random_tick).
+        let mut w = TestWorld::new();
+        let mut e = BlockTickEngine::new(19);
+        leaf(&mut w, (0, 64, 0), "minecraft:oak_leaves", 0);
+        e.on_block_changed(0, (1, 64, 0));
+        let mut seen = Vec::new();
+        for now in 1..=20u64 {
+            seen.extend(e.tick(&mut w, now,
+                               &TickCtx::default(), &[]));
+        }
+        assert!(seen.iter().any(|f| matches!(f,
+            Effect::LeavesDecay { pos: (0, 64, 0), .. })),
+            "{seen:?}");
+    }
+}
+
 #[cfg(all(test, feature = "core-tests"))]
 mod tests_bh_canonical_names {
     use super::*;
@@ -18505,5 +19947,108 @@ mod tests_bh_column_grow_height_cap {
         assert_eq!(w.inner.block(0, pos).int("age", -1), 14);
         assert_eq!(w.inner.name((0, 65, 0)), "minecraft:stone");
         assert!(fx.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "core-tests"))]
+mod tests_lane23_sculk_bloom {
+    use super::*;
+    use super::tests::TestWorld as W;
+
+    struct GateWorld {
+        inner: W,
+        verdict: Option<i32>,
+        after: Vec<i32>,
+    }
+    impl BlockWorld for GateWorld {
+        fn block(&self, dim: i32, pos: Pos) -> BlockView {
+            self.inner.block(dim, pos)
+        }
+        fn set_block(&mut self, dim: i32, pos: Pos,
+                     view: &BlockView) {
+            self.inner.set_block(dim, pos, view);
+        }
+        fn gate_sculk_bloom(&mut self, _dim: i32, _pos: Pos,
+            _charge: i32) -> Option<i32> {
+            self.verdict
+        }
+        fn after_sculk_bloom(&mut self, _dim: i32, _pos: Pos,
+            charge: i32) {
+            self.after.push(charge);
+        }
+    }
+
+    fn catalyst_world(verdict: Option<i32>) -> GateWorld {
+        let mut w = GateWorld {
+            inner: W::new(), verdict, after: Vec::new(),
+        };
+        w.inner.blocks.insert((0, (0, 64, 0)),
+            BlockView::new("minecraft:sculk_catalyst"));
+        w
+    }
+
+    #[test]
+    fn lane23_sculk_bloom_cancel_and_mutate() {
+        // Cancelled: no charge, no bloom, None (XP drops).
+        let mut w = catalyst_world(None);
+        let mut e = BlockTickEngine::new(23);
+        e.register_sculk_catalyst(0, (0, 64, 0));
+        assert_eq!(e.catalyst_death_charge(
+            &mut w, 0, (2, 64, 0), 10, 100), None);
+        assert_eq!(w.inner.block(0, (0, 64, 0))
+            .int("bloom", -1), -1);
+        assert_eq!(e.catalyst_state(0, (0, 64, 0))
+            .unwrap().total_charge(), 0);
+        assert!(w.after.is_empty());
+        // Mutated charge honoured; after sees final charge.
+        let mut w = catalyst_world(Some(3));
+        let mut e = BlockTickEngine::new(23);
+        e.register_sculk_catalyst(0, (0, 64, 0));
+        assert!(e.catalyst_death_charge(
+            &mut w, 0, (2, 64, 0), 10, 100).is_some());
+        assert_eq!(e.catalyst_state(0, (0, 64, 0))
+            .unwrap().total_charge(), 3);
+        assert_eq!(w.inner.block(0, (0, 64, 0))
+            .int("bloom", -1), 1);
+        assert_eq!(w.after, vec![3]);
+        // Charge rewritten to 0: XP absorbed, no bloom.
+        let mut w = catalyst_world(Some(0));
+        let mut e = BlockTickEngine::new(23);
+        e.register_sculk_catalyst(0, (0, 64, 0));
+        assert_eq!(e.catalyst_death_charge(
+            &mut w, 0, (2, 64, 0), 10, 100),
+            Some(((0, 64, 0), 0)));
+        assert_eq!(w.inner.block(0, (0, 64, 0))
+            .int("bloom", -1), -1);
+        assert_eq!(w.after, vec![0]);
+    }
+
+    #[test]
+    fn lane23_native_spread_converts_stone() {
+        // Stone floor, catalyst on it, death on the floor:
+        // native ticks (no bridge) must spread vein and
+        // convert stone to sculk, spending charge.
+        let mut w = W::new();
+        for x in -4..=4 {
+            for z in -4..=4 {
+                w.put((x, 63, z), "minecraft:stone");
+            }
+        }
+        w.blocks.insert((0, (0, 64, 0)),
+            BlockView::new("minecraft:sculk_catalyst"));
+        let mut e = BlockTickEngine::new(23);
+        e.register_sculk_catalyst(0, (0, 64, 0));
+        assert!(e.catalyst_death_charge(
+            &mut w, 0, (1, 64, 0), 100, 100).is_some());
+        for now in 101..400 {
+            e.tick(&mut w, now, &TickCtx::default(), &[]);
+        }
+        let sculk = w.blocks.values()
+            .filter(|v| v.short() == "sculk").count();
+        let vein = w.blocks.values()
+            .filter(|v| v.short() == "sculk_vein").count();
+        assert!(sculk >= 1,
+            "native spread converted no stone (vein={vein})");
+        assert!(vein >= 1, "native spread grew no vein");
     }
 }

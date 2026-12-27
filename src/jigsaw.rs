@@ -11108,11 +11108,13 @@ mod tests {
         assert_eq!(process_block_name(
                        "minecraft:stone", &list, 0.5),
                    "minecraft:stone");
+        let single_rule: &'static [ProcessorRule] = Box::leak(
+            vec![ProcessorRule::new(
+                "minecraft:stone", "minecraft:sand")]
+                .into_boxed_slice());
         assert_eq!(process_block_name(
                        "minecraft:stone",
-                       &[Processor::Rule(&[ProcessorRule::new(
-                           "minecraft:stone",
-                           "minecraft:sand")])], 0.5),
+                       &[Processor::Rule(single_rule)], 0.5),
                    "minecraft:sand");
         // Exact spend: one node per entry scanned,
         // stopping at the match.

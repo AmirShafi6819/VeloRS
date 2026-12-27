@@ -1996,7 +1996,7 @@ pub enum ContainerKind {
     Furnace, BlastFurnace, Smoker, BrewingStand, Hopper,
     Dispenser, Dropper, EnchantingTable, Anvil, Grindstone,
     Stonecutter, CartographyTable, Loom, SmithingTable, Beacon,
-    Lectern, Jukebox, Sign, Bed, Banner, DecoratedPot,
+    Lectern, Jukebox, Sign, Bed, Banner, DecoratedPot, FlowerPot,
     ChiseledBookshelf, Crafter, Campfire, CraftingTable,
     ChestMinecart, HopperMinecart, ChestBoat,
 }
@@ -2029,6 +2029,7 @@ impl ContainerKind {
             "lectern" => Self::Lectern,
             "jukebox" => Self::Jukebox,
             "decorated_pot" => Self::DecoratedPot,
+            "flower_pot" => Self::FlowerPot,
             "chiseled_bookshelf" => Self::ChiseledBookshelf,
             "crafter" => Self::Crafter,
             "campfire" | "soul_campfire" => Self::Campfire,
@@ -2069,7 +2070,8 @@ impl ContainerKind {
             | Self::SmithingTable => 3,
             Self::Stonecutter => 2,
             Self::Loom => 4,
-            Self::Beacon | Self::Lectern | Self::Jukebox | Self::DecoratedPot => 1,
+            Self::Beacon | Self::Lectern | Self::Jukebox | Self::DecoratedPot
+            | Self::FlowerPot => 1,
             Self::ChiseledBookshelf => 6,
             Self::Campfire => 4,
             Self::CraftingTable => 9,
@@ -2171,6 +2173,7 @@ impl ContainerKind {
             Self::Bed => "Bed",
             Self::Banner => "Banner",
             Self::DecoratedPot => "DecoratedPot",
+            Self::FlowerPot => "FlowerPot",
             Self::ChiseledBookshelf => "ChiseledBookshelf",
             Self::Crafter => "Crafter",
             Self::Campfire => "Campfire",
@@ -2239,7 +2242,7 @@ impl ContainerKind {
             ChestMinecart => &[(63, 0, 27)],
             ChestBoat => &[(63, 0, velors_gameplay::boats::CHEST_SLOTS)],
             HopperMinecart => &[(63, 0, 5)],
-            Sign | Bed | Banner => &[],
+            Sign | Bed | Banner | FlowerPot => &[],
         }
     }
     /// Primary FullContainerName id (first sub-container), for
@@ -2361,6 +2364,23 @@ pub struct BlockEntity {
     /// the ticker list on load, so a loaded entity
     /// joins in load order with a fresh number.
     pub ticker_seq: u64,
+    /// Lane 24 (block.furnace_start_smelt): total cook
+    /// ticks committed for the current cook cycle when
+    /// the start gate ran (mutated or vanilla), so the
+    /// per-tick recipe lookup cannot overwrite a
+    /// plugin's `total_cook_time` rewrite mid-cycle.
+    /// Cleared on cook finish and input swap/removal.
+    /// Runtime only, not persisted: after a restart a
+    /// mid-cycle furnace falls back to the recipe total
+    /// (`cook_total` itself still persists).
+    pub cook_total_override: Option<u32>,
+    /// Lane 24 (block.furnace_start_smelt): input
+    /// (`name#meta`) whose smelt start a plugin
+    /// cancelled. While that exact input sits in the
+    /// slot it does not cook and no further fuel is
+    /// peeked for it; swapping/removing the input
+    /// clears the latch. Runtime only, not persisted.
+    pub smelt_cancelled_input: Option<String>,
 }
 
 impl BlockEntity {
@@ -2395,6 +2415,8 @@ impl BlockEntity {
             last_interacted_slot: None, book_pages: 0,
             crafting_ticks: 0, crafter_triggered: false,
             cooldown_set_seq: 0, ticker_seq: 0,
+            cook_total_override: None,
+            smelt_cancelled_input: None,
         }
     }
     /// Stamp this entity's ticker join number
@@ -2468,7 +2490,8 @@ impl BlockEntity {
             // analog signal) and a campfire is not a readable
             // container; both read 0, not slot fullness.
             | ContainerKind::EnderChest
-            | ContainerKind::Campfire => return 0,
+            | ContainerKind::Campfire
+            | ContainerKind::FlowerPot => return 0,
             ContainerKind::Lectern => {
                 // Bedrock spread formula (W95); book_pages=0
                 // (unknown) falls back to a 15-spread book.
@@ -2876,6 +2899,51 @@ impl BlockEntity {
         };
         Some((stack, action))
     }
+    /// Lane50 peek-then-commit for `block.dispense`
+    /// before: the exact slot/stack/action `dispense_one`
+    /// would take for `seed`, with NO mutation, so a
+    /// plugin can cancel/rewrite before anything leaves
+    /// the dispenser. Commit with [`Self::commit_dispense`].
+    pub fn peek_dispense(&self, seed: u64)
+        -> Option<(usize, Stack,
+                   crate::inventory::items::DispenserAction)>
+    {
+        if !matches!(self.kind,
+            ContainerKind::Dispenser | ContainerKind::Dropper) {
+            return None;
+        }
+        let limit = self.kind.slot_count();
+        let filled = self.slots.iter().take(limit)
+            .filter(|s| s.as_ref().map_or(false, |s| !s.is_empty()))
+            .count();
+        if filled == 0 { return None; }
+        let pick = (seed % filled as u64) as usize;
+        let idx = self.slots.iter().enumerate().take(limit)
+            .filter(|(_, s)| s.as_ref().map_or(false, |s| !s.is_empty()))
+            .map(|(i, _)| i).nth(pick)?;
+        let mut stack = self.slots[idx].clone()?;
+        stack.count = 1;
+        let action = if self.kind == ContainerKind::Dropper {
+            crate::inventory::items::DispenserAction::DropItem
+        } else {
+            crate::inventory::items::dispenser_action(&stack.name)
+        };
+        Some((idx, stack, action))
+    }
+    /// Commit a [`Self::peek_dispense`]: remove one from
+    /// `idx` only if that slot still holds `expected`
+    /// (a plugin action during the before gate may have
+    /// changed the container; then nothing is taken and
+    /// the caller must not dispense). Returns the taken
+    /// stack (count 1, real meta/side data preserved).
+    pub fn commit_dispense(&mut self, idx: usize,
+                           expected: &str) -> Option<Stack> {
+        let slot = self.slots.get(idx)?.as_ref()?;
+        if slot.is_empty() || slot.name != expected {
+            return None;
+        }
+        self.take_slot(idx, 1)
+    }
     pub fn contents(&self) -> Vec<Stack> {
         self.slots.iter().flatten().filter(|s| !s.is_empty()).cloned().collect()
     }
@@ -2984,6 +3052,58 @@ pub fn is_brewing_ingredient(item: &str) -> bool {
 /// May `item` be placed into `slot` of a `kind` container?
 /// (Entity-level rules like crafter disabled slots live in
 /// `BlockEntity::can_place`.) Out-of-range slots reject.
+
+/// Vanilla pottable plants (Bedrock item spellings; PocketMine
+/// `BlockTypeTags::POTTABLE_PLANTS` + pitcher/eyeblossom/
+/// propagule/pale-oak rows from the 1.21.50 potted registry).
+/// Returns the canonical `minecraft:` item id to store/give, or
+/// None when the item cannot go in a flower pot. Java spellings
+/// (`dead_bush`, `azalea_bush`) normalise to Bedrock ids.
+pub fn pottable_plant(item: &str) -> Option<&'static str> {
+    Some(match vanilla_short(item)? {
+        "oak_sapling" => "minecraft:oak_sapling",
+        "spruce_sapling" => "minecraft:spruce_sapling",
+        "birch_sapling" => "minecraft:birch_sapling",
+        "jungle_sapling" => "minecraft:jungle_sapling",
+        "acacia_sapling" => "minecraft:acacia_sapling",
+        "dark_oak_sapling" => "minecraft:dark_oak_sapling",
+        "cherry_sapling" => "minecraft:cherry_sapling",
+        "pale_oak_sapling" => "minecraft:pale_oak_sapling",
+        "mangrove_propagule" => "minecraft:mangrove_propagule",
+        "azalea" | "azalea_bush" => "minecraft:azalea",
+        "flowering_azalea" | "flowering_azalea_bush" =>
+            "minecraft:flowering_azalea",
+        "fern" => "minecraft:fern",
+        "dandelion" => "minecraft:dandelion",
+        "poppy" => "minecraft:poppy",
+        "blue_orchid" => "minecraft:blue_orchid",
+        "allium" => "minecraft:allium",
+        "azure_bluet" => "minecraft:azure_bluet",
+        "red_tulip" => "minecraft:red_tulip",
+        "orange_tulip" => "minecraft:orange_tulip",
+        "white_tulip" => "minecraft:white_tulip",
+        "pink_tulip" => "minecraft:pink_tulip",
+        "oxeye_daisy" => "minecraft:oxeye_daisy",
+        "cornflower" => "minecraft:cornflower",
+        "lily_of_the_valley" => "minecraft:lily_of_the_valley",
+        "wither_rose" => "minecraft:wither_rose",
+        "torchflower" => "minecraft:torchflower",
+        "pitcher_plant" => "minecraft:pitcher_plant",
+        "open_eyeblossom" => "minecraft:open_eyeblossom",
+        "closed_eyeblossom" => "minecraft:closed_eyeblossom",
+        "red_mushroom" => "minecraft:red_mushroom",
+        "brown_mushroom" => "minecraft:brown_mushroom",
+        "crimson_fungus" => "minecraft:crimson_fungus",
+        "warped_fungus" => "minecraft:warped_fungus",
+        "crimson_roots" => "minecraft:crimson_roots",
+        "warped_roots" => "minecraft:warped_roots",
+        "deadbush" | "dead_bush" => "minecraft:deadbush",
+        "cactus" => "minecraft:cactus",
+        "bamboo" => "minecraft:bamboo",
+        _ => return None,
+    })
+}
+
 pub fn slot_accepts(kind: ContainerKind, slot: usize, item: &str) -> bool {
     use ContainerKind::*;
     if slot >= kind.slot_count() || item.is_empty()
@@ -3070,6 +3190,8 @@ pub fn slot_accepts(kind: ContainerKind, slot: usize, item: &str) -> bool {
             | "enchanted_book" | "knowledge_book")),
         Campfire => crate::crafting::cook_result(
             crate::crafting::RecipeKind::Campfire, item).is_some(),
+        // Flower pot holds exactly one pottable plant.
+        FlowerPot => pottable_plant(item).is_some(),
         // Storage / grid / free-form stations accept anything.
         _ => true,
     }
@@ -3229,7 +3351,7 @@ fn hopper_pull_slots_buf(kind: ContainerKind) -> SlotBuf {
         // pull raw food off a campfire. Chiseled bookshelf
         // falls through to all 6 slots: pull takes the first
         // non-empty slot that fits (docs/HOPPER_SIDEDNESS.md).
-        | EnderChest | Lectern | Campfire => slot_buf(&[]),
+        | EnderChest | Lectern | Campfire | FlowerPot => slot_buf(&[]),
         _ => slot_range_buf(kind.slot_count()),
     }
 }
@@ -3297,7 +3419,7 @@ fn hopper_push_slots_buf(kind: ContainerKind, item: &str) -> SlotBuf {
         EnchantingTable | Anvil | Grindstone | Stonecutter
         | CartographyTable | Loom | SmithingTable | Beacon
         | CraftingTable | Sign | Bed | Banner
-        | EnderChest | Lectern | Campfire => slot_buf(&[]),
+        | EnderChest | Lectern | Campfire | FlowerPot => slot_buf(&[]),
         ShulkerBox if is_shulker_box_item(item) => slot_buf(&[]),
         Crafter => slot_range_buf(9),
         _ => slot_range_buf(kind.slot_count()),
@@ -5229,6 +5351,31 @@ fn tracked_input_matches(
     }
 }
 
+/// Lane 25 peek (block.cook): a cook that WOULD finish
+/// this tick -- the input being consumed and the vanilla
+/// result it would produce (furnace/blast furnace/smoker
+/// result slot, or campfire pop-off). Computed without
+/// mutating; the gate returns `None` to cancel (cook
+/// holds at completion, re-peeked next tick, input and
+/// stored XP untouched) or `Some(result)` to commit with
+/// that result name (the peek value when no plugin
+/// rewrote it). A rewritten furnace result that cannot
+/// merge into the occupied result slot also holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CookPeek {
+    pub input: String,
+    pub result: String,
+    /// Lane 49: vanilla XP the finishing cook credits
+    /// to the stored pool (0 for campfire pop-off);
+    /// `inventory.smelt` may rewrite it.
+    pub xp: f32,
+}
+
+/// Server gate for the lane-25 gated cook ticks:
+/// `(position, peek) -> Option<final result name>`.
+pub type CookGateFn<'a> =
+    &'a mut dyn FnMut(BlockPos, &CookPeek) -> Option<String>;
+
 impl BlockEntity {
     /// One campfire tick (lit only; `lit` from the block's
     /// `extinguished` state). Each slot has its own 600-tick
@@ -5237,6 +5384,18 @@ impl BlockEntity {
     /// that slot's timer; an unlit campfire resets all timers
     /// (vanilla). Replaces the server's shared-timer loop.
     pub fn tick_campfire(&mut self, lit: bool) -> Vec<String> {
+        self.tick_campfire_cook_gated(lit,
+            &mut |_, peek| Some(peek.result.clone()))
+            .into_iter().map(|done| done.result).collect()
+    }
+    /// Lane 25: `tick_campfire` with the block.cook
+    /// peek/commit gate per finishing slot. Returns the
+    /// cooks actually committed (final result names);
+    /// a cancelled slot holds its timer at 599 and is
+    /// re-peeked next tick, input untouched.
+    pub fn tick_campfire_cook_gated(
+        &mut self, lit: bool, gate: CookGateFn<'_>,
+    ) -> Vec<CookPeek> {
         if self.kind != ContainerKind::Campfire {
             return Vec::new();
         }
@@ -5292,9 +5451,20 @@ impl BlockEntity {
                         format!("{name}#{meta}")
                     });
             }
-            self.campfire_timers[i] =
-                self.campfire_timers[i].saturating_add(1);
-            if self.campfire_timers[i] >= 600 {
+            if self.campfire_timers[i].saturating_add(1) >= 600 {
+                // Lane 25 peek/commit: offer the finishing
+                // cook before consuming the input.
+                let peek = CookPeek {
+                    input: current.map(|s| s.name.clone())
+                        .unwrap_or_default(),
+                    result: out.to_string(),
+                    xp: 0.0,
+                };
+                let Some(final_result) = gate(self.pos, &peek)
+                else {
+                    self.campfire_timers[i] = 599;
+                    continue;
+                };
                 self.campfire_timers[i] = 0;
                 self.take_slot(i, 1);
                 // An over-cap stack left in the slot
@@ -5313,7 +5483,13 @@ impl BlockEntity {
                             format!("{name}#{meta}")
                         });
                 }
-                done.push(out.to_string());
+                done.push(CookPeek {
+                    input: peek.input, result: final_result,
+                    xp: 0.0,
+                });
+            } else {
+                self.campfire_timers[i] =
+                    self.campfire_timers[i].saturating_add(1);
             }
         }
         if !done.is_empty() {
@@ -5364,6 +5540,112 @@ impl BlockEntity {
     }
 }
 
+/// Lane 49 gate/effect channel for `inventory.brew` /
+/// `inventory.move_item`: the container tick peeks the
+/// transfer/completion it is about to commit and asks
+/// the gate (server.rs plugin before phase) first.
+/// `None` from the gate cancels exactly that commit
+/// (brew stalls one tick with progress kept, a hopper
+/// transfer moves nothing); `Some(outcome)` commits
+/// with the outcome's rewrites. Committed transfers
+/// are appended to the caller's [`ContainerEffect`]
+/// queue for the after phase. No gate (`None` option)
+/// = the vanilla tick unchanged, and no peek payload
+/// is built (move_item is hopper-rate: the server
+/// passes a gate only when a listener exists).
+/// `inventory.smelt` is NOT here: integrator
+/// unification routes it through the one furnace
+/// completion peek ([`FurnaceGate::Cook`], result+xp)
+/// beside `block.cook`, so there is a single furnace
+/// tick and a single completion commit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContainerGate<'a> {
+    Brew {
+        pos: BlockPos,
+        ingredient: &'a str,
+        /// Aligned to bottle slots 0..3: `name#meta`
+        /// for a bottle that would transform, empty
+        /// for an untouched slot.
+        results: &'a [String],
+    },
+    MoveItem {
+        from: BlockPos,
+        to: BlockPos,
+        item: &'a str,
+        count: i32,
+        cause: &'a str,
+    },
+}
+
+/// Gate verdict rewrites (already validated/clamped by
+/// the server through `plugins::event_outcome`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContainerGateOutcome {
+    /// Aligned to bottle slots 0..3 (`name#meta`);
+    /// a missing/empty entry keeps the vanilla result.
+    Brew { results: Vec<String> },
+    /// `count <= 0` moves nothing (no effect queued).
+    MoveItem { item: String, count: i32 },
+}
+
+pub type ContainerGateFn<'a> = dyn FnMut(ContainerGate<'_>)
+    -> Option<ContainerGateOutcome> + 'a;
+
+/// One committed gated transfer/completion, queued for
+/// the server's after phase with final values.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContainerEffect {
+    Brew {
+        pos: BlockPos,
+        ingredient: String,
+        results: Vec<String>,
+    },
+    MoveItem {
+        from: BlockPos,
+        to: BlockPos,
+        item: String,
+        count: i32,
+        cause: String,
+    },
+}
+
+/// Ask the move_item gate for one transfer. No gate =
+/// vanilla (item, count) unchanged; cancelled/wrong
+/// verdict = `None` (move nothing).
+fn gate_move<'a>(
+    gate: &mut Option<&mut ContainerGateFn<'_>>,
+    from: BlockPos, to: BlockPos, item: &'a str,
+    count: i32, cause: &str,
+) -> Option<(std::borrow::Cow<'a, str>, i32)> {
+    match gate.as_mut() {
+        None => Some((std::borrow::Cow::Borrowed(item), count)),
+        Some(g) => match g(ContainerGate::MoveItem {
+            from, to, item, count, cause,
+        }) {
+            Some(ContainerGateOutcome::MoveItem {
+                item, count,
+            }) if count > 0 && !item.is_empty() => {
+                Some((std::borrow::Cow::Owned(item), count))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// The stack a gated move actually transfers: the
+/// source identity at `count`, or a plain stack when
+/// the gate rewrote the item (identity/NBT/bundle of
+/// the original must not ride onto a different item).
+fn gated_move_stack(item: &Stack, name: &str, count: i32)
+    -> Stack
+{
+    if name == item.name {
+        Stack { count, ..item.clone() }
+    } else {
+        Stack::new(name, count)
+    }
+}
+
 /// Cooking lookup injected by integrator:
 /// (station, input name) -> (output name, cook ticks, xp).
 pub type CookLookup<'a> = &'a dyn Fn(ContainerKind, &str) -> Option<(String, u32, f32)>;
@@ -5382,15 +5664,128 @@ pub fn item_remainder(item: &str) -> Option<&'static str> {
         .map(|(_, to)| *to)
 }
 
+/// Lane 24 peek: the fuel a furnace tick WOULD consume
+/// and the burn ticks it would grant (blast furnace /
+/// smoker halving already applied, so this is exactly
+/// the `burn_ticks_left`/`burn_ticks_total` a commit
+/// sets). Computed without mutating the entity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FurnaceBurnPeek {
+    pub fuel: String,
+    pub burn_time: u32,
+}
+
+/// Lane 24 peek: the input whose cook cycle WOULD start
+/// this tick (progress 0 -> cooking) and the recipe's
+/// total cook ticks. Computed without mutating.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FurnaceStartSmeltPeek {
+    pub input: String,
+    pub total_cook_time: u32,
+}
+
+/// Lane 24 gate phases, offered to the server in tick
+/// order: burn first (fuel commit decides whether the
+/// furnace is lit), then start-smelt only if the
+/// furnace will be lit and a cycle would start. The
+/// gate returns `None` to cancel that phase, or
+/// `Some(ticks)` to commit with those ticks (the peek
+/// value when no plugin rewrote it).
+pub enum FurnaceGate<'a> {
+    Burn(&'a FurnaceBurnPeek),
+    StartSmelt(&'a FurnaceStartSmeltPeek),
+    /// Lane 25: the cook finishing this tick.
+    Cook(&'a CookPeek),
+}
+
+/// Unified furnace gate verdict (integrator merge of
+/// lanes 24+25): `Cancel` refuses that phase (burn:
+/// fuel untouched, re-peeked next tick; start: latch
+/// against the input; cook: hold at completion,
+/// re-peeked next tick), `Ticks` commits a burn/start
+/// with those ticks, `CookResult` commits the cook
+/// with that result name.
+pub enum FurnaceGateVerdict {
+    Cancel,
+    Ticks(u32),
+    CookResult(String, f32),
+}
+
+/// Server gate for [`BlockEntity::tick_furnace_gated`]:
+/// `(position, phase) -> verdict`.
+pub type FurnaceGateFn<'a> = &'a mut dyn FnMut(
+    BlockPos, FurnaceGate<'_>) -> FurnaceGateVerdict;
+
+/// Vanilla furnace gate: commit every peek unchanged.
+pub fn vanilla_furnace_verdict(
+    _pos: BlockPos, gate: FurnaceGate<'_>,
+) -> FurnaceGateVerdict {
+    match gate {
+        FurnaceGate::Burn(p) =>
+            FurnaceGateVerdict::Ticks(p.burn_time),
+        FurnaceGate::StartSmelt(p) =>
+            FurnaceGateVerdict::Ticks(p.total_cook_time),
+        FurnaceGate::Cook(p) =>
+            FurnaceGateVerdict::CookResult(p.result.clone(), p.xp),
+    }
+}
+
+/// What a gated furnace tick actually committed, for
+/// the server's after-phase events. `burn` /
+/// `start_smelt` carry the FINAL committed ticks;
+/// cancelled or never-offered phases stay `None`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FurnaceTickOutcome {
+    pub lit_changed: bool,
+    pub burn: Option<FurnaceBurnPeek>,
+    pub start_smelt: Option<FurnaceStartSmeltPeek>,
+    /// Lane 25: cook committed this tick, final result.
+    pub cook: Option<CookPeek>,
+}
+
 impl BlockEntity {
     /// One furnace tick. Returns true if lit state changed (block update).
+    /// Vanilla path: the gate always commits the peek.
     pub fn tick_furnace(&mut self, cook: CookLookup, fuel: FuelLookup,
                         max_stack: &dyn Fn(&str) -> i32) -> bool {
+        self.tick_furnace_gated(cook, fuel, max_stack,
+            &mut |_, gate| match gate {
+                FurnaceGate::Burn(p) =>
+                    FurnaceGateVerdict::Ticks(p.burn_time),
+                FurnaceGate::StartSmelt(p) =>
+                    FurnaceGateVerdict::Ticks(
+                        p.total_cook_time),
+                FurnaceGate::Cook(p) =>
+                    FurnaceGateVerdict::CookResult(
+                        p.result.clone(), p.xp),
+            }).lit_changed
+    }
+
+    /// One furnace tick with a peek/commit split for
+    /// plugin events (unified lanes 24+25): the vanilla
+    /// decisions (fuel to burn, smelt cycle to start,
+    /// cook finishing) are peeked without mutation,
+    /// offered to `gate` in tick order, and only then
+    /// committed with the gate's ticks/result or not at
+    /// all when cancelled. A cancelled cook (or a
+    /// rewritten result that cannot merge into the
+    /// occupied result slot) holds progress at total-1,
+    /// input/result/stored XP untouched, re-peeked next
+    /// tick while lit; that tick's burn still
+    /// decrements, as vanilla. Everything else
+    /// (progress, decay, finish, remainder, wet sponge)
+    /// is the unchanged vanilla tick.
+    pub fn tick_furnace_gated(
+        &mut self, cook: CookLookup, fuel: FuelLookup,
+        max_stack: &dyn Fn(&str) -> i32,
+        gate: FurnaceGateFn<'_>,
+    ) -> FurnaceTickOutcome {
+        let mut outcome = FurnaceTickOutcome::default();
         // Truncated slot vec (corrupt save ticked before
         // any get_or_create pad): refuse, never panic on
         // slots[0..3] indexing below.
         if !self.kind.is_furnace() || self.slots.len() < 3 {
-            return false;
+            return outcome;
         }
         let was_lit = self.is_lit();
         let recipe = self.slots[0].as_ref().filter(|s| !s.is_empty())
@@ -5417,6 +5812,23 @@ impl BlockEntity {
             },
             None => false,
         };
+        // Lane 24: a plugin-cancelled smelt start latches
+        // against this exact input identity: it neither
+        // cooks nor peeks new fuel until swapped/removed.
+        // Identity string built only while a latch exists
+        // (never per tick on the vanilla path).
+        let input_identity = if self.smelt_cancelled_input
+            .is_some()
+        {
+            self.slots[0].as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{}#{}", s.name, s.meta))
+        } else {
+            None
+        };
+        let mut can_cook = can_cook
+            && !(input_identity.is_some()
+                && self.smelt_cancelled_input == input_identity);
         if self.burn_ticks_left == 0 && can_cook {
             // Borrow the fuel stack and extract only
             // copyable facts: cloning it deep-copied
@@ -5444,10 +5856,11 @@ impl BlockEntity {
                                 && !f.has_identity_data()
                                 && !f.bundle_non_empty()),
                     };
-                    (raw_ticks, remainder, remainder_lands)
+                    (f.name.clone(), raw_ticks, remainder,
+                     remainder_lands)
                 });
-            if let Some((raw_ticks, remainder, remainder_lands)) =
-                fuel_facts
+            if let Some((fuel_name, raw_ticks, remainder,
+                         remainder_lands)) = fuel_facts
             {
                 // Blast furnace / smoker cook in half the ticks
                 // (100 vs 200) AND burn fuel twice as fast: the
@@ -5465,9 +5878,34 @@ impl BlockEntity {
                         (raw_ticks / 2).max(1),
                     _ => raw_ticks,
                 };
-                if raw_ticks > 0 && remainder_lands {
+                // Lane 24 peek/commit: offer the vanilla
+                // burn to the gate BEFORE consuming fuel.
+                // Cancelled = fuel untouched, furnace stays
+                // unlit, and the burn is re-peeked next
+                // tick (Paper FurnaceBurnEvent semantics).
+                let peek = FurnaceBurnPeek {
+                    fuel: fuel_name, burn_time: ticks,
+                };
+                let committed = if raw_ticks > 0
+                    && remainder_lands
+                {
+                    match gate(self.pos,
+                               FurnaceGate::Burn(&peek))
+                    {
+                        FurnaceGateVerdict::Ticks(t) =>
+                            Some(t),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(final_ticks) = committed {
+                    let ticks = final_ticks.clamp(1, 1_000_000);
                     self.burn_ticks_left = ticks;
                     self.burn_ticks_total = ticks;
+                    outcome.burn = Some(FurnaceBurnPeek {
+                        fuel: peek.fuel, burn_time: ticks,
+                    });
                     self.take_slot(1, 1);
                     if let Some(remainder) = remainder {
                         match &mut self.slots[1] {
@@ -5506,15 +5944,138 @@ impl BlockEntity {
                 .map(|(_, total, _)| (*total).max(1)).unwrap_or(200);
             self.cook_input = input_key
                 .map(|(name, meta)| format!("{name}#{meta}"));
+            // Lane 24: a new input identity ends the old
+            // cycle's committed total and any cancelled-
+            // start latch against the old input.
+            self.cook_total_override = None;
+            if self.smelt_cancelled_input != input_identity {
+                self.smelt_cancelled_input = None;
+            }
+        }
+        // Lane 24 peek/commit: a cook cycle starts when
+        // progress is 0, the furnace will be lit this
+        // tick (already burning, or the burn above just
+        // committed) and vanilla can cook. Offer that
+        // start to the gate before progress moves.
+        // Cancelled latches against this input (no cook,
+        // no further fuel peek; fuel already burning
+        // keeps burning down); a rewrite commits as the
+        // cycle's total until finish/swap.
+        if can_cook && self.burn_ticks_left > 0
+            && self.cook_progress == 0
+        {
+            if let (Some((_, total, _)), Some(input)) =
+                (&recipe, self.slots[0].as_ref()
+                    .filter(|s| !s.is_empty()))
+            {
+                let peek = FurnaceStartSmeltPeek {
+                    input: input.name.clone(),
+                    total_cook_time: (*total).max(1),
+                };
+                match gate(self.pos,
+                           FurnaceGate::StartSmelt(&peek)) {
+                    FurnaceGateVerdict::Ticks(
+                        final_total) => {
+                        let total =
+                            final_total.clamp(1, 1_000_000);
+                        self.cook_total_override = Some(total);
+                        self.cook_total = total;
+                        outcome.start_smelt = Some(
+                            FurnaceStartSmeltPeek {
+                                input: peek.input,
+                                total_cook_time: total,
+                            });
+                    }
+                    _ => {
+                        self.smelt_cancelled_input = Some(
+                            format!("{}#{}", input.name,
+                                    input.meta));
+                        can_cook = false;
+                    }
+                }
+            }
         }
         if self.burn_ticks_left > 0 {
             self.burn_ticks_left -= 1;
             if can_cook {
                 let (out, total, xp) = recipe.unwrap();
-                self.cook_total = total.max(1);
-                self.cook_progress =
-                    self.cook_progress.saturating_add(1);
-                if self.cook_progress >= self.cook_total {
+                // Lane 24: the start gate's committed
+                // total wins over the per-tick recipe
+                // lookup for this cycle.
+                self.cook_total = self.cook_total_override
+                    .unwrap_or_else(|| total.max(1));
+                if self.cook_progress.saturating_add(1)
+                    >= self.cook_total
+                {
+                    // Lane 25 peek/commit: offer the
+                    // finishing cook before consuming
+                    // the input or crediting result/XP.
+                    // Integrator unification (lanes
+                    // 24+25+49): ONE completion peek
+                    // carries result + xp; the server
+                    // gate fires block.cook before then
+                    // inventory.smelt before (chained
+                    // result/xp rewrites, cancel by
+                    // either stalls), and the outcome
+                    // below drives both after phases.
+                    let peek = CookPeek {
+                        input: self.slots[0].as_ref()
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default(),
+                        result: out.clone(),
+                        xp,
+                    };
+                    let (final_result, final_xp) = match gate(
+                        self.pos, FurnaceGate::Cook(&peek))
+                    {
+                        FurnaceGateVerdict::CookResult(
+                            name, xp) => (Some(name), xp),
+                        _ => (None, xp),
+                    };
+                    let final_result = final_result
+                    .filter(|final_result| {
+                        // A rewritten result must be
+                        // able to land: empty/phantom
+                        // slot, or merge into a plain
+                        // same-name stack under its
+                        // limit (the can_cook rule,
+                        // applied to the final name).
+                        match self.slots[2].as_ref()
+                            .filter(|s| !s.is_empty())
+                        {
+                            None => true,
+                            Some(existing) =>
+                                existing.name
+                                    == *final_result
+                                && existing.meta == 0
+                                && !existing
+                                    .bundle_non_empty()
+                                && !existing
+                                    .has_identity_data()
+                                && existing.count
+                                    < stack_limit_for(
+                                        final_result,
+                                        false, max_stack),
+                        }
+                    });
+                    let Some(final_result) = final_result
+                    else {
+                        // Cancelled / unlandable rewrite:
+                        // hold at completion, re-peek
+                        // next tick.
+                        self.cook_progress =
+                            self.cook_total.saturating_sub(1);
+                        outcome.lit_changed =
+                            was_lit != self.is_lit();
+                        return outcome;
+                    };
+                    outcome.cook = Some(CookPeek {
+                        input: peek.input,
+                        result: final_result.clone(),
+                        xp: final_xp,
+                    });
+                    let out = final_result;
+                    let xp = final_xp;
                     self.cook_progress = 0;
                     let input_wet_sponge = self.slots[0]
                         .as_ref().map_or(false, |s| {
@@ -5554,6 +6115,12 @@ impl BlockEntity {
                         canonical_xp(self.xp_stored)
                             + canonical_xp(xp));
                     self.dirty = true;
+                    // Lane 24: cycle finished; the next
+                    // item is a new start-smelt peek.
+                    self.cook_total_override = None;
+                } else {
+                    self.cook_progress =
+                        self.cook_progress.saturating_add(1);
                 }
             } else {
                 self.cook_progress = self.cook_progress.saturating_sub(2);
@@ -5564,7 +6131,8 @@ impl BlockEntity {
             // or resetting instantly when the output is blocked.
             self.cook_progress = self.cook_progress.saturating_sub(2);
         }
-        was_lit != self.is_lit()
+        outcome.lit_changed = was_lit != self.is_lit();
+        outcome
     }
 
     /// Brewing: ingredient transforms every potion bottle.
@@ -5581,6 +6149,27 @@ impl BlockEntity {
     /// `None` remainder on every non-completing tick and
     /// for remainder-less ingredients.
     pub fn tick_brewing_remainder(&mut self)
+        -> (bool, Option<Stack>)
+    {
+        self.tick_brewing_remainder_gated(None, &mut Vec::new())
+    }
+
+    /// [`Self::tick_brewing_remainder`] with the
+    /// lane-49 `inventory.brew` gate: on the
+    /// completion tick the gate sees the ingredient
+    /// and the aligned `name#meta` results before any
+    /// bottle transforms or the ingredient is spent.
+    /// Cancel stalls at 1 tick left (ingredient and
+    /// bottles untouched, re-gated next tick; the
+    /// fuel charge spent at brew start is not
+    /// refunded, vanilla). A results rewrite applies
+    /// per bottle slot (`name#meta`; missing/empty
+    /// keeps the vanilla transform). Commits queue a
+    /// [`ContainerEffect::Brew`] with final results.
+    pub fn tick_brewing_remainder_gated(
+        &mut self,
+        mut gate: Option<&mut ContainerGateFn<'_>>,
+        effects: &mut Vec<ContainerEffect>)
         -> (bool, Option<Stack>)
     {
         if self.kind != ContainerKind::BrewingStand
@@ -5692,8 +6281,49 @@ impl BlockEntity {
         // outlive the bottle-slot mutation below (it
         // borrows slot 3), so this is its one clone.
         let ing_name = ing_name.to_string();
+        // Lane 49 brew gate, before any bottle
+        // transforms or the ingredient is spent.
+        let mut rewrite: Vec<String> = Vec::new();
+        if let Some(g) = gate.as_mut() {
+            let peek: Vec<String> = self.slots[..3].iter()
+                .map(|slot| match slot {
+                    Some(bottle) if !bottle.is_empty()
+                        && bottle.count == 1
+                        && !bottle.bundle_non_empty() =>
+                    {
+                        brew_transform_borrowed(
+                            &bottle.name, bottle.meta,
+                            &ing_name)
+                            .map(|(name, meta)| {
+                                format!("{name}#{meta}")
+                            })
+                            .unwrap_or_default()
+                    }
+                    _ => String::new(),
+                })
+                .collect();
+            match g(ContainerGate::Brew {
+                pos: self.pos,
+                ingredient: &ing_name,
+                results: &peek,
+            }) {
+                Some(ContainerGateOutcome::Brew { results }) => {
+                    rewrite = results;
+                }
+                // Cancelled: stall at 1 tick left,
+                // re-gated next tick.
+                _ => {
+                    self.brew_ticks_left = 1;
+                    return (false, None);
+                }
+            }
+        }
         let mut brewed = false;
-        for slot in self.slots[..3].iter_mut() {
+        let mut final_results: Vec<String> =
+            vec![String::new(); 3];
+        for (slot_idx, slot) in
+            self.slots[..3].iter_mut().enumerate()
+        {
             if let Some(bottle) = slot {
                 if bottle.is_empty() || bottle.count != 1
                     || bottle.bundle_non_empty() {
@@ -5715,6 +6345,32 @@ impl BlockEntity {
                         bottle.name = next_name;
                     }
                     bottle.meta = next_meta;
+                    // Lane 49 results rewrite for this
+                    // slot (`name#meta`; empty/missing
+                    // keeps the vanilla transform).
+                    if let Some(entry) =
+                        rewrite.get(slot_idx)
+                            .filter(|e| !e.is_empty())
+                    {
+                        let (name, meta) = match entry
+                            .rsplit_once('#')
+                        {
+                            Some((name, meta)) => (
+                                name.to_string(),
+                                meta.parse::<u32>()
+                                    .unwrap_or(bottle.meta),
+                            ),
+                            None => {
+                                (entry.clone(), bottle.meta)
+                            }
+                        };
+                        if !name.is_empty() {
+                            bottle.name = name;
+                            bottle.meta = meta;
+                        }
+                    }
+                    final_results[slot_idx] = format!(
+                        "{}#{}", bottle.name, bottle.meta);
                     // A6: bottle NBT/side data (custom
                     // name) survives the brew; only the
                     // potion form/aux changes.
@@ -5725,6 +6381,13 @@ impl BlockEntity {
         let remainder = if brewed {
             self.take_slot(3, 1);
             self.dirty = true;
+            if gate.is_some() {
+                effects.push(ContainerEffect::Brew {
+                    pos: self.pos,
+                    ingredient: ing_name.clone(),
+                    results: final_results,
+                });
+            }
             item_remainder(&ing_name)
                 .map(|name| Stack::new(name, 1))
         } else {
@@ -6771,6 +7434,40 @@ impl ContainerStore {
         roll: &mut dyn FnMut() -> f64)
         -> (bool, Vec<ComposterHopperEffect>)
     {
+        self.tick_hopper_composter_pickup(
+            pos, locked, max_stack, composter_level, roll,
+            &mut |_| {}, None, &mut Vec::new())
+    }
+    /// Unified hopper tick (lanes 26+49): vanilla
+    /// item-entity suction opportunities (`pickup`, see
+    /// lane 26) AND the `inventory.move_item` gate on
+    /// every container transfer (push, pull, composter
+    /// insert/extract; lane 49) in ONE pass, so a
+    /// transfer is never gated/moved twice. Move gate:
+    /// cancel moves nothing for that candidate (other
+    /// candidates/pull still gate separately), a count
+    /// rewrite moves up to that many (clamped to the
+    /// source stack; a partial fit commits the fitted
+    /// part), an item rewrite renames the moved stack
+    /// (meta reset on rename). Composter transfers
+    /// honour cancel only (count/item rewrites would
+    /// mint compost/bone meal). Commits queue
+    /// [`ContainerEffect::MoveItem`] with the
+    /// actually-moved count. Cooldown is set iff
+    /// something actually moved, as vanilla. Suction
+    /// (item entities) is NOT a move_item transfer: it
+    /// fires `inventory.hopper_pickup` server-side
+    /// after this pass, as lane 26 built it.
+    pub fn tick_hopper_composter_pickup(
+        &mut self, pos: BlockPos, locked: bool,
+        max_stack: &dyn Fn(&str) -> i32,
+        composter_level: &dyn Fn(BlockPos) -> Option<i32>,
+        roll: &mut dyn FnMut() -> f64,
+        pickup: &mut dyn FnMut(BlockPos),
+        mut gate: Option<&mut ContainerGateFn<'_>>,
+        effects_out: &mut Vec<ContainerEffect>)
+        -> (bool, Vec<ComposterHopperEffect>)
+    {
         let pos = self.stored(pos);
         let (facing, cooldown) = match self.entities.get(&pos) {
             Some(e) if e.kind == ContainerKind::Hopper => {
@@ -6890,9 +7587,34 @@ impl ContainerStore {
                     crate::block_tick::ComposterUse::Fill {
                         new_level, layer_added, schedule_ready,
                     } => {
+                        // Lane 49 move_item gate (cancel
+                        // only here): a cancelled spend
+                        // tries the next candidate.
+                        let item_name = self.entities[&pos]
+                            .slots[idx].as_ref()
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default();
+                        if gate_move(
+                            &mut gate, pos, target,
+                            &item_name, 1,
+                            "hopper_composter_insert",
+                        ).is_none() {
+                            continue;
+                        }
                         self.entities.get_mut(&pos).unwrap()
                             .take_slot(idx, 1);
                         moved = true;
+                        if gate.is_some() {
+                            effects_out.push(
+                                ContainerEffect::MoveItem {
+                                    from: pos, to: target,
+                                    item: item_name,
+                                    count: 1,
+                                    cause:
+                                        "hopper_composter_insert"
+                                            .into(),
+                                });
+                        }
                         effects.push(
                             ComposterHopperEffect::Insert {
                                 pos: target,
@@ -6917,11 +7639,10 @@ impl ContainerStore {
                     Some(s) if !s.is_empty() => s,
                     _ => continue,
                 };
-                let one = Stack { count: 1, ..item };
                 let kind = self.entities[&target].kind;
                 // Stack-buffer routing, no heap Vec per
                 // candidate (see `SlotBuf`).
-                let (slots_buf, slots_len) =
+                let (mut slots_buf, mut slots_len) =
                     if kind == ContainerKind::Crafter {
                         let (order, n) = crafter_insert_order_buf(
                             &self.entities[&target]);
@@ -6936,13 +7657,38 @@ impl ContainerStore {
                         // fuel only / brewing
                         // bottles+fuel).
                         hopper_push_slots_face_buf(
-                            kind, &one.name,
+                            kind, &item.name,
                             facing == (0, -1, 0))
                     };
-                let slots = &slots_buf[..slots_len];
-                if slots.is_empty() {
+                if slots_len == 0 {
                     continue;
                 }
+                // Lane 49 move_item gate (push): only
+                // once routing says this candidate can
+                // move at all.
+                let Some((moved_name, want)) = gate_move(
+                    &mut gate, pos, target, &item.name, 1,
+                    "hopper_push",
+                ) else {
+                    continue;
+                };
+                let want = want.min(item.count);
+                if moved_name.as_ref() != item.name
+                    && kind != ContainerKind::Crafter
+                {
+                    let (buf, len) =
+                        hopper_push_slots_face_buf(
+                            kind, &moved_name,
+                            facing == (0, -1, 0));
+                    slots_buf = buf;
+                    slots_len = len;
+                    if slots_len == 0 {
+                        continue;
+                    }
+                }
+                let slots = &slots_buf[..slots_len];
+                let one = gated_move_stack(
+                    &item, &moved_name, want);
                 // Bedrock: an item pushed into an EMPTY
                 // hopper starts that hopper's own 8-tick
                 // cooldown (Java: 7); pushing into a
@@ -6978,12 +7724,25 @@ impl ContainerStore {
                         leftover = Some(rest);
                     }
                 }
-                if leftover.is_none() {
+                let inserted = want
+                    - leftover.as_ref()
+                        .map_or(0, |rest| rest.count);
+                if inserted > 0 {
                     if let Some(mask) = shelf_mask {
                         self.entities.get_mut(&target).unwrap()
                             .bookshelf_sync_from_mask(mask);
                     }
-                    self.entities.get_mut(&pos).unwrap().take_slot(idx, 1);
+                    self.entities.get_mut(&pos).unwrap()
+                        .take_slot(idx, inserted);
+                    if gate.is_some() {
+                        effects_out.push(
+                            ContainerEffect::MoveItem {
+                                from: pos, to: target,
+                                item: moved_name.into_owned(),
+                                count: inserted,
+                                cause: "hopper_push".into(),
+                            });
+                    }
                     if empty_hopper_target {
                         let seq = self.tick_seq;
                         let recv = self.entities
@@ -7014,12 +7773,30 @@ impl ContainerStore {
             composter_level(above)
         };
         if let Some(level) = composter_above {
-            if composter_hopper_extract_ready(level) {
+            if composter_hopper_extract_ready(level)
+                && gate_move(
+                    &mut gate, above, pos,
+                    "minecraft:bone_meal", 1,
+                    "hopper_composter_extract",
+                ).is_some()
+            {
                 let meal = Stack::new("minecraft:bone_meal", 1);
                 let leftover = self.entities.get_mut(&pos).unwrap()
                     .add_item(meal, max_stack);
                 if leftover.is_none() {
                     moved = true;
+                    if gate.is_some() {
+                        effects_out.push(
+                            ContainerEffect::MoveItem {
+                                from: above, to: pos,
+                                item: "minecraft:bone_meal"
+                                    .into(),
+                                count: 1,
+                                cause:
+                                    "hopper_composter_extract"
+                                        .into(),
+                            });
+                    }
                     effects.push(ComposterHopperEffect::Extract {
                         pos: above,
                     });
@@ -7032,6 +7809,29 @@ impl ContainerStore {
             let primary = self.double_chest_primary(&above)
                 .unwrap_or(above);
             let partner = self.valid_partner(&primary);
+            // Vanilla suction (lane 26): no container entity
+            // above at all -> suck item entities from the
+            // block space above instead of pulling. A
+            // container above (even empty/unpullable, even a
+            // slotless station entity) blocks suction, as
+            // does a composter above (handled above). Full
+            // after this tick's push records nothing: the
+            // server peek would fit 0 of everything.
+            if !self.entities.contains_key(&self.stored(primary))
+                && partner.map_or(true, |p|
+                    !self.entities.contains_key(&self.stored(p)))
+            {
+                let full = self.entities[&pos].slots.len()
+                        >= ContainerKind::Hopper.slot_count()
+                    && self.entities[&pos].slots.iter()
+                    .take(ContainerKind::Hopper.slot_count())
+                    .all(|s| s.as_ref().map_or(false, |s|
+                        !s.is_empty()
+                            && s.count >= max_stack(&s.name).max(1)));
+                if !full {
+                    pickup(pos);
+                }
+            }
             let sources = [Some(primary), partner];
             'pull: for src_pos in sources.into_iter().flatten() {
                 // Kind/cooldown only: cloning the whole
@@ -7083,16 +7883,39 @@ impl ContainerStore {
                     {
                         continue;
                     }
-                    let one = Stack { count: 1, ..item };
+                    // Lane 49 move_item gate (pull).
+                    let Some((moved_name, want)) = gate_move(
+                        &mut gate, src_pos, pos,
+                        &item.name, 1, "hopper_pull",
+                    ) else {
+                        continue;
+                    };
+                    let want = want.min(item.count);
+                    let one = gated_move_stack(
+                        &item, &moved_name, want);
                     let shelf_mask = (src_kind
                         == ContainerKind::ChiseledBookshelf)
                         .then(|| self.entities[&src_pos]
                             .bookshelf_occupied_mask());
                     let leftover = self.entities.get_mut(&pos).unwrap()
                         .add_item(one, max_stack);
-                    if leftover.is_none() {
+                    let inserted = want
+                        - leftover.as_ref()
+                            .map_or(0, |rest| rest.count);
+                    if inserted > 0 {
                         self.entities.get_mut(&src_pos).unwrap()
-                            .take_slot(idx, 1);
+                            .take_slot(idx, inserted);
+                        if gate.is_some() {
+                            effects_out.push(
+                                ContainerEffect::MoveItem {
+                                    from: src_pos, to: pos,
+                                    item: moved_name
+                                        .into_owned(),
+                                    count: inserted,
+                                    cause: "hopper_pull"
+                                        .into(),
+                                });
+                        }
                         if let Some(mask) = shelf_mask {
                             self.entities.get_mut(&src_pos)
                                 .unwrap()
@@ -7111,6 +7934,53 @@ impl ContainerStore {
         (moved, effects)
     }
 
+    /// Peek (lane 26): how many of `stack` would fit into
+    /// the hopper (or hopper minecart) at `pos` right now,
+    /// simulated on a slot clone through the real
+    /// `add_item` merge/cap rules -- no mutation, so the
+    /// server can fire `inventory.hopper_pickup` before
+    /// (cancel/count rewrite) knowing the vanilla take
+    /// `min(stack.count, peek)`. 0 when absent/empty/full.
+    pub fn hopper_pickup_peek(
+        &self, pos: BlockPos, stack: &Stack,
+        max_stack: &dyn Fn(&str) -> i32) -> i32
+    {
+        if stack.is_empty() {
+            return 0;
+        }
+        let Some(e) = self.get(&pos) else { return 0 };
+        let mut sim = BlockEntity::new(e.kind, e.pos);
+        sim.slots = e.slots.clone();
+        sim.disabled_slots = e.disabled_slots;
+        let leftover = sim.add_item(stack.clone(), max_stack);
+        (stack.count
+            - leftover.map(|s| s.count).unwrap_or(0)).max(0)
+    }
+    /// Commit (lane 26): insert `stack` (already gated:
+    /// count = the approved take) into the hopper/cart at
+    /// `pos`; returns how many actually landed (the peek
+    /// guarantees all of them unless state moved under
+    /// the gate). The caller decrements/removes the item
+    /// entity by exactly this many and spends the
+    /// transfer cooldown iff it is > 0.
+    pub fn hopper_pickup_commit(
+        &mut self, pos: BlockPos, stack: Stack,
+        max_stack: &dyn Fn(&str) -> i32) -> i32
+    {
+        let count = stack.count;
+        if count <= 0 {
+            return 0;
+        }
+        let Some(e) = self.get_mut(&pos) else { return 0 };
+        let leftover = e.add_item(stack, max_stack);
+        let inserted =
+            (count - leftover.map(|s| s.count).unwrap_or(0))
+                .max(0);
+        if inserted > 0 {
+            e.dirty = true;
+        }
+        inserted
+    }
     /// Queued-but-undrained brewing remainders. A count
     /// that keeps growing across ticks means the server
     /// is not draining (queue leak); it must return to
@@ -7155,11 +8025,73 @@ impl ContainerStore {
         -> (Vec<BlockPos>, Vec<ComposterHopperEffect>,
             Vec<(BlockPos, Stack)>)
     {
-        let (changed, effects) = self.tick_all_composter(
+        self.tick_all_composter_draining_pickup(
             cook, fuel, max_stack, hopper_locked,
-            composter_level, chunk_pending, roll);
+            composter_level, chunk_pending, roll, &mut |_| {})
+    }
+    /// `tick_all_composter_draining` plus the lane-26
+    /// hopper suction opportunities (see
+    /// `tick_hopper_composter_pickup`): `pickup(pos)` is
+    /// called once per hopper whose pull branch found no
+    /// container/composter above and room to suck; the
+    /// server peek/gate/commit runs right after this
+    /// returns, same tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_all_composter_draining_pickup(
+        &mut self, cook: CookLookup, fuel: FuelLookup,
+        max_stack: &dyn Fn(&str) -> i32,
+        hopper_locked: &dyn Fn(BlockPos) -> bool,
+        composter_level: &dyn Fn(BlockPos) -> Option<i32>,
+        chunk_pending: &dyn Fn(i32, i32, i32) -> bool,
+        roll: &mut dyn FnMut() -> f64,
+        pickup: &mut dyn FnMut(BlockPos))
+        -> (Vec<BlockPos>, Vec<ComposterHopperEffect>,
+            Vec<(BlockPos, Stack)>)
+    {
+        let (changed, effects, _outcomes) =
+            self.tick_all_composter_gated(
+                cook, fuel, max_stack, hopper_locked,
+                composter_level, chunk_pending, roll,
+                &mut vanilla_furnace_verdict, pickup, None,
+                &mut Vec::new());
         let remainders = self.drain_brew_remainders();
         (changed, effects, remainders)
+    }
+    /// Unified (lanes 24+25+26+49):
+    /// `tick_all_composter_draining` with the furnace
+    /// peek/commit gate (burn/start/cook+smelt), the
+    /// lane-26 hopper suction opportunities and the
+    /// lane-49 brew/move_item container gate, all in
+    /// ONE ticker pass. Returns (lit-changed,
+    /// composter effects, brew remainders, furnace
+    /// outcomes, committed brew/move_item effects) for
+    /// the server's after phases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_all_composter_draining_gated(
+        &mut self, cook: CookLookup, fuel: FuelLookup,
+        max_stack: &dyn Fn(&str) -> i32,
+        hopper_locked: &dyn Fn(BlockPos) -> bool,
+        composter_level: &dyn Fn(BlockPos) -> Option<i32>,
+        chunk_pending: &dyn Fn(i32, i32, i32) -> bool,
+        roll: &mut dyn FnMut() -> f64,
+        furnace_gate: FurnaceGateFn<'_>,
+        pickup: &mut dyn FnMut(BlockPos),
+        gate: Option<&mut ContainerGateFn<'_>>)
+        -> (Vec<BlockPos>, Vec<ComposterHopperEffect>,
+            Vec<(BlockPos, Stack)>,
+            Vec<(BlockPos, FurnaceTickOutcome)>,
+            Vec<ContainerEffect>)
+    {
+        let mut container_effects = Vec::new();
+        let (changed, effects, furnace_outcomes) =
+            self.tick_all_composter_gated(
+                cook, fuel, max_stack, hopper_locked,
+                composter_level, chunk_pending, roll,
+                furnace_gate, pickup, gate,
+                &mut container_effects);
+        let remainders = self.drain_brew_remainders();
+        (changed, effects, remainders, furnace_outcomes,
+         container_effects)
     }
     /// Tick every furnace/brewing/hopper. Returns positions whose lit
     /// state changed (caller sends block updates). Brewing
@@ -7224,10 +8156,60 @@ impl ContainerStore {
         roll: &mut dyn FnMut() -> f64)
         -> (Vec<BlockPos>, Vec<ComposterHopperEffect>)
     {
+        self.tick_all_composter_pickup(
+            cook, fuel, max_stack, hopper_locked,
+            composter_level, chunk_pending, roll, &mut |_| {})
+    }
+    /// `tick_all_composter` plus lane-26 hopper suction
+    /// opportunities forwarded to each hopper tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_all_composter_pickup(
+        &mut self, cook: CookLookup, fuel: FuelLookup,
+        max_stack: &dyn Fn(&str) -> i32,
+        hopper_locked: &dyn Fn(BlockPos) -> bool,
+        composter_level: &dyn Fn(BlockPos) -> Option<i32>,
+        chunk_pending: &dyn Fn(i32, i32, i32) -> bool,
+        roll: &mut dyn FnMut() -> f64,
+        pickup: &mut dyn FnMut(BlockPos))
+        -> (Vec<BlockPos>, Vec<ComposterHopperEffect>)
+    {
+        let (changed, effects, _outcomes) =
+            self.tick_all_composter_gated(
+                cook, fuel, max_stack, hopper_locked,
+                composter_level, chunk_pending, roll,
+                &mut vanilla_furnace_verdict, pickup, None,
+                &mut Vec::new());
+        (changed, effects)
+    }
+    /// Unified gated body of `tick_all_composter`
+    /// (lanes 24+25+26+49): same merged ticker pass,
+    /// furnace ticks run through
+    /// [`BlockEntity::tick_furnace_gated`], committed
+    /// burn/start/cook outcomes are returned in ticker
+    /// order, and hopper suction opportunities are
+    /// reported through `pickup`, and brew/
+    /// move_item transfers gate through `gate`
+    /// queueing committed effects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_all_composter_gated(
+        &mut self, cook: CookLookup, fuel: FuelLookup,
+        max_stack: &dyn Fn(&str) -> i32,
+        hopper_locked: &dyn Fn(BlockPos) -> bool,
+        composter_level: &dyn Fn(BlockPos) -> Option<i32>,
+        chunk_pending: &dyn Fn(i32, i32, i32) -> bool,
+        roll: &mut dyn FnMut() -> f64,
+        furnace_gate: FurnaceGateFn<'_>,
+        pickup: &mut dyn FnMut(BlockPos),
+        mut gate: Option<&mut ContainerGateFn<'_>>,
+        container_effects: &mut Vec<ContainerEffect>)
+        -> (Vec<BlockPos>, Vec<ComposterHopperEffect>,
+            Vec<(BlockPos, FurnaceTickOutcome)>)
+    {
         self.tick_seq = self.tick_seq.wrapping_add(1);
         self.ensure_ticker_seqs();
         let mut changed = Vec::new();
         let mut effects = Vec::new();
+        let mut furnace_outcomes = Vec::new();
         // Velors `block_entity_ticks` owns the tick decision:
         // `ticker_name_bedrock_id` says which block entities tick
         // and as what (no ticker -> never ticks here), and
@@ -7298,15 +8280,27 @@ impl ContainerStore {
         for (pos, ticker, _) in positions.iter() {
             match *ticker {
                 "furnace" | "blast_furnace" | "smoker" => {
-                    if self.entities.get_mut(pos).unwrap()
-                        .tick_furnace(cook, fuel, max_stack) {
+                    let outcome = self.entities
+                        .get_mut(pos).unwrap()
+                        .tick_furnace_gated(
+                            cook, fuel, max_stack,
+                            &mut *furnace_gate);
+                    if outcome.lit_changed {
                         changed.push(*pos);
+                    }
+                    if outcome.burn.is_some()
+                        || outcome.start_smelt.is_some()
+                        || outcome.cook.is_some()
+                    {
+                        furnace_outcomes.push((*pos, outcome));
                     }
                 }
                 "brewing_stand" => {
                     let (_completed, remainder) = self.entities
                         .get_mut(pos).unwrap()
-                        .tick_brewing_remainder();
+                        .tick_brewing_remainder_gated(
+                            gate.as_deref_mut(),
+                            container_effects);
                     if let Some(remainder) = remainder {
                         self.pending_brew_remainders
                             .push((*pos, remainder));
@@ -7314,15 +8308,17 @@ impl ContainerStore {
                 }
                 "hopper" => {
                     let (_, mut fx) = self
-                        .tick_hopper_composter(
+                        .tick_hopper_composter_pickup(
                             *pos, hopper_locked(*pos),
-                            max_stack, composter_level, roll);
+                            max_stack, composter_level, roll,
+                            pickup, gate.as_deref_mut(),
+                            container_effects);
                     effects.append(&mut fx);
                 }
                 _ => {}
             }
         }
-        (changed, effects)
+        (changed, effects, furnace_outcomes)
     }
 
     // ---- persistence: one line per entity, tab-separated --------------
@@ -8427,6 +9423,7 @@ fn parse_kind(name: &str) -> Option<ContainerKind> {
         "SmithingTable" => SmithingTable, "Beacon" => Beacon,
         "Lectern" => Lectern, "Jukebox" => Jukebox, "Sign" => Sign,
         "Bed" => Bed, "Banner" => Banner, "DecoratedPot" => DecoratedPot,
+        "FlowerPot" => FlowerPot,
         "ChiseledBookshelf" => ChiseledBookshelf, "Crafter" => Crafter,
         "Campfire" => Campfire, "CraftingTable" => CraftingTable,
         "ChestMinecart" => ChestMinecart, "HopperMinecart" => HopperMinecart,
@@ -8457,6 +9454,27 @@ mod tests {
         assert_eq!(ContainerKind::from_block("minecraft:purple_shulker_box"),
                    Some(ContainerKind::ShulkerBox));
         assert_eq!(ContainerKind::from_block("minecraft:stone"), None);
+        assert_eq!(ContainerKind::from_block("minecraft:flower_pot"),
+                   Some(ContainerKind::FlowerPot));
+        assert_eq!(ContainerKind::FlowerPot.slot_count(), 1);
+        assert_eq!(ContainerKind::FlowerPot.block_entity_id(),
+                   Some("FlowerPot"));
+        assert_eq!(pottable_plant("minecraft:poppy"),
+                   Some("minecraft:poppy"));
+        assert_eq!(pottable_plant("minecraft:dead_bush"),
+                   Some("minecraft:deadbush"));
+        assert_eq!(pottable_plant("minecraft:pitcher_plant"),
+                   Some("minecraft:pitcher_plant"));
+        assert_eq!(pottable_plant("minecraft:stone"), None);
+        assert_eq!(pottable_plant("other:poppy"), None);
+        assert!(slot_accepts(ContainerKind::FlowerPot, 0,
+                             "minecraft:oak_sapling"));
+        assert!(!slot_accepts(ContainerKind::FlowerPot, 0,
+                              "minecraft:stone"));
+        assert!(hopper_push_slots(ContainerKind::FlowerPot,
+                                  "minecraft:poppy").is_empty());
+        assert!(hopper_pull_slots(ContainerKind::FlowerPot)
+            .is_empty());
         assert_eq!(ContainerKind::Chest.slot_count(), 27);
         assert_eq!(ContainerKind::Hopper.slot_count(), 5);
     }
@@ -8485,6 +9503,236 @@ mod tests {
         assert!(e.slots[0].is_none() && e.slots[1].is_none());
         assert!(lit_changes >= 1);
         assert!((e.xp_stored - 1.4).abs() < 0.001);
+    }
+    #[test]
+    fn lane24_furnace_burn_cancel_and_mutate() {
+        // Cancelled burn: fuel untouched, unlit, no
+        // start offered, re-peeked next tick.
+        let mut e = BlockEntity::new(ContainerKind::Furnace,
+            BlockPos::new(0, 0, 64, 0));
+        e.slots[0] = Some(Stack::new("minecraft:raw_iron", 1));
+        e.slots[1] = Some(Stack::new("minecraft:coal", 1));
+        let mut peeks: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let out = e.tick_furnace_gated(&cook, &fuel, &cap,
+                &mut |_, gate| match gate {
+                    FurnaceGate::Burn(p) => {
+                        peeks.push(format!(
+                            "burn {} {}", p.fuel, p.burn_time));
+                        FurnaceGateVerdict::Cancel
+                    }
+                    FurnaceGate::StartSmelt(p) => {
+                        peeks.push(format!(
+                            "start {} {}", p.input,
+                            p.total_cook_time));
+                        FurnaceGateVerdict::Ticks(
+                            p.total_cook_time)
+                    }
+                    FurnaceGate::Cook(p) =>
+                        FurnaceGateVerdict::CookResult(
+                            p.result.clone(), p.xp),
+                });
+            assert_eq!(out, FurnaceTickOutcome::default());
+        }
+        assert_eq!(peeks, vec![
+            "burn minecraft:coal 1600".to_string(),
+            "burn minecraft:coal 1600".to_string()]);
+        assert_eq!(e.slots[1].as_ref().unwrap().count, 1);
+        assert_eq!((e.burn_ticks_left, e.cook_progress), (0, 0));
+        // Mutated burn + start commit their ticks; the
+        // next item on the same fuel starts a new cycle.
+        let mut starts = 0;
+        let mut burns = 0;
+        e.slots[0] = Some(Stack::new("minecraft:raw_iron", 2));
+        for tick in 0..6 {
+            let out = e.tick_furnace_gated(&cook, &fuel, &cap,
+                &mut |_, gate| match gate {
+                    FurnaceGate::Burn(_) =>
+                        FurnaceGateVerdict::Ticks(10),
+                    FurnaceGate::StartSmelt(_) =>
+                        FurnaceGateVerdict::Ticks(5),
+                    FurnaceGate::Cook(p) =>
+                        FurnaceGateVerdict::CookResult(
+                            p.result.clone(), p.xp),
+                });
+            burns += out.burn.is_some() as u32;
+            starts += out.start_smelt.is_some() as u32;
+            if tick == 0 {
+                assert_eq!(out.burn.unwrap().burn_time, 10);
+                assert_eq!(out.start_smelt.unwrap()
+                    .total_cook_time, 5);
+                assert_eq!(e.burn_ticks_total, 10);
+                assert_eq!(e.cook_total, 5);
+            }
+        }
+        assert_eq!((burns, starts), (1, 2));
+        assert_eq!(e.slots[2].as_ref().unwrap().count, 1);
+        assert_eq!(e.cook_progress, 1);
+    }
+    #[test]
+    fn lane24_furnace_start_cancel_latch_and_peek_halving() {
+        // Cancelled start: the burn already committed
+        // keeps burning down, but no cook, no re-peek
+        // and no further fuel while that input sits.
+        let mut e = BlockEntity::new(ContainerKind::Furnace,
+            BlockPos::new(0, 0, 64, 0));
+        e.slots[0] = Some(Stack::new("minecraft:raw_iron", 1));
+        e.slots[1] = Some(Stack::new("minecraft:coal", 2));
+        let mut peeks = 0;
+        for _ in 0..3 {
+            e.tick_furnace_gated(&cook, &fuel, &cap,
+                &mut |_, gate| {
+                    peeks += 1;
+                    match gate {
+                        FurnaceGate::Burn(p) =>
+                            FurnaceGateVerdict::Ticks(
+                                p.burn_time),
+                        FurnaceGate::StartSmelt(_) =>
+                            FurnaceGateVerdict::Cancel,
+                        FurnaceGate::Cook(p) =>
+                            FurnaceGateVerdict::CookResult(
+                                p.result.clone(), p.xp),
+                    }
+                });
+        }
+        assert_eq!(peeks, 2); // one burn + one start only
+        assert_eq!(e.cook_progress, 0);
+        assert_eq!(e.slots[1].as_ref().unwrap().count, 1);
+        assert!(e.burn_ticks_left > 0);
+        // Removing then reinserting the input clears it.
+        e.slots[0] = None;
+        e.tick_furnace(&cook, &fuel, &cap);
+        e.slots[0] = Some(Stack::new("minecraft:raw_iron", 1));
+        let out = e.tick_furnace_gated(&cook, &fuel, &cap,
+            &mut |_, gate| match gate {
+                FurnaceGate::Burn(p) =>
+                    FurnaceGateVerdict::Ticks(p.burn_time),
+                FurnaceGate::StartSmelt(p) =>
+                    FurnaceGateVerdict::Ticks(
+                        p.total_cook_time),
+                FurnaceGate::Cook(p) =>
+                    FurnaceGateVerdict::CookResult(
+                        p.result.clone(), p.xp),
+            });
+        assert!(out.start_smelt.is_some());
+        assert_eq!(e.cook_progress, 1);
+        // Smoker peek carries post-halving burn ticks.
+        let mut s = BlockEntity::new(ContainerKind::Smoker,
+            BlockPos::new(0, 0, 64, 0));
+        s.slots[0] = Some(Stack::new("minecraft:beef", 1));
+        s.slots[1] = Some(Stack::new("minecraft:coal", 1));
+        let mut seen: Vec<String> = Vec::new();
+        s.tick_furnace_gated(&cook, &fuel, &cap,
+            &mut |_, gate| match gate {
+                FurnaceGate::Burn(p) => {
+                    seen.push(format!("burn {}", p.burn_time));
+                    FurnaceGateVerdict::Ticks(p.burn_time)
+                }
+                FurnaceGate::StartSmelt(p) => {
+                    seen.push(format!(
+                        "start {}", p.total_cook_time));
+                    FurnaceGateVerdict::Ticks(
+                        p.total_cook_time)
+                }
+                FurnaceGate::Cook(p) =>
+                    FurnaceGateVerdict::CookResult(
+                        p.result.clone(), p.xp),
+            });
+        assert_eq!(seen, vec!["burn 800".to_string(),
+                              "start 100".to_string()]);
+    }
+    #[test]
+    fn lane25_cook_cancel_hold_and_result_rewrite() {
+        // Furnace at completion: cancel holds progress
+        // at total-1, input/result/XP untouched, and the
+        // cook is re-peeked next tick; a rewrite then
+        // commits the rewritten result (+ vanilla XP).
+        let mut e = BlockEntity::new(ContainerKind::Furnace,
+            BlockPos::new(0, 0, 64, 0));
+        e.slots[0] = Some(Stack::new("minecraft:raw_iron", 1));
+        e.burn_ticks_left = 100;
+        e.burn_ticks_total = 100;
+        e.cook_progress = 199;
+        e.cook_input = Some("minecraft:raw_iron#0".into());
+        let mut peeks = 0;
+        for _ in 0..2 {
+            let committed = e.tick_furnace_gated(
+                &cook, &fuel, &cap, &mut |_, gate| match gate {
+                    FurnaceGate::Cook(peek) => {
+                        peeks += 1;
+                        assert_eq!(peek.input,
+                                   "minecraft:raw_iron");
+                        assert_eq!(peek.result,
+                                   "minecraft:iron_ingot");
+                        FurnaceGateVerdict::Cancel
+                    }
+                    FurnaceGate::Burn(p) =>
+                        FurnaceGateVerdict::Ticks(p.burn_time),
+                    FurnaceGate::StartSmelt(p) =>
+                        FurnaceGateVerdict::Ticks(
+                            p.total_cook_time),
+                }).cook;
+            assert_eq!(committed, None);
+            assert_eq!(e.cook_progress, 199);
+            assert_eq!(e.slots[0].as_ref().unwrap().count, 1);
+            assert!(e.slots[2].is_none());
+            assert_eq!(e.xp_stored, 0.0);
+        }
+        assert_eq!(peeks, 2);
+        let committed = e.tick_furnace_gated(
+            &cook, &fuel, &cap, &mut |_, gate| match gate {
+                FurnaceGate::Cook(p) =>
+                    FurnaceGateVerdict::CookResult(
+                        "minecraft:gold_ingot".into(), p.xp),
+                FurnaceGate::Burn(p) =>
+                    FurnaceGateVerdict::Ticks(p.burn_time),
+                FurnaceGate::StartSmelt(p) =>
+                    FurnaceGateVerdict::Ticks(
+                        p.total_cook_time),
+            }).cook;
+        assert_eq!(committed.unwrap().result,
+                   "minecraft:gold_ingot");
+        assert_eq!(e.slots[2].as_ref().unwrap().name,
+                   "minecraft:gold_ingot");
+        assert!(e.slots[0].is_none());
+        assert!((e.xp_stored - 0.7).abs() < 0.001);
+        // Rewrite that cannot merge into the occupied
+        // result slot holds instead of overwriting it.
+        e.slots[0] = Some(Stack::new("minecraft:raw_iron", 1));
+        e.cook_progress = 199;
+        e.cook_input = Some("minecraft:raw_iron#0".into());
+        let committed = e.tick_furnace_gated(
+            &cook, &fuel, &cap, &mut |_, gate| match gate {
+                FurnaceGate::Cook(p) =>
+                    FurnaceGateVerdict::CookResult(
+                        "minecraft:diamond".into(), p.xp),
+                FurnaceGate::Burn(p) =>
+                    FurnaceGateVerdict::Ticks(p.burn_time),
+                FurnaceGate::StartSmelt(p) =>
+                    FurnaceGateVerdict::Ticks(
+                        p.total_cook_time),
+            }).cook;
+        assert_eq!(committed, None);
+        assert_eq!(e.slots[2].as_ref().unwrap().name,
+                   "minecraft:gold_ingot");
+        assert_eq!(e.slots[0].as_ref().unwrap().count, 1);
+        // Campfire: cancel holds the timer at 599.
+        let mut cf = BlockEntity::new(ContainerKind::Campfire,
+            BlockPos::new(0, 1, 64, 0));
+        cf.slots[0] = Some(Stack::new("minecraft:beef", 1));
+        cf.campfire_timers[0] = 599;
+        cf.campfire_inputs[0] =
+            Some("minecraft:beef#0".into());
+        let done = cf.tick_campfire_cook_gated(
+            true, &mut |_, _| None);
+        assert!(done.is_empty());
+        assert_eq!(cf.campfire_timers[0], 599);
+        assert_eq!(cf.slots[0].as_ref().unwrap().count, 1);
+        let done = cf.tick_campfire_cook_gated(
+            true, &mut |_, peek| Some(peek.result.clone()));
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].input, "minecraft:beef");
+        assert!(cf.slots[0].is_none());
     }
     #[test]
     fn chest_blocked_by_above_vanilla() {
@@ -9067,6 +10315,66 @@ mod tests {
         store.tick_all(&cook, &fuel, &cap);
         assert_eq!(store.get(&dst).unwrap().contents()
             .iter().map(|s| s.count).sum::<i32>(), 1);
+    }
+    #[test]
+    fn lane26_hopper_suck_opportunity_and_peek_commit() {
+        let cap = |_: &str| 64;
+        let hop = BlockPos::new(0, 0, 65, 0);
+        // No container above, room: opportunity recorded.
+        let mut store = ContainerStore::new();
+        store.get_or_create(ContainerKind::Hopper, hop);
+        let mut opps = Vec::new();
+        store.tick_hopper_composter_pickup(
+            hop, false, &cap, &|_| None, &mut || 0.0,
+            &mut |p| opps.push(p), None, &mut Vec::new());
+        assert_eq!(opps, vec![hop]);
+        // Locked: never reaches the pull branch.
+        opps.clear();
+        store.tick_hopper_composter_pickup(
+            hop, true, &cap, &|_| None, &mut || 0.0,
+            &mut |p| opps.push(p), None, &mut Vec::new());
+        assert!(opps.is_empty());
+        // Container above (even empty) blocks suction.
+        store.get_or_create(
+            ContainerKind::Chest, BlockPos::new(0, 0, 66, 0));
+        store.tick_hopper_composter_pickup(
+            hop, false, &cap, &|_| None, &mut || 0.0,
+            &mut |p| opps.push(p), None, &mut Vec::new());
+        assert!(opps.is_empty());
+        // Peek/commit: merge room only, no mutation on peek.
+        let mut store = ContainerStore::new();
+        let h = store.get_or_create(ContainerKind::Hopper, hop);
+        for slot in h.slots.iter_mut() {
+            *slot = Some(Stack::new("minecraft:stone", 64));
+        }
+        h.slots[0] = Some(Stack::new("minecraft:stone", 60));
+        let stack = Stack::new("minecraft:stone", 10);
+        assert_eq!(store.hopper_pickup_peek(hop, &stack, &cap), 4);
+        assert_eq!(
+            store.get(&hop).unwrap().slots[0]
+                .as_ref().unwrap().count, 60);
+        assert_eq!(
+            store.hopper_pickup_peek(
+                hop, &Stack::new("minecraft:dirt", 3), &cap), 0);
+        let mut take = stack.clone();
+        take.count = 4;
+        assert_eq!(store.hopper_pickup_commit(hop, take, &cap), 4);
+        assert_eq!(
+            store.get(&hop).unwrap().slots[0]
+                .as_ref().unwrap().count, 64);
+        // Full hopper records no opportunity; a full hopper
+        // that pushes 1 out records one the same tick.
+        let mut opps = Vec::new();
+        store.tick_hopper_composter_pickup(
+            hop, false, &cap, &|_| None, &mut || 0.0,
+            &mut |p| opps.push(p), None, &mut Vec::new());
+        assert!(opps.is_empty(), "full, nowhere to push");
+        store.get_or_create(
+            ContainerKind::Chest, BlockPos::new(0, 0, 64, 0));
+        store.tick_hopper_composter_pickup(
+            hop, false, &cap, &|_| None, &mut || 0.0,
+            &mut |p| opps.push(p), None, &mut Vec::new());
+        assert_eq!(opps, vec![hop], "push freed room, suck same tick");
     }
     #[test]
     fn pending_chunk_pauses_block_entity_tick() {
@@ -10270,6 +11578,9 @@ pub const DISPENSER_FIRE_DELAY_TICKS: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrafterResult {
+    /// Matched recipe id (plugin `block.crafter_craft`
+    /// payload `recipe`).
+    pub recipe: String,
     pub output: Stack,
     /// Crafting remainders (bucket/bottle/...): vanilla ejects
     /// these in front too, it does NOT stash them back in the
@@ -10277,6 +11588,18 @@ pub struct CrafterResult {
     /// the front container (dropper_insert_slots rules) or as
     /// item entities, in that order.
     pub remainders: Vec<Stack>,
+}
+
+/// A peeked crafter craft awaiting commit (see
+/// `BlockEntity::crafter_peek`): the result the event
+/// gate judges, the pre-craft grid it was judged
+/// against, and the post-craft probe commit installs.
+#[derive(Clone, Debug)]
+pub struct CrafterPeek {
+    pub result: CrafterResult,
+    before_slots: Vec<Option<Stack>>,
+    before_disabled: u16,
+    probe: BlockEntity,
 }
 
 /// containers::Stack -> crafting::Stack, carrying recursive
@@ -10400,12 +11723,52 @@ impl BlockEntity {
         self.crafting_ticks = CRAFTER_CRAFTING_TICKS;
         self.dirty = true;
         Some(CrafterResult {
+            recipe: recipe.id.clone(),
             // Output may be a dyed filled bundle: contents ride
             // back through from_crafting_stack, never None.
             output: from_crafting_stack(output),
             remainders: remainders.into_iter()
                 .map(from_crafting_stack).collect(),
         })
+    }
+    /// Non-mutating crafter peek (lane27
+    /// `block.crafter_craft`): run the full vanilla craft
+    /// on a probe clone and hand back the would-be result
+    /// plus that probe, grid untouched. The server fires
+    /// the before event against `peek.result`; cancelled
+    /// drops the peek (nothing consumed, no animation),
+    /// otherwise `crafter_commit` installs the probe.
+    /// None = no recipe (vanilla fail, nothing consumed).
+    pub fn crafter_peek(&self) -> Option<CrafterPeek> {
+        let mut probe = self.clone();
+        let result = probe.crafter_craft_full()?;
+        Some(CrafterPeek {
+            result,
+            before_slots: self.slots.clone(),
+            before_disabled: self.disabled_slots,
+            probe,
+        })
+    }
+    /// Commit a `crafter_peek`: install the probe (grid
+    /// consumed one per occupied enabled cell, remainders
+    /// already split out, crafting animation started)
+    /// and return the result to eject. Refused whole
+    /// (None, current grid kept) when the grid or the
+    /// disabled mask changed since the peek -- a plugin
+    /// action applied between peek and commit must not
+    /// be overwritten by the stale probe, and a different
+    /// grid must not craft a recipe the event never saw.
+    pub fn crafter_commit(
+        &mut self, peek: CrafterPeek,
+    ) -> Option<CrafterResult> {
+        if self.kind != ContainerKind::Crafter
+            || self.slots != peek.before_slots
+            || self.disabled_slots != peek.before_disabled
+        {
+            return None;
+        }
+        *self = peek.probe;
+        Some(peek.result)
     }
     /// One crafter server tick: counts the crafting animation
     /// down; returns true on the tick it finishes (server clears
@@ -16405,6 +17768,61 @@ mod tests_serialize_canonical_field_pass {
     }
 
     #[test]
+    fn crafter_peek_commit_and_cancel() {
+        // Lane27 block.crafter_craft: peek judges without
+        // consuming (cancel = drop peek), commit consumes
+        // exactly the peeked craft, a grid changed under
+        // the gate refuses whole, and remainders split
+        // out for vanilla eject instead of jamming.
+        let pos = BlockPos::new(0, 0, 64, 0);
+        let mut c = BlockEntity::new(ContainerKind::Crafter, pos);
+        assert!(c.crafter_peek().is_none());
+        for i in [0, 1, 3, 4] {
+            c.slots[i] = Some(Stack::new("minecraft:oak_planks", 3));
+        }
+        let peek = c.crafter_peek().unwrap();
+        assert_eq!(peek.result.output.name,
+                   "minecraft:crafting_table");
+        assert!(!peek.result.recipe.is_empty());
+        // Cancel path: peek dropped, grid/animation intact.
+        drop(peek);
+        assert_eq!(c.slots[0].as_ref().unwrap().count, 3);
+        assert_eq!(c.crafting_ticks, 0);
+        // Changed grid under the gate: commit refused.
+        let peek = c.crafter_peek().unwrap();
+        c.slots[0] = Some(Stack::new("minecraft:oak_planks", 2));
+        assert!(c.crafter_commit(peek).is_none());
+        assert_eq!(c.slots[0].as_ref().unwrap().count, 2);
+        assert_eq!(c.crafting_ticks, 0);
+        // Clean commit consumes one per occupied cell.
+        let peek = c.crafter_peek().unwrap();
+        let r = c.crafter_commit(peek).unwrap();
+        assert_eq!(r.output.name, "minecraft:crafting_table");
+        assert_eq!(c.slots[0].as_ref().unwrap().count, 1);
+        assert_eq!(c.slots[1].as_ref().unwrap().count, 2);
+        assert_eq!(c.crafting_ticks, CRAFTER_CRAFTING_TICKS);
+        // Honey block in a full/disabled grid: legacy
+        // entry jams, peek/commit crafts and returns the
+        // glass-bottle remainders for front eject.
+        let mut h = BlockEntity::new(ContainerKind::Crafter, pos);
+        for i in 0..4 {
+            h.slots[i] = Some(Stack::new(
+                "minecraft:honey_bottle", 16));
+        }
+        for i in 4..9 {
+            assert_eq!(h.toggle_crafter_slot(i), Some(true));
+        }
+        let peek = h.crafter_peek().unwrap();
+        let r = h.crafter_commit(peek).unwrap();
+        assert_eq!(r.output.name, "minecraft:honey_block");
+        let bottles: i32 = r.remainders.iter()
+            .filter(|s| s.name == "minecraft:glass_bottle")
+            .map(|s| s.count).sum();
+        assert_eq!(bottles, 4);
+        assert_eq!(h.slots[0].as_ref().unwrap().count, 15);
+    }
+
+    #[test]
     fn sign_separator_in_line_roundtrips() {
         let pos = BlockPos::new(0, 0, 64, 0);
         let mut store = ContainerStore::new();
@@ -19499,5 +20917,132 @@ mod tests_composter_borrow_pass {
         assert_eq!(
             seeds.side_data().unwrap().name.as_deref(),
             Some("Seeds"));
+    }
+
+    #[test]
+    fn lane49_smelt_brew_move_gates() {
+        // Smelt (integrator unification): the one
+        // furnace completion peek carries result+xp;
+        // cancel stalls, mutate commits result+xp and
+        // the outcome carries both for the after phase.
+        let cook = |_k: ContainerKind, input: &str| {
+            (input == "minecraft:raw_iron").then(|| {
+                ("minecraft:iron_ingot".to_string(), 1, 0.7)
+            })
+        };
+        let mut e = BlockEntity::new(ContainerKind::Furnace,
+            BlockPos::new(0, 0, 64, 0));
+        e.slots[0] = Some(Stack::new("minecraft:raw_iron", 2));
+        e.burn_ticks_left = 100;
+        e.burn_ticks_total = 100;
+        let out = e.tick_furnace_gated(
+            &cook, &|_| 0, &|_| 64,
+            &mut |_, gate| match gate {
+                FurnaceGate::Cook(_) =>
+                    FurnaceGateVerdict::Cancel,
+                FurnaceGate::Burn(p) =>
+                    FurnaceGateVerdict::Ticks(p.burn_time),
+                FurnaceGate::StartSmelt(p) =>
+                    FurnaceGateVerdict::Ticks(
+                        p.total_cook_time),
+            });
+        assert_eq!(e.slots[0].as_ref().unwrap().count, 2,
+                   "cancelled smelt keeps input");
+        assert!(e.slots[2].is_none());
+        assert!(out.cook.is_none());
+        let out = e.tick_furnace_gated(
+            &cook, &|_| 0, &|_| 64,
+            &mut |_, gate| match gate {
+                FurnaceGate::Cook(p) => {
+                    assert_eq!(p.result,
+                               "minecraft:iron_ingot");
+                    assert!((p.xp - 0.7).abs() < 0.001);
+                    FurnaceGateVerdict::CookResult(
+                        "minecraft:gold_ingot".into(), 2.0)
+                }
+                FurnaceGate::Burn(p) =>
+                    FurnaceGateVerdict::Ticks(p.burn_time),
+                FurnaceGate::StartSmelt(p) =>
+                    FurnaceGateVerdict::Ticks(
+                        p.total_cook_time),
+            });
+        assert_eq!(e.slots[0].as_ref().unwrap().count, 1);
+        assert_eq!(e.slots[2].as_ref().unwrap().name,
+                   "minecraft:gold_ingot");
+        assert!((e.xp_stored - 2.0).abs() < 0.001);
+        let committed = out.cook.expect("cook outcome");
+        assert_eq!(committed.result, "minecraft:gold_ingot");
+        assert!((committed.xp - 2.0).abs() < 0.001);
+
+        // Brew cancel stalls at 1 tick, ingredient kept.
+        let mut stand = BlockEntity::new(
+            ContainerKind::BrewingStand,
+            BlockPos::new(0, 2, 64, 0));
+        stand.slots[0] = Some(Stack::new("minecraft:potion", 1));
+        stand.slots[3] =
+            Some(Stack::new("minecraft:nether_wart", 1));
+        stand.brew_fuel = 20;
+        stand.brew_ticks_left = 1;
+        stand.brew_ingredient =
+            Some("minecraft:nether_wart".into());
+        let mut effects = Vec::new();
+        let mut cancel = |_g: ContainerGate<'_>| None;
+        let (done, _) = stand.tick_brewing_remainder_gated(
+            Some(&mut cancel), &mut effects);
+        assert!(!done);
+        assert_eq!(stand.brew_ticks_left, 1);
+        assert!(stand.slots[3].is_some());
+        let mut proceed = |g: ContainerGate<'_>| match g {
+            ContainerGate::Brew { results, .. } => {
+                assert!(results[0].contains("potion"));
+                Some(ContainerGateOutcome::Brew {
+                    results: results.to_vec(),
+                })
+            }
+            _ => None,
+        };
+        let (done, _) = stand.tick_brewing_remainder_gated(
+            Some(&mut proceed), &mut effects);
+        assert!(done);
+        assert!(stand.slots[3].is_none());
+        assert_eq!(effects.len(), 1);
+
+        // Move cancel moves nothing; count rewrite
+        // moves that many.
+        let mut store = ContainerStore::default();
+        let hopper = BlockPos::new(0, 0, 65, 0);
+        let chest = BlockPos::new(0, 0, 64, 0);
+        store.get_or_create(ContainerKind::Hopper, hopper)
+            .slots[0] =
+            Some(Stack::new("minecraft:iron_ingot", 10));
+        store.get_or_create(ContainerKind::Chest, chest);
+        let mut effects = Vec::new();
+        let mut cancel = |_g: ContainerGate<'_>| None;
+        let (moved, _) = store.tick_hopper_composter_pickup(
+            hopper, false, &|_| 64, &|_| None,
+            &mut || 0.0, &mut |_| {},
+            Some(&mut cancel), &mut effects);
+        assert!(!moved);
+        assert!(effects.is_empty());
+        assert_eq!(store.get(&hopper).unwrap().slots[0]
+            .as_ref().unwrap().count, 10);
+        let mut three = |g: ContainerGate<'_>| match g {
+            ContainerGate::MoveItem { item, .. } => Some(
+                ContainerGateOutcome::MoveItem {
+                    item: item.to_string(), count: 3,
+                }),
+            _ => None,
+        };
+        let (moved, _) = store.tick_hopper_composter_pickup(
+            hopper, false, &|_| 64, &|_| None,
+            &mut || 0.0, &mut |_| {},
+            Some(&mut three), &mut effects);
+        assert!(moved);
+        assert_eq!(store.get(&hopper).unwrap().slots[0]
+            .as_ref().unwrap().count, 7);
+        assert_eq!(store.get(&chest).unwrap().slots[0]
+            .as_ref().unwrap().count, 3);
+        assert!(matches!(&effects[0],
+            ContainerEffect::MoveItem { count: 3, .. }));
     }
 }

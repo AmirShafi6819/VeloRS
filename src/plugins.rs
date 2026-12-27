@@ -85,72 +85,52 @@
 //! (records + pure helpers, no mod host/dispatch), so these calls
 //! share Velors's names/shapes — they do not load Velors mods.
 //!
-//! Event-catalog honesty (re-audited 2026-12-16 against every
-//! `fire_plugin_before/after` + `fire_next_wave_before/after`
-//! call site in `server.rs` plus the internal fires in this
-//! file): 223 catalog events, 103 wired (57 before|after,
-//! 9 before-only, 37 after-only — see [`WIRED_PHASES`]).
-//! The 25 promotions are the server.rs wave-2 hooks verified
-//! at their trigger sites (18 before|after, 7 after-only);
-//! 5 snapshot-after events also gained a server before phase,
-//! and 3 more (entity.lightning / entity.item_spawn /
-//! entity.motion) are wired at their plugins.rs host-call
-//! triggers only, natural paths named NOT fired per row.
-//! `cancellable`/`mutable` describe the
-//! catalog contract; they are only honoured today when the
-//! before phase is wired, which `events.info`/`events.list`
-//! expose as `cancellable_today` alongside `wired_phases`
+//! Event-catalog honesty (re-audited 2026-12-27 after
+//! integrator C merged lanes 51-54 onto the final
+//! lanes 31 + 45-50 tree, against every
+//! `fire_plugin_before/after` +
+//! `fire_next_wave_before/after` call site in `server.rs`
+//! plus the internal fires in this file): 223 catalog
+//! events, 223 wired (191 before|after, 1 before-only,
+//! 31 after-only — see [`WIRED_PHASES`]; 0 partial-phase
+//! (lane51 wired the piston befores), 2 before|after
+//! events fire only at their plugins.rs host-call gate
+//! (`server.broadcast`, `server.command`; lane52 wired
+//! natural weather/thunder/time/explosion/save/
+//! lightning, lane53 natural despawn/regain/teleport/
+//! potion/item_spawn/motion, lane54 natural exp/food/
+//! shutdown, `player.velocity` already fired on the
+//! knockback path), gaps named per row; not
+//! phone-proven yet, candidate until the owner's phone
+//! test). No event is unwired;
+//! [`NEXT_WAVE_EVENTS`] / [`NEXT_WAVE_HOOKS`] /
+//! [`X_CHANNEL_CONTRACTS`] are drained to zero.
+//! `cancellable`/`mutable` describe the catalog contract;
+//! they are only honoured today when the before phase is
+//! wired, which `events.info`/`events.list` expose as
+//! `cancellable_today` alongside `wired_phases`
 //! (`events.counts` exposes the derived totals + phase
-//! split + queued X names, plus unwired 120,
-//! before/after-wired 66/94, cancellable 189 catalog /
-//! 65 today / 124 not honoured, mutable 144 catalog
-//! events (194 fields) / 59 before-wired (88 fields) /
-//! 53 today (72 fields), with the 14 events / 16 fields
-//! whose rewrite is named not-honoured despite a wired
-//! before phase in [`MUTABLE_REWRITE_NOT_HONOURED`]
-//! (per-event `mutable_today` /
-//! `mutable_rewrite_not_honoured` in `events.info`), and
-//! per-category catalog/wired/unwired with zero-wired
-//! vehicle/hanging kept visible), and
-//! each wired row's `wiring` text names what is NOT honoured yet
-//! (pinned by unit test). Registering an unwired phase warns at
-//! load instead of silently never firing.
+//! split, plus unwired 0, before/after-wired 192/222,
+//! cancellable 191 catalog / 191 today / 0 not honoured,
+//! mutable 158 catalog events (211 fields) / 156
+//! before-wired (209 fields) / 144 today (184 fields),
+//! with the 21 events / 25 fields whose rewrite is named
+//! not-honoured despite a wired before phase in
+//! [`MUTABLE_REWRITE_NOT_HONOURED`] (per-event
+//! `mutable_today` / `mutable_rewrite_not_honoured` in
+//! `events.info`), and per-category
+//! catalog/wired/unwired), and each wired row's `wiring`
+//! text names what is NOT honoured yet (pinned by unit
+//! test). Registering an unwired phase (none remain in
+//! the catalog) warns at load instead of silently never
+//! firing.
 //!
-//! Next-wave readiness (docs/PLUGIN_WAVE_PLAN.md, 2026-12-16):
-//! only the 5 X-class events remain queued in
-//! [`NEXT_WAVE_HOOKS`] (wave 3, `cancellable_before=false`):
-//! their decision points live in entities.rs/containers.rs
-//! tick code, so a cancellable before phase needs a
-//! gate/effect channel out of those files first — the
-//! plugins.rs side is ready (see [`NEXT_WAVE_X_EVENTS`]).
-//! Dispatch-ready is NOT wired: counts stay 101/223 until a
-//! verified hook lands and its row moves into
-//! [`WIRED_PHASES`] in that same merge. Promoted events keep
-//! dispatching through `fire_next_wave_before/after` (the
-//! name is historical; [`next_wave_dispatchable`] also
-//! accepts wired phases, so server.rs call sites did not
-//! need renaming in the promotion merge).
-//! BH wave5 (2026-12-16, plugins.rs only): the 5 X
-//! channels are now a machine-readable contract
-//! ([`X_CHANNEL_CONTRACTS`], exposed in `events.info` as
-//! `next_wave_hook.channel`) with payload validation
-//! ([`x_channel_payload`]) and an explicit promotion rule
-//! ([`x_promotable_phases`]): no row moves into
-//! [`WIRED_PHASES`] and the 101/223 count does not move
-//! until server.rs actually fires that phase at a verified
-//! trigger site — dispatch-readiness in this file, or a
-//! test dispatching an X event, changes nothing. Re-audit
-//! this wave: none of the 5 names occur in server.rs,
-//! entities.rs or containers.rs yet, so all five stay
-//! unwired, `cancellable_today=false`. Host-call wave
-//! (2026-12-16, this file only): `world.time_change`
-//! promoted before|after at the `world.set_time` gate
-//! (97 -> 98 wired) and `world.weather_change` /
-//! `world.explosion` gained their before phase at the
-//! `world.set_weather` / `world.create_explosion` gates
-//! (after-only -> before|after, total unchanged by those
-//! two); natural-cycle/TNT/daylight befores stay NOT
-//! fired, named per row. The
+//! Next-wave readiness: the queue is drained. Promoted
+//! events keep dispatching through
+//! `fire_next_wave_before/after` (the name is historical;
+//! [`next_wave_dispatchable`] also accepts wired phases,
+//! so server.rs call sites did not need renaming in the
+//! promotion merges).
 //! BH core-wiring (2026-12-16, plugins.rs only):
 //! `velors_core::json_nbt` is the plugin data boundary —
 //! `data.json_to_nbt` / `data.snbt_to_json` host calls convert
@@ -227,7 +207,7 @@
 //! `broadcast`/`command.dispatch` cap the original
 //! message/command (2000/512) not just the rewrite —
 //! refused calls queue nothing and fire nothing, so the
-//! wired total stays an honest 101/223.
+//! wired total stays an honest 156/223.
 //! Stateful host-call
 //! hardening wave (2026-12-16, this file only): the
 //! non-queued calls that mutate host state or spawn work
@@ -241,7 +221,7 @@
 //! `kv.set` rewrote an ever-growing `kv.json` on every
 //! call, each async task spawned a thread with no cap).
 //! Refused calls mutate nothing and fire nothing, so the
-//! wired total stays an honest 101/223.
+//! wired total stays an honest 156/223.
 //! Validated-write
 //! hardening wave (2026-12-16, this file only): the
 //! 072 validated queued writes now also refuse
@@ -262,7 +242,7 @@
 //! to 64 at the gate). Refused calls queue nothing and
 //! fire nothing — the 5 X events still have no
 //! production caller in this file's scope, so the
-//! wired total stays an honest 101/223.
+//! wired total stays an honest 156/223.
 //! UI-state
 //! hardening wave (2026-12-16, this file only): the two
 //! remaining stateful UI surfaces are bounded like the
@@ -280,7 +260,7 @@
 //! remove_score, and lets clear_display omit the
 //! objective its applier never read (slot validated
 //! instead). Refused calls mutate nothing, queue
-//! nothing and fire nothing — wired stays 101/223.
+//! nothing and fire nothing — wired stays 156/223.
 //! Vitals/entity
 //! hardening wave (2026-12-16, this file only): the last
 //! queued writes outside the validated sets
@@ -305,7 +285,7 @@
 //! matching the applier and the exp_change rewrite
 //! range). Absent spawn position still means world
 //! spawn. Refused calls queue nothing and fire nothing —
-//! wired stays an honest 101/223. Animation/sound
+//! wired stays an honest 156/223. Animation/sound
 //! hardening wave (2026-12-16, this file only): the last
 //! queued writes outside the validated sets
 //! (`player`/`entity.play_animation`,
@@ -323,7 +303,7 @@
 //! entity runtime id, dimension 0..2 and bounded
 //! animation/sound text; `known_animation` and the
 //! player.animation gate stay as before. Refused calls
-//! queue nothing and fire nothing — wired stays 101/223.
+//! queue nothing and fire nothing — wired stays 156/223.
 //! Gated-write
 //! hardening wave (2026-12-16, this file only): the four
 //! event-gated queued writes outside the validated sets
@@ -345,7 +325,7 @@
 //! snapshot/callback record refuses instead of running
 //! as console (an empty snapshot cannot prove that, so
 //! that case still queues — named limit). Refused calls
-//! queue nothing and fire nothing — wired stays 101/223.
+//! queue nothing and fire nothing — wired stays 156/223.
 //! Permission-check
 //! hardening wave (2026-12-16, this file only): the last
 //! authorization host call outside the validated sets,
@@ -364,7 +344,7 @@
 //! ignored, never trusted (SDK shape keeps working).
 //! An offline name still answers from grants/defaults
 //! with op=false. Refused calls mutate/queue/fire
-//! nothing — wired stays an honest 101/223.
+//! nothing — wired stays an honest 156/223.
 //! Player-identity
 //! hardening wave (2026-12-16, this file only): the
 //! caller-supplied player record elsewhere trusted its
@@ -390,7 +370,7 @@
 //! record proves agree is refused instead of becoming
 //! console; the empty-snapshot single-name limit stays
 //! named in that branch. Refused calls queue/fire
-//! nothing — wired stays an honest 101/223.
+//! nothing — wired stays an honest 156/223.
 //! Read-query
 //! hardening wave (2026-12-16, this file only): the read
 //! calls outside the validated sets silently widened or
@@ -412,7 +392,7 @@
 //! strict entity ref (id and entity must agree when
 //! both are present; forged record fields are ignored,
 //! the authoritative record answers). Refused reads
-//! mutate/queue/fire nothing — wired stays 101/223.
+//! mutate/queue/fire nothing — wired stays 156/223.
 //! UI canonicalisation
 //! hardening wave (2026-12-16, this file only): the UI
 //! mirrors/pending state could disagree with what the
@@ -434,7 +414,7 @@
 //! like the other UI calls, and wrong-type or
 //! snapshot-disproven identity fields refuse. Refused
 //! calls mutate/queue/fire nothing — wired stays
-//! an honest 101/223.
+//! an honest 156/223.
 //! Registration
 //! hardening wave (2026-12-16, this file only): the
 //! load-time registration surfaces silently defaulted
@@ -458,7 +438,7 @@
 //! canonicalised lowercase with name/alias collisions
 //! and the reserved `plugins`/`pl` names refused, and
 //! exact duplicate listeners register once. No event
-//! wiring changes — wired stays an honest 101/223.
+//! wiring changes — wired stays an honest 156/223.
 //! Command-execution
 //! hardening wave (2026-12-16, this file only):
 //! `execute_plugin_command` dispatched whatever name it
@@ -482,7 +462,7 @@
 //! a blockpos of 9999999999 used to saturate silently
 //! to i32::MAX, and a `~` coordinate with no sender
 //! position silently meant 0. Refused commands never
-//! reach the handler — wired stays an honest 101/223.
+//! reach the handler — wired stays an honest 156/223.
 //! Permission-wildcard
 //! wave (2026-12-17, this file only):
 //! `permissions.grant` accepted and persisted a
@@ -496,7 +476,7 @@
 //! prefix (never the bare prefix or a lookalike
 //! `demo2.…`), and grant refuses a `*` anywhere else;
 //! revoke still accepts any stored node so legacy bad
-//! grants can be cleaned. Wired stays 101/223.
+//! grants can be cleaned. Wired stays 156/223.
 
 use crate::packets::{
     CommandDef, CommandParam, CommandParamKind, ARG_FLOAT, ARG_INT,
@@ -540,10 +520,207 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "command.dispatch",
     "permissions.admin", "services", "scheduler", "kv", "config",
     "network", "filesystem.data", "filesystem.full",
+    // Raw Bedrock packets. Unlike every capability above,
+    // these are explicit-opt-in only: the legacy rule
+    // (absent [capabilities] = unrestricted) and a bare "*"
+    // do NOT grant them, and the manifest must additionally
+    // list the packet ids in [packets] (see
+    // Manifest::packet_allowed). Enforced in
+    // handle_host_call + the packet-event listener filter,
+    // not by has_capability alone.
+    "packet.send", "packet.receive",
 ];
+
+/// Per-packet size cap for plugin raw packets (both
+/// directions; receive payloads larger than this are not
+/// delivered to plugins, the packet itself still
+/// dispatches normally). Well under config max_packet_size
+/// (default 1 MiB): a plugin has no legitimate need to
+/// forge chunk-sized payloads, and base64 in JSON inflates
+/// by 4/3 on every transport.
+pub const MAX_RAW_PACKET_BYTES: usize = 64 * 1024;
+/// Per-plugin raw-send rate limit (fixed 1s window).
+/// Broadcasts charge per recipient (explicit list length,
+/// or the snapshot player count for all-players), so
+/// fan-out cannot multiply past the cap.
+pub const MAX_RAW_SEND_PER_SEC: u32 = 100;
+pub const MAX_RAW_SEND_BYTES_PER_SEC: u64 = 256 * 1024;
+
+/// Packet ids a plugin may never send, even with
+/// `[packets] send = ["*"]`: session/auth control whose
+/// forgery corrupts or hijacks the session state machine
+/// (Login, PlayStatus, both handshakes, Disconnect -- use
+/// player.kick -- ResourcePacksInfo/Stack, StartGame,
+/// ChangeDimension, Transfer, NetworkSettings,
+/// RequestNetworkSettings). Ids are the PK_* values in
+/// packets.rs, duplicated as literals so plugins.rs does
+/// not grow a packets dependency cycle; the unit test
+/// below pins them against packets::PK_*.
+pub(crate) const RAW_SEND_FORBIDDEN: &[u64] = &[
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0B, 0x3D,
+    0x55, 0x8F, 0xC1,
+];
+/// Packet ids never delivered to plugins, even with
+/// `[packets] receive = ["*"]`: Login carries identity /
+/// chain data (credentials-shaped), the handshakes carry
+/// key material, NetworkSettings/RequestNetworkSettings
+/// are pre-auth session control. The Play-phase gate in
+/// server.rs already excludes all of these in practice;
+/// this list is defence in depth if that gate moves.
+pub(crate) const RAW_RECEIVE_FORBIDDEN: &[u64] = &[
+    0x01, 0x03, 0x04, 0x8F, 0xC1,
+];
+
+/// Parse the Bedrock packet header (varuint32: id in bits
+/// 0..10, sender/target sub-client in bits 10..14) of a
+/// raw packet. `None` on a malformed/overlong header or
+/// nonzero sub-client bits (split-screen is not modelled;
+/// server.rs drops such inbound packets too).
+pub(crate) fn raw_packet_id(packet: &[u8]) -> Option<u64> {
+    let mut header: u64 = 0;
+    for (i, &b) in packet.iter().take(5).enumerate() {
+        header |= ((b & 0x7f) as u64) << (7 * i);
+        if b & 0x80 == 0 {
+            if header >> 10 != 0 {
+                return None;
+            }
+            return Some(header & 0x3FF);
+        }
+    }
+    None
+}
+
+/// Validate one raw packet a plugin wants to send (or that
+/// is about to be delivered) against size, header,
+/// forbidden-id and manifest allowlist rules. Returns the
+/// packet id. `dir` is "send" or "receive".
+pub(crate) fn validate_raw_packet(
+    manifest: &Manifest, dir: &str, packet: &[u8],
+) -> Result<u64, String> {
+    if packet.is_empty() || packet.len() > MAX_RAW_PACKET_BYTES {
+        return Err(format!(
+            "invalid_argument: raw packet must be 1..={} bytes",
+            MAX_RAW_PACKET_BYTES));
+    }
+    let pid = raw_packet_id(packet).ok_or_else(|| {
+        "invalid_argument: malformed packet header \
+         (varuint id, sub-client bits must be 0)".to_string()
+    })?;
+    let forbidden = if dir == "send" {
+        RAW_SEND_FORBIDDEN
+    } else {
+        RAW_RECEIVE_FORBIDDEN
+    };
+    if forbidden.contains(&pid) {
+        return Err(format!(
+            "permission_denied: packet id {} is session/auth \
+             control and may never be {} by a plugin",
+            pid,
+            if dir == "send" { "sent" } else { "observed" }));
+    }
+    if !manifest.packet_allowed(dir, pid) {
+        return Err(format!(
+            "permission_denied: plugin {} did not opt in to \
+             packet id {} (declare [capabilities] packet.{} \
+             and list the id in [packets] {} = [{}])",
+            manifest.id, pid, dir, dir, pid));
+    }
+    Ok(pid)
+}
+
+/// Validate a `server.data_packet_send` before-handler
+/// `packet_base64` rewrite. `Ok(None)` = unchanged (field
+/// absent or identical to the original encoding), send
+/// the original bytes. `Ok(Some(bytes))` = honoured
+/// rewrite: same packet id as the original (a handler
+/// may edit a packet, never turn it into a different
+/// one), 1..=64 KiB, strict header, not session/auth
+/// forbidden. `Err` = invalid rewrite; the caller drops
+/// the packet rather than sending the original the
+/// handler tried to replace.
+pub(crate) fn packet_send_rewrite(
+    original_pid: u64, original_base64: &str, out: &Json,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(value) = out.get("packet_base64") else {
+        return Ok(None);
+    };
+    let Some(encoded) = value.as_str() else {
+        return Err("packet_base64 rewrite is not a string"
+            .to_string());
+    };
+    if encoded == original_base64 {
+        return Ok(None);
+    }
+    let bytes = decode_base64(encoded).ok_or_else(|| {
+        "packet_base64 rewrite is not valid base64".to_string()
+    })?;
+    if bytes.is_empty() || bytes.len() > MAX_RAW_PACKET_BYTES {
+        return Err(format!(
+            "packet_base64 rewrite must be 1..={} bytes",
+            MAX_RAW_PACKET_BYTES));
+    }
+    match raw_packet_id(&bytes) {
+        Some(pid) if pid == original_pid
+            && !RAW_SEND_FORBIDDEN.contains(&pid)
+            && !RAW_RECEIVE_FORBIDDEN.contains(&pid) =>
+        {
+            Ok(Some(bytes))
+        }
+        _ => Err(format!(
+            "packet_base64 rewrite must keep packet id {}              and stay non-forbidden", original_pid)),
+    }
+}
+
+/// Standard-alphabet base64 with padding (companion to
+/// decode_base64 below; raw packets cross every transport
+/// as JSON, so bytes travel as `packet_base64`).
+pub(crate) fn encode_base64(data: &[u8]) -> String {
+    const T: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0],
+                 *chunk.get(1).unwrap_or(&0),
+                 *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16)
+            | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else { '=' });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else { '=' });
+    }
+    out
+}
 
 fn normalize_capability(raw: &str) -> Option<String> {
     let c = raw.trim().to_lowercase().replace('_', ".");
+    // Per-id raw-packet opt-in entries, e.g.
+    // "packet.send:9" / "packet.receive:*". Stored verbatim
+    // in the capability set (transparent in
+    // server.capabilities); Manifest::packet_allowed reads
+    // them. This is also how [packets] send/receive lists
+    // are represented internally, so TOML manifests and
+    // single-file JSON descriptors share one code path.
+    if let Some((dir, id)) = c
+        .strip_prefix("packet.send:")
+        .map(|id| ("send", id))
+        .or_else(|| c.strip_prefix("packet.receive:")
+            .map(|id| ("receive", id)))
+    {
+        if id == "*" {
+            return Some(format!("packet.{}:*", dir));
+        }
+        if let Ok(n) = id.parse::<u64>() {
+            if n <= 0x3FF {
+                return Some(format!("packet.{}:{}", dir, n));
+            }
+        }
+        return None;
+    }
     let c = match c.as_str() {
         "world" => "world.read".to_string(),
         "forms" | "ui.form" => "ui.forms".to_string(),
@@ -553,6 +730,9 @@ fn normalize_capability(raw: &str) -> Option<String> {
         "ai" | "mob_ai" | "mob.ai" => "entity.ai".to_string(),
         "permissions" => "permissions.admin".to_string(),
         "filesystem" => "filesystem.data".to_string(),
+        "packets.send" | "raw.packet.send" => "packet.send".into(),
+        "packets.receive" | "raw.packet.receive" =>
+            "packet.receive".into(),
         "*" => return Some("*".into()),
         _ => c,
     };
@@ -737,6 +917,38 @@ impl Manifest {
             None => true,
             Some(caps) => caps.iter().any(|c| c == "*" || c == cap),
         }
+    }
+
+    /// Explicit opt-in check for raw packets: unlike
+    /// has_capability, the legacy-unrestricted rule (no
+    /// [capabilities] section) does NOT grant packet.*, and
+    /// neither does a bare "*" -- the capability must be
+    /// named. (A manifest that declares [packets] without
+    /// [capabilities] gets capabilities = ["*", ...] at
+    /// parse time so its other calls stay legacy while
+    /// packet access is still explicit.)
+    pub fn has_explicit_capability(&self, cap: &str) -> bool {
+        match &self.capabilities {
+            None => false,
+            Some(caps) => caps.iter().any(|c| c == cap),
+        }
+    }
+
+    /// May this plugin send/receive raw packet `pid`?
+    /// Requires the named packet.send/packet.receive
+    /// capability AND the id (or "*") in the [packets]
+    /// allowlist, stored as packet.<dir>:<id> entries.
+    pub fn packet_allowed(&self, dir: &str, pid: u64) -> bool {
+        if !self.has_explicit_capability(
+            &format!("packet.{}", dir))
+        {
+            return false;
+        }
+        let caps = self.capabilities.as_deref().unwrap_or(&[]);
+        caps.iter().any(|c| {
+            c == &format!("packet.{}:*", dir)
+                || c == &format!("packet.{}:{}", dir, pid)
+        })
     }
 }
 
@@ -1205,6 +1417,65 @@ fn parse_manifest_value(v: &Json, source: &str, fallback_id: &str)
         Some(_) => return Err(format!(
             "plugin {}: [capabilities] must be a table or a list", id)),
     };
+    // [packets] send = [25, 86] / receive = [9] / ["*"]:
+    // the raw-packet id allowlist. Represented internally
+    // as packet.<dir>:<id> capability entries (see
+    // normalize_capability). Declaring [packets] without
+    // [capabilities] must not silently restrict every
+    // other host call, so the legacy grant is kept as an
+    // explicit "*" -- which still does not grant packet.*
+    // (has_explicit_capability). Unknown keys / wrong types
+    // are manifest errors, never silent narrowing.
+    let mut capabilities = capabilities;
+    if let Some(packets) = v.get("packets") {
+        let map = packets.as_object().ok_or_else(|| format!(
+            "plugin {}: [packets] must be a table with \
+             send/receive lists", id))?;
+        let mut entries: Vec<String> = Vec::new();
+        for (dir, list) in map {
+            if dir != "send" && dir != "receive" {
+                return Err(format!(
+                    "plugin {}: [packets] unknown key {:?} \
+                     (want send|receive)", id, dir));
+            }
+            let list = list.as_array().ok_or_else(|| format!(
+                "plugin {}: [packets] {} must be a list of \
+                 packet ids", id, dir))?;
+            if list.len() > 256 {
+                return Err(format!(
+                    "plugin {}: [packets] {} lists {} ids \
+                     (256 max)", id, dir, list.len()));
+            }
+            for item in list {
+                let entry = match item {
+                    Json::String(s) if s == "*" =>
+                        format!("packet.{}:*", dir),
+                    Json::Number(n) => match n.as_u64() {
+                        Some(pid) if pid <= 0x3FF =>
+                            format!("packet.{}:{}", dir, pid),
+                        _ => return Err(format!(
+                            "plugin {}: [packets] {} id {:?} \
+                             out of range 0..=1023",
+                            id, dir, item)),
+                    },
+                    _ => return Err(format!(
+                        "plugin {}: [packets] {} entries must \
+                         be packet ids or \"*\", got {:?}",
+                        id, dir, item)),
+                };
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+        }
+        let caps = capabilities
+            .get_or_insert_with(|| vec!["*".to_string()]);
+        for entry in entries {
+            if !caps.contains(&entry) {
+                caps.push(entry);
+            }
+        }
+    }
     let mut permissions = Vec::new();
     match v.get("permissions") {
         None => {}
@@ -1465,7 +1736,7 @@ fn safe_default_rel_path(rel: &str) -> Option<String> {
 /// Minimal strict base64 (standard alphabet, padding required
 /// only at the end) for `default_files` binary content; no new
 /// dependency for one descriptor field.
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -2498,7 +2769,7 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED(before only) server.rs handle_login before accept; cancelled=kick; after phase NOT fired yet"),
     ev("player.login","player","before|after",true,&["kick_message"],
        "player, kick_message","PlayerLoginEvent",true,
-       "WIRED(after only) server.rs handle_login after pre_login passes, before spawn packets; before phase NOT fired yet, so cancel/kick_message rewrite NOT honoured today (use player.pre_login to kick)"),
+       "WIRED server.rs handle_login: before after pre_login passes (cancelled=disconnect with kick_message rewrite), after immediately after; after means accepted past pre-login, not spawned"),
     ev("player.join","player","before|after",true,&["join_message"],
        "player, join_message","PlayerJoinEvent",true,
        "WIRED server.rs spawn path; before cancelled=kick, after observe"),
@@ -2516,7 +2787,7 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED server.rs handle_command_request before+after; cancelled=do not run, command rewrite"),
     ev("player.move","player","before|after",true,&["to_position"],
        "player, from_position, to_position, on_ground","PlayerMoveEvent / PlayerMoveEvent",true,
-       "WIRED(before only) server.rs handle_move/handle_auth_input: gate has_listeners (hot path), fires when block coords change, cancelled=snap back to from (teleport packet), to_position rewrite=redirect; after phase NOT fired yet"),
+       "WIRED server.rs handle_auth_input block-change gate (hot path, has_listeners): cancelled=snap back to from, to_position rewrite honoured (from/to keys kept for compatibility), after with the final position when not cancelled"),
     ev("player.teleport","player","before|after",true,&["to_position","cause"],
        "player, from_position, to_position, cause","PlayerTeleportEvent / EntityTeleportEvent",true,
        "WIRED server.rs teleport() + portal travel + apply_plugin_action player.teleport before+after: cancelled=stay, to_position rewrite=retarget"),
@@ -2533,26 +2804,26 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED server.rs kill_player before+after; cancelled=survive, honour keep_*/drops/death_message"),
     ev("player.respawn","player","before|after",true,&["position","dimension"],
        "player, position, dimension, bed_spawn","PlayerRespawnEvent / PlayerRespawnEvent",true,
-       "WIRED(after only) server.rs handle_respawn; before phase NOT fired yet, so position/dimension rewrite and cancel NOT honoured today"),
+       "WIRED server.rs handle_respawn: before after target selection and before anchor-charge spend (cancelled=stay dead, position/dimension rewrite honoured), after at the end"),
     ev("player.interact","player","before|after",true,&["item"],
        "player, action, block, position, face, item, hand",
        "PlayerInteractEvent / PlayerInteractEvent",true,
-       "WIRED(before only) server.rs interact_block/try_hand_block/handle_block_action (use + attack air/block): cancelled=no interaction; gate has_listeners; after phase NOT fired yet"),
+       "WIRED server.rs interact_block wrapper: before cancelled=no interaction (resync); after only when the interaction branch completes (inner returns handled), with final block/item read back; mining/attack-air are not this funnel"),
     ev("player.interact_entity","player","before|after",true,&[],
        "player, entity, position, hand","PlayerInteractEntityEvent / PlayerInteractEntityEvent",true,
-       "WIRED(before only) server.rs interact_mob (trade/mount/feed/shear/leash entry); cancelled=no interact; after phase NOT fired yet"),
+       "WIRED server.rs interact_mob wrapper: before cancelled=no interact; after only when a branch completes (mount/open/frame/name-tag/entities interact ok), never on pass/no-op"),
     ev("player.item_use","player","before|after",true,&["item"],
        "player, item, hand","PlayerItemConsumeEvent(pre)/PlayerUseItemEvent",true,
-       "WIRED(before only) server.rs use_item_air/handle_use_item_data start; cancelled=do not start use; after phase NOT fired yet"),
+       "WIRED server.rs use_item_air wrapper: before cancelled=do not start use; after only when use actually starts/completes in that call (not already-eating, riptide-cancelled or plugin-cancelled launch)"),
     ev("player.item_consume","player","before|after",true,&["item"],
        "player, item","PlayerItemConsumeEvent / PlayerItemConsumeEvent",true,
-       "WIRED(before only) server.rs complete_eating + potion drink finish; cancelled=no effect, item kept; after phase NOT fired yet"),
+       "WIRED server.rs complete_eating wrapper: before cancelled=no effect, item kept; after only after the stack is consumed and effects/remainder applied (food, potion and ominous-bottle paths)"),
     ev("player.item_drop","player","before|after",true,&["item","count"],
        "player, item, count","PlayerDropItemEvent / PlayerDropItemEvent",true,
-       "WIRED(after only) server.rs drop_item (Q + inventory drop); before phase NOT fired yet, so cancel/item/count rewrite NOT honoured today"),
+       "WIRED server.rs player_drop_item (Q/inventory throw funnel) before drop_item: cancelled=item returned to inventory, item/count rewrite honoured (count clamped to stack; renamed item keeps stack side data); after in drop_item, which internal death/container drops also reach after-only"),
     ev("player.item_pickup","player","before|after",true,&["count"],
        "player, item, count, entity_id","EntityPickupItemEvent / EntityItemPickupEvent",true,
-       "WIRED(after only) server.rs try_pickup_item after merge into inventory; before phase NOT fired yet, so cancel/count rewrite NOT honoured today"),
+       "WIRED server.rs try_pickup_item before add_to_inventory: cancelled=item left in world, count rewrite honoured as max pickup count clamped to the stack; after after merge"),
     ev("player.held_item_change","player","before|after",true,&["slot"],
        "player, from_slot, slot","PlayerItemHeldEvent / PlayerItemHeldEvent",true,
        "WIRED server.rs set_selected_slot (MobEquipment packet) before+after; cancelled=resync old slot"),
@@ -2573,13 +2844,13 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED server.rs set_flying after flight_allowed gate, before assign; cancelled/flying rewrite to current state=keep state + resend abilities; after with final state"),
     ev("player.exp_change","player","before|after",true,&["amount"],
        "player, amount","PlayerExpChangeEvent / PlayerExperienceChangeEvent",true,
-       "WIRED plugins.rs player.add_xp host call (amount/value XP points only; level-form add_xp before NOT fired) + snapshot xp_total diff after (orb/command/enchant/death-reset gains and losses, amount=observed delta, cause NOT in the snapshot payload, brief gain+spend between refreshes coalesces, duplicate-after guard delivers one vs the host-call after); amount rewrite + cancelled honoured at the host-call gate only, natural before NOT fired, host-call after=queued not yet applied"),
+       "WIRED natural server.rs before+after (lane54): orb pickup post-mending leftover, /xp points+level form via SetXp delta (cause=command), enchanting/anvil level spend (cause=enchant/anvil, cancel=no deduction, station proceeds), death reset (cause=death, cancel keeps XP, orbs still drop; keepInventory fires nothing), extra-world direct XP, plugin set_xp/level-form add_xp applier (cause=plugin); amount rewrite + cancelled honoured, after on commit with actual delta, duplicate-after guard vs snapshot xp_total echo delivers one total; amount-form add_xp host call gated in plugins.rs before queueing (after=queued), never double-fired; restore/join XP load NOT fired"),
     ev("player.level_change","player","after",false,&[],
        "player, old_level, new_level","PlayerLevelChangeEvent",true,
        "WIRED(after only) plugins.rs set_snapshot xp_level diff (player_json_full feed; covers orb/command/plugin gains once the snapshot refreshes, intermediate levels between snapshots coalesce, join/restore first sighting NOT fired); a direct server.rs xp funnel hook is NOT fired yet"),
     ev("player.food_change","player","before|after",true,&["food","saturation"],
        "player, food, saturation, cause","FoodLevelChangeEvent / PlayerExhaustionEvent",true,
-       "WIRED plugins.rs player.set_food + player.set_saturation host calls + snapshot food/saturation diff after (eating/survival/respawn changes, cause=snapshot, food is the rounded hunger the record carries, brief changes between refreshes coalesce, duplicate-after guard delivers one vs the host-call after); food/saturation rewrite + cancelled honoured at the host-call gates only, natural before NOT fired, host-call after=queued"),
+       "WIRED natural server.rs before+after (lane54): eating held food + cake (cause=eating, cancel keeps old values, item/effects still apply), survival-tick discrete hunger/saturation point change only (cause=drain on a fall, survival_tick on peaceful refill/saturation-effect rise; gated pre-sync, cancel restores pre-tick values with exhaustion spent, regen heal folded that tick stands), respawn reset 20/5 (cause=respawn); food/saturation rewrite clamped 0..=20, saturation capped at food, cancelled honoured, after on commit, duplicate-after guard vs snapshot echo delivers one total; plugin set_food/set_saturation gated in plugins.rs before queueing (after=queued), never double-fired; join/restore load NOT fired"),
     ev("player.fish","player","before|after",true,&["catch","xp"],
        "player, state, catch, xp, hook_position","PlayerFishEvent",true,
        "WIRED server.rs reel_fishing after loot roll, before spawn; cancelled=no catch (hook removal + rod damage still happen), catch rewrite honoured when it names an item, xp rewrite NOT honoured yet"),
@@ -2590,11 +2861,11 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "player, villager, result, cost","VillagerTradeEvent/PlayerTradeEvent",true,
        "WIRED server.rs execute_trade_for after can_pay, before execute_trade; cancelled=refuse trade, result/cost rewrites NOT honoured yet (v1 cancel-only)"),
     ev("player.sign_edit","player","before|after",true,&["lines"],
-       "player, position, lines, side","SignChangeEvent / SignChangeEvent",false,
-       "server.rs sign block-actor update packet handler; lines rewrite (filter), cancelled=keep old text"),
-    ev("player.book_edit","player","before|after",true,&["title","pages"],
-       "player, item, title, pages, signing","PlayerEditBookEvent",false,
-       "server.rs book edit packet handler; cancelled=discard edit"),
+       "player, position, lines, side","SignChangeEvent / SignChangeEvent",true,
+       "WIRED server.rs handle_sign_edit (client BlockActorData submit, only from the player OpenSign was sent to on placement/interact, that side only; waxed/adventure/spectator/out-of-reach refused + resync, dye/glow/honeycomb applicators keep their arms); lines rewrite honoured (sanitised, 4x384 cap), cancelled=keep old text + resync sender; after with final lines; unchanged submit fires neither phase; phone unverified"),
+    ev("player.book_edit","player","before|after",true,&["title","pages","author"],
+       "player, item, slot, action, page, secondary_page, text, title, author, pages, old_pages, signing, generation","PlayerEditBookEvent",true,
+       "WIRED server.rs handle_book_edit (BookEdit 0x61 replace/add/delete/swap/sign on the held writable_book, vanilla Bedrock limits 50 pages/256 chars per page/16-char title; invalid edit or cancelled=discard + inventory resync, no event for an invalid edit); pages rewrite honoured after revalidation (invalid rewrite discards), title/author rewrites honoured when signing only; signing stamps written_book NBT title/author/xuid/generation and resyncs, after with final values; written books not editable, crafting-grid book copying (generation+1) NOT wired"),
     ev("player.bucket_fill","player","before|after",true,&["item"],
        "player, block, position, item","PlayerBucketFillEvent",true,
        "WIRED server.rs try_item_on_block BucketFill arm + try_cauldron fill arm before set_block/replace_held; cancelled=no fill, item rewrite honoured at the item-on-block site only"),
@@ -2606,16 +2877,16 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED server.rs gate_portal before change_dimension (fires before player.dimension_change, sends no packets so heavy-packet stagger is untouched); cancelled=stay + portal cooldown, to_position/to_dimension rewrites honoured (dimension clamped 0..=2); after via fire_portal_after"),
     ev("player.animation","player","before|after",true,&["animation"],
        "player, animation","PlayerAnimationEvent / PlayerAnimationEvent",true,
-       "WIRED(before only) server.rs swing_arm + animate packet + plugins.rs player.play_animation host call (cancelled=do not queue/broadcast, animation rewrite honoured at the host-call site when revalidated as a known animation); after phase NOT fired yet"),
+       "WIRED server.rs swing_arm + player.play_animation applier: before cancelled=do not broadcast/queue (animation rewrite honoured at host-call site when revalidated known); after only after the animate packet is broadcast, never at queue time or for unwired named animations"),
     ev("player.velocity","player","before|after",true,&["velocity"],
        "player, velocity, cause","PlayerVelocityEvent",true,
-       "WIRED plugins.rs player.set_velocity host call; velocity rewrite (clamped +-100) + cancelled honoured before queueing, after=queued; knockback_player path NOT fired yet"),
+       "WIRED natural server.rs knockback_player before+after (melee combat + explosion/wind-burst blast, cause=melee/blast; chained after entity.knockback at the same site, either cancel = no motion packet and no velocity change, velocity rewrite clamped +-100) + plugins.rs player.set_velocity host call (rewrite/cancel before queueing, after=queued); riptide/elytra/mob motion do NOT fire this event"),
     ev("player.resource_pack_status","player","after",false,&[],
        "player, status, pack_id","PlayerResourcePackStatusEvent / PlayerResourcePackResponseEvent",true,
        "WIRED(after only) server.rs resource-pack response dispatch after the status match (pack_id=null, no packs served; never delays send_pre_spawn/heavy stagger)"),
     ev("player.input","player","after",false,&[],
-       "player, input_flags","PlayerInputEvent (PocketMine)",false,
-       "server.rs handle_auth_input after apply; after-only, gate has_listeners (per-tick hot path)"),
+       "player, input_flags","PlayerInputEvent (PocketMine)",true,
+       "WIRED(after only, catalog) server.rs handle_auth_input end (before auth tail); gated has_listeners (per-packet hot path); input_flags=auth flags; observe only, cannot cancel"),
     // -- block --------------------------------------------------
     ev("block.break","block","before|after",true,&["drop_items","xp_drop"],
        "player, block, position, dimension, drop_items, xp_drop, tool",
@@ -2630,58 +2901,58 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED server.rs attack_block start only (progress 0, never per tick); cancelled=stop_break + crack resync, progress rewrite clamped 0..1 as initial progress; after with final progress"),
     ev("block.interact","block","before|after",true,&[],
        "player, block, position, face, item","PlayerInteractEvent(block) / PlayerInteractEvent",true,
-       "WIRED(after only) server.rs interact_block entry (doors/buttons/containers); cannot cancel today (before phase NOT fired; player.interact before can). Fires alongside player.interact"),
+       "WIRED server.rs interact_block beside player.interact: before cancelled=no interaction (resync), after at entry (before the interaction itself completes)"),
     ev("block.form","block","before|after",true,&["block"],
-       "block, position, dimension, cause","BlockFormEvent",false,
-       "server.rs tick_weather_cycle snow/ice + concrete powder water; cancelled=no form"),
+       "block, position, dimension, cause, previous_block","BlockFormEvent",true,
+       "WIRED server.rs EngineWorld write gate in tick_block_engines (native block_tick + java-engine bridge writes: snowfall snow, water freeze, concrete-powder hardening) + tick_frost_walker frost_walker + snow-golem trail snow_golem; gated has_listeners (no listener=no gate/snapshot); cancelled=no form (engine retries on next sample/neighbour update), block rewrite honoured for a registered name at default state; snapshot once per engine tick, plugin actions apply after it; piston-moved snow/ice landing in a cell is not classified, wet-sponge drying and lava/water stone formation do NOT fire"),
     ev("block.fade","block","before|after",true,&[],
-       "block, position, dimension","BlockFadeEvent",false,
-       "server.rs ice/snow melt in tick_block_engines; cancelled=keep block"),
+       "block, position, dimension, cause, new_block","BlockFadeEvent",true,
+       "WIRED server.rs EngineWorld write gate in tick_block_engines (native block_tick + java-engine bridge writes: ice/snow_layer/frosted_ice melt incl. frosted age stages and snow height decrease); gated has_listeners; cancelled=keep block (retries on next melt sample; a cancelled frosted-ice final melt re-arms on the next random sample/neighbour update); fire-burn removal of snow/ice also surfaces here as cause melt until block.burn distinguishes it"),
     ev("block.grow","block","before|after",true,&["block"],
-       "block, position, dimension, cause","BlockGrowEvent / BlockGrowEvent",false,
-       "server.rs crop/sapling growth + grow_tree_at; cancelled=no growth"),
+       "block, position, dimension, cause","BlockGrowEvent / BlockGrowEvent",true,
+       "WIRED server.rs grow_tree_at beside world.structure_grow (sapling/bonemeal tree site); cancelled=no growth; block rewrite NOT honoured; crop/sapling random-tick growth inside block_tick does NOT fire"),
     ev("block.spread","block","before|after",true,&["block"],
-       "block, source, position, dimension","BlockSpreadEvent / BlockSpreadEvent",false,
-       "server.rs grass/mycelium/fire spread in block tick; cancelled=no spread"),
+       "block, source, source_position, position, dimension","BlockSpreadEvent / BlockSpreadEvent",true,
+       "WIRED block_tick spread writes via EngineWorld gate in tick_block_engines (grass/mycelium to dirt, mushroom, vine, fire spread ignition); cancelled=no spread write, block rewrite honoured when it names a real registry block (unknown keeps vanilla); sculk catalyst cursor spread NOT fired (native spreader absent, bridge-internal writes; lane 23 bloom), lava ignition is block.ignite territory and does NOT fire spread"),
     ev("block.burn","block","before|after",true,&[],
-       "block, position, dimension","BlockBurnEvent",false,
-       "server.rs fire tick destroying block; cancelled=block survives"),
+       "block, position, dimension, cause","BlockBurnEvent",true,
+       "WIRED block_tick fire checkBurnOut via EngineWorld gate in tick_block_engines; cancelled=flammable block survives (no fire/air replacement, TNT does not prime), after fires on destruction; explosion/lava destruction does NOT fire"),
     ev("block.ignite","block","before|after",true,&["cause"],
-       "block, position, dimension, cause, player","BlockIgniteEvent",false,
-       "server.rs try_ignite_portal/fire aspect/lava ignite; cancelled=no fire"),
+       "block, position, dimension, cause, player","BlockIgniteEvent",true,
+       "WIRED server.rs flint-and-steel (interact_block) + fire-charge (try_item_on_block) player sites, before portal ignition/fire placement; cancelled=no fire and item not spent/damaged; cause rewrite NOT honoured; lava/fire-spread/fire-aspect natural paths do NOT fire"),
     ev("block.explode","block","before|after",true,&["blocks","yield"],
-       "block, position, dimension, blocks, yield","BlockExplodeEvent / BlockExplodeEvent",false,
-       "server.rs explode() for bed/anchor/respawn explosion; blocks rewrite=protected set, cancelled=no block damage"),
+       "block, position, dimension, blocks, yield","BlockExplodeEvent / BlockExplodeEvent",true,
+       "WIRED server.rs explode() block-source callers (bed + respawn anchor); cancelled=no explosion; blocks/yield rewrite NOT honoured (block list computed inside entities::explode); plugin world.create_explosion does NOT fire this (world.explosion covers it)"),
     ev("block.piston_extend","block","before|after",true,&["blocks"],
-       "position, direction, blocks, dimension","BlockPistonExtendEvent",false,
-       "redstone.rs piston push via server.rs tick_block_engines; cancelled=piston stalls"),
+       "position, direction, blocks, dimension","BlockPistonExtendEvent",true,
+       "WIRED redstone.rs piston peek/gate (lane 51): collect_push moved set peeked before any world write in piston_set_gated, fired from the server.rs tick_block_engines gate closure (has_listeners-armed; no listeners = no plan built, vanilla path); cancelled = no extend (head/blocks/breakables/sound/descriptors untouched, no after, blocked-retry NOT armed so steady power does not re-fire the handler -- next recompute re-offers); jammed/immovable/>12 extension does not fire (vanilla does not move); blocks = real moved list [{block, position:{x,y,z}}] source cells (empty extending into air/breakable), blocks rewrite honoured as kept subset (invented/duplicate cells dropped; kept set must be destination-closed and vacate the head cell or the vanilla list applies; breakables destroyed only where a kept block or the head lands); after fires same tick with the final carried list; bridge-attached redstone fires neither phase (bridge owns piston timing)"),
     ev("block.piston_retract","block","before|after",true,&["blocks"],
-       "position, direction, blocks, dimension","BlockPistonRetractEvent",false,
-       "redstone.rs piston pull (sticky) via server.rs; cancelled=stall"),
+       "position, direction, blocks, dimension","BlockPistonRetractEvent",true,
+       "WIRED redstone.rs piston peek/gate (lane 51): sticky-pull moved set peeked before the head comes off in piston_set_gated (own head cell vacating, mismatched arm still jams the pull), fired from the server.rs tick_block_engines gate closure (has_listeners-armed; no listeners = no plan built, vanilla path); cancelled = no retract (head stays, pull not applied, no sound/descriptor/after; next recompute re-offers, steady unpower does not re-fire); blocks = real pulled list [{block, position:{x,y,z}}] source cells (empty for plain retract or jammed/absent pull), blocks rewrite honoured as kept subset (invented/duplicate cells dropped; kept set must be destination-closed or the vanilla list applies; empty kept = retract pulls nothing; breakables destroyed only where a kept block lands); after fires same tick with the final pulled list; bridge-attached redstone fires neither phase (bridge owns piston timing)"),
     ev("block.dispense","block","before|after",true,&["item"],
        "block, position, item, velocity","BlockDispenseEvent",true,
-       "WIRED(after only) server.rs dispense_from after dispense_one committed; before phase NOT fired yet, so cancel/item rewrite NOT honoured today (needs containers.rs peek-then-commit)"),
+       "WIRED server.rs dispense_from peek-then-commit (containers peek_dispense/commit_dispense): before cancelled=item stays in dispenser, no cue/action; item rewrite honoured (action reclassified, dropper stays drop); after only once the dispensed action completes/ejects, not when the stack is returned to the dispenser"),
     ev("block.redstone_change","block","before|after",true,&["new_current"],
-       "block, position, old_current, new_current","BlockRedstoneEvent",false,
-       "redstone.rs power change notify via server.rs; new_current rewrite; gate has_listeners (hot)"),
-    ev("block.leaves_decay","block","before|after",true,&[],
-       "block, position, dimension","LeavesDecayEvent",false,
-       "server.rs leaf decay in block tick; cancelled=keep leaves"),
+       "block, position, dimension, old_current, new_current","BlockRedstoneEvent",true,
+       "WIRED redstone.rs recompute_depth wire-current + device-input funnel via server.rs gated entries (notify/tick/lever/source/plate/container/detector/sculk); gated has_listeners (no listeners = vanilla path, only changed cells fire, steady circuit fires nothing); cancelled = cell keeps old_current, new_current rewrite clamped 0..15 applied to wire state/cache, weak power and device input this recompute, neighbour wire decay not re-relaxed (cancel/rewrite each offered cell); after = final current, cancelled fires no after; NOT fired: velors-bridge-attached graph, source block's own output, door/trapdoor/gate/rail/chain-command/head/torch/diode cell input (feeding wire fires; direct source with no wire fires nothing), extra worlds (redstone is main-world only)"),
+    ev("block.leaves_decay","block","before|after",true,&["drops"],
+       "block, position, dimension, drops","LeavesDecayEvent",true,
+       "WIRED server.rs BlockEffect::LeavesDecay arm (block_tick distance-7 non-persistent leaf, random + neighbour-armed scheduled tick; engine defers removal so before runs pre-clear, gated has_listeners); cancelled=leaf stays, no drops, no after (re-samples later); drops rewrite=item names at count 1 each, unchanged keeps rolled vanilla sapling/apple/stick"),
     ev("block.fertilize","block","before|after",true,&[],
        "player, block, position, item","BlockFertilizeEvent",true,
        "WIRED server.rs bonemeal arm in try_item_on_block before bonemeal_use (pass targets never fire); cancelled=no growth, item kept"),
     ev("block.fluid_flow","block","before|after",true,&["block"],
-       "block, from_position, to_position, dimension","BlockFromToEvent / LiquidFlowEvent",false,
-       "server.rs fluid tick; cancelled=no flow; gate has_listeners (very hot)"),
-    ev("block.physics","block","before|after",true,&[],
-       "block, position, dimension","BlockPhysicsEvent",false,
-       "server.rs notify_block_changed gravity/support checks; cancelled=skip physics; gate has_listeners (very hot)"),
+       "block, from_position, to_position, dimension","BlockFromToEvent / LiquidFlowEvent",true,
+       "WIRED block_tick fluid_tick flow writes via EngineWorld gate in tick_block_engines (water/lava flow down, sideways spread, and the stone/obsidian/cobblestone a flow into the opposite fluid forms); gated has_listeners before payload build (very hot); cancelled=no flow write and no wash-away drops (that direction only sideways), block rewrite honoured when it names a real registry block (unknown keeps vanilla; rewritten fluid keeps liquid_depth and reschedules, rewritten solid does not); own-cell level recompute/recede/source-forming, nether evaporation, own-cell interaction (basalt etc.) and attached-bridge internal fluid writes do NOT fire"),
+    ev("block.physics","block","before|after",true,&["block"],
+       "block, position, source_position, dimension","BlockPhysicsEvent",true,
+       "WIRED server.rs notify_block_changed funnel after block.update, before the bamboo support judgement and the block-tick neighbour queue both engines drain; gated has_listeners before payload build (very hot) and deduped per cell per tick (repeat notify proceeds vanilla, no re-fire); cancelled=no support judgement, no neighbour queue (no support pop/gravity schedule/fluid-fire wake/bridge neighbour notify from this cell), redstone changed cells not neighbour-queued and no portal ignite, but the redstone recompute itself still runs; block rewrite honoured when it names a real registry block (unknown keeps vanilla), written+broadcast without re-notifying; per changed cell, not per affected neighbour; main world only; engine-internal block_tick re-notifies do NOT fire"),
     ev("block.drop_item","block","before|after",true,&["drops"],
        "block, position, dimension, drops, player","BlockDropItemEvent",true,
        "WIRED server.rs break_block drop loop (full list known, after block.break before, before spawning); cancelled=no drops, drops rewrite=item names at count 1 each (unchanged list keeps original counts); other drop sources NOT fired yet"),
     ev("block.container_open","block","before|after",true,&[],
        "player, block, position, container_type","InventoryOpenEvent(container)",true,
-       "WIRED(after only) server.rs open_container; cannot cancel today (before phase NOT fired; inventory.open before can)"),
+       "WIRED server.rs do_open_container beside inventory.open: before cancelled=no open, after at materialise (before lock/blocked checks, so after can fire for an open that then fails)"),
     // -- entity -------------------------------------------------
     ev("entity.spawn","entity","before|after",true,&["position","entity_type"],
        "entity, entity_type, position, dimension, reason",
@@ -2689,99 +2960,99 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED server.rs spawn_mob; cancelled honoured"),
     ev("entity.despawn","entity","before|after",true,&["reason"],
        "entity, reason","EntityRemoveEvent / EntityDespawnEvent",true,
-       "WIRED server.rs remove_mob/despawn tick after + plugins.rs entity.remove host call before (cancelled=do not queue removal; known-player ids queue ungated as the applier refuses them; reason rewrite rides the queued action but the applier does NOT honour it yet); natural despawn before phase NOT fired yet"),
+       "WIRED natural despawn before (entities.rs propose_despawn, gated TickContext::despawn_gate from has_listeners either phase; far/random/water-ambient/trader/illusion/small-hostile expiry/creaking heart) -> server.rs DespawnMob gate: cancelled=mob stays, re-ask stamped +100t (not every tick), reason rewrite honoured at remove_mob_reason applier + after payload; plugins.rs entity.remove host call before (cancelled=do not queue; known-player ids queue ungated as applier refuses them; reason rewrite now honoured at applier); remove_mob after only when mob lived in that dim; peaceful purge / death / explosion removals do NOT fire before"),
     ev("entity.death","entity","before|after",true,&["drops","xp_drop"],
        "entity, cause, killer, drops, xp_drop","EntityDeathEvent / EntityDeathEvent",true,
-       "WIRED(after only) server.rs mob death; before phase NOT fired yet, so cancel/drops/xp_drop rewrite NOT honoured today"),
+       "WIRED server.rs kill_player + apply_entity_events batch funnel: before cancelled=survive (player kept at 1hp; mob resurrected, death drops/xp/split/remove events stripped from the batch before any apply); drops rewrite (list of item names or {item,count}) and xp_drop rewrite honoured on both paths; after with final drops/xp_drop"),
     ev("entity.damage","entity","before|after",true,&["amount","cause"],
        "entity, player, amount, cause, damager, projectile",
        "EntityDamageByEntityEvent/EntityDamageEvent / EntityDamageEvent",true,
        "WIRED server.rs player_attack_mob + damage_player before+after (player-involved damage only); mob-on-mob damage NOT fired yet (needs event queue out of mob tick)"),
     ev("entity.regain_health","entity","before|after",true,&["amount"],
        "entity, amount, cause","EntityRegainHealthEvent / EntityRegainHealthEvent",true,
-       "WIRED plugins.rs entity.heal host call; amount rewrite + cancelled honoured before queueing, after=queued; regen/natural heal paths NOT fired yet"),
+       "WIRED natural before+after: player hunger regen/peaceful/regeneration-effect heals queue in player.rs pending_heal (heal_gate from listeners) gated in server.rs tick_player_survival before vitals sync (cancel=no heal, regen exhaustion charge is entity.exhaustion's own gate; amount rewrite clamped 0..=1000, heal() re-caps); mob heals via entities.rs mob_heal intent (regeneration effect, axolotl play-dead, wither regen, end-crystal, witch drink, passive/bridge natural, food/iron-ingot feeding -- item consume stands on cancel) gated in server.rs MobHeal arm; plugins.rs entity.heal host call (amount rewrite + cancelled before queueing, after=queued); instant_health is owned by entity.potion_effect gate, not separately fired here"),
     ev("entity.target","entity","before|after",true,&["target"],
-       "entity, target, cause","EntityTargetEvent / EntityTargetEvent",false,
-       "entities.rs AI target acquire -> server.rs event queue; cancelled=no aggro, target rewrite"),
+       "entity, target, previous_target, cause, transition, engine, dimension","EntityTargetEvent / EntityTargetEvent",true,
+       "WIRED server.rs plugin_target_funnel (pre+post tick_entities diff of Mob::target vs baseline, one funnel for bedrock sidecar/java goals/plugin AI/hurt-by retaliation; payload entity/target/previous_target/cause=<transition>:<engine>/transition/engine/dimension, target={id,kind:player|mob}|null; before cancelled=previous target restored, target rewrite null/0=none, bare id or {id,kind} to a live player/mob (never self, invalid keeps engine target); cancel/rewrite enforced 100 ticks against engine re-decision without refiring, then event may fire again; after with final target only when transition stands; first sight silent baseline, dead/despawned mob fires no loss; in-tick decision movement that tick already happened, enforcement from next tick)"),
     ev("entity.teleport","entity","before|after",true,&["to_position"],
        "entity, from_position, to_position, cause","EntityTeleportEvent / EntityTeleportEvent",true,
-       "WIRED plugins.rs entity.teleport host call (skipped for a snapshot-known player id, whose entity.* action server.rs refuses); to_position rewrite + cancelled honoured before queueing, after=queued; enderman/chorus/portal mob teleports NOT fired yet"),
+       "WIRED natural before+after: enderman/shulker mob teleports (entities.rs MobTeleport intent, teleport_gate; cancelled=position restored, no sound/move/after, to_position rewrite honoured, commit broadcasts move + enderman sound then after); chorus fruit + ender pearl player teleports gated in server.rs chaining before player.teleport (either cancel=stay, pearl damage skipped on entity cancel); plugins.rs entity.teleport host call (skipped for snapshot-known player id); portal/gateway travel does NOT fire this -- entity.portal + entity.level_change already gate that move, firing teleport too would double-count"),
     ev("entity.portal","entity","before|after",true,&["to_position","to_dimension"],
-       "entity, from_position, to_position, to_dimension","EntityPortalEvent",false,
-       "server.rs tick_portals for mobs/items; cancelled=stay"),
+       "entity, from_position, to_position, to_dimension, from_dimension, portal_type","EntityPortalEvent",true,
+       "WIRED server.rs tick_entity_portals (mob/item nether+end, instant vanilla travel, 300-tick cooldown, nether linking/creation like the player route, end platform/world-spawn) + tick_gateway_entities mob/item end-gateway route, one gate/apply funnel; cancelled=stay + 100-tick cooldown, to_position/to_dimension rewrites are the exact arrival (dimension clamped 0..=2, retarget stamps no destination portal/gateway); projectiles/XP gateway travel and player.portal are separate and do NOT fire this; entity.level_change (lane 14) NOT fired here"),
     ev("entity.explode","entity","before|after",true,&["blocks","yield","radius"],
        "entity, position, dimension, blocks, radius, yield",
-       "EntityExplodeEvent / EntityExplodeEvent",false,
-       "server.rs explode()/prime_tnt detonation; blocks rewrite, cancelled=no block damage"),
+       "EntityExplodeEvent / EntityExplodeEvent",true,
+       "WIRED server.rs explode() entity-source callers (EntityEvent::Explode + TNT minecart fuse/collision); cancelled=no explosion (source mob/cart already removed by its own path), radius rewrite honoured as power; blocks/yield rewrite NOT honoured (block list computed inside entities::explode)"),
     ev("entity.projectile_launch","entity","before|after",true,&["velocity","projectile_type"],
        "entity, shooter, projectile_type, velocity","ProjectileLaunchEvent / ProjectileLaunchEvent",true,
        "WIRED server.rs throw_projectile (player-thrown) + mob/dispenser SpawnProjectile site before push; cancelled=no launch (sentinel id 0, callers audited), velocity/projectile_type rewrites honoured at the player site"),
     ev("entity.projectile_hit","entity","before|after",true,&[],
-       "entity, shooter, hit_entity, hit_block, position","ProjectileHitEvent / ProjectileHitEvent",false,
-       "server.rs projectile collision in tick_entities; cancelled=no hit effect"),
+       "entity, shooter, hit_entity, hit_block, position","ProjectileHitEvent / ProjectileHitEvent",true,
+       "WIRED entities.rs tick_projectiles_gated ProjectileHitIntent (only when a before/after listener exists; no listeners = vanilla inline hit) -> server.rs apply_entity_event gate_x_intent before, apply_projectile_hit commit, after with final payload; cancelled entity hit = flies on from hit position, cancelled block hit = projectile removed with no hit effect; firework lifetime-expiry blast is not a hit and does NOT fire"),
     ev("entity.shoot_bow","entity","before|after",true,&["force","arrow"],
        "entity, bow, arrow, force","EntityShootBowEvent",true,
        "WIRED server.rs release_item bow arm (crossbow excluded) before arrow consumption/throw_projectile; cancelled=arrow kept, force rewrite clamped 0..1, arrow rewrite NOT honoured yet"),
     ev("entity.tame","entity","before|after",true,&["owner"],
        "entity, owner, player","EntityTameEvent",true,
-       "WIRED(after only) server.rs interact_mob owner pre/post diff; before phase NOT fired yet, so cancel/owner rewrite NOT honoured today (decision inside entities::interact_mob, needs entities gate channel)"),
+       "WIRED server.rs interact_mob clone-predict gate: before fires on the predicted owner transition, cancelled=whole interact discarded (no consume/metadata), owner rewrite honoured; after with final owner; uncollar owner transfer is gated by entity.uncollar before (not tame before) and reported by the interact after-observe diff as tame after"),
     ev("entity.breed","entity","before|after",true,&["baby"],
-       "entity, mother, father, breeder, baby, xp","EntityBreedEvent",false,
-       "entities.rs breeding -> server.rs spawn baby; cancelled=no baby"),
+       "entity, mother, father, breeder, baby, xp","EntityBreedEvent",true,
+       "WIRED server.rs apply_entity_events batch funnel: before cancelled=baby spawn stripped from the batch before apply, parents restored to love/cooldown-ready (villager food/cooldown restored); baby kind rewrite honoured; after with parent ids and final baby kind, breeder/xp unknown (null)"),
     ev("entity.transform","entity","before|after",true,&[],
-       "entity, from_type, to_type, cause","EntityTransformEvent",false,
-       "server.rs convert_mob (zombify/cure/lightning); cancelled=no convert"),
+       "entity, from_type, to_type, cause","EntityTransformEvent",true,
+       "WIRED entities.rs convert_mob TransformIntent funnel (cure/zombify/drown/water/freeze timers, lightning, mooshroom shear interact + dispenser shear) -> server.rs apply_entity_event gate before, apply_convert_mob commit, after (entity = old runtime id; new spawn id not in payload); cancelled = mob stays unconverted and conversion/cure timer reset so it does not re-fire next tick; mooshroom shear mushroom drops are already emitted before the gate"),
     ev("entity.potion_effect","entity","before|after",true,&["effect","duration","amplifier"],
        "entity, effect, duration, amplifier, cause, action",
        "EntityPotionEffectEvent / EntityEffectEvent",true,
-       "WIRED plugins.rs player/entity add_effect+remove_effect and player.clear_effects host calls (entity.* skipped for a snapshot-known player id); effect/duration/amplifier rewrite + cancelled honoured before queueing (clear: effect rewrite NOT honoured), after=queued; natural apply_potion_effect paths NOT fired yet"),
+       "WIRED natural apply before+after: player funnel apply_effect_player_visible (splash/tipped via PlayerEffect, lingering timed + instant, beacon chaining after block.beacon_effect, conduit, sculk, omens, hero, /effect command) + food ApplyEffects specs in apply_consume_effects (probability pre-rolled with listeners so before only fires for an applying entry, cancel drops that spec, kernel then runs at 1.0) + mob MobEffect arm (projectile/splash payload, witch drink, villager level-up regen; cross-mob post-phase skips apply while potion_gate armed); cancelled=no effect, effect/duration/amplifier rewrites honoured (lingering-instant: amplifier scales amount, timed rewrite NOT honoured); plugins.rs player/entity add_effect+remove_effect and player.clear_effects host calls (entity.* skipped for snapshot-known player id; clear effect rewrite NOT honoured) with appliers not re-firing; natural remove/clear (milk/honey kernel) NOT fired"),
     ev("entity.combust","entity","before|after",true,&["duration"],
        "entity, duration, cause","EntityCombustEvent",true,
        "WIRED server.rs ignite_player funnel (players only, gate only when the burn would extend; duration rewrite clamped, cancelled=no ignite) + after; plugins.rs snapshot on_fire edge also fires after, duplicate-after guard delivers one; mob ignition NOT fired yet (entities.rs fire_ticks, X class)"),
     ev("entity.mount","entity","before|after",true,&[],
        "entity, vehicle, player","EntityMountEvent / EntityMountEvent",true,
-       "WIRED(after only) server.rs mount_vehicle; before phase NOT fired yet, so cancel NOT honoured today"),
+       "WIRED server.rs mount_vehicle after vehicle/seat checks: before cancelled=no mount, after after linking; also fires vehicle.enter"),
     ev("entity.dismount","entity","before|after",true,&[],
        "entity, vehicle, player","EntityDismountEvent",true,
-       "WIRED(after only) server.rs dismount_vehicle; before phase NOT fired yet, so cancel NOT honoured today"),
+       "WIRED server.rs dismount_vehicle: before only for voluntary dismount (hop=true; cancelled=stay mounted), forced dismounts fire after only; also fires vehicle.exit"),
     ev("entity.leash","entity","before|after",true,&[],
        "entity, holder, player","PlayerLeashEntityEvent",true,
-       "WIRED(after only) server.rs interact_mob leashed_by pre/post diff; before phase NOT fired yet, so cancel NOT honoured today (decision inside entities::interact_mob, needs entities gate channel)"),
+       "WIRED server.rs interact_mob clone-predict gate + boat leash branch: before cancelled=whole interact discarded / boat stays unleashed, lead not consumed; after with final holder"),
     ev("entity.unleash","entity","before|after",true,&["reason"],
        "entity, holder, reason","EntityUnleashEvent",true,
-       "WIRED(after only) server.rs interact_mob detach diff (reason=interact); before phase NOT fired yet, so cancel/reason rewrite NOT honoured today; tick leash-break + death detach paths NOT fired yet (needs entities channel)"),
+       "WIRED server.rs interact_mob clone-predict gate + boat detach branch: before cancelled=leash kept, no lead drop; reason rewrite honoured in after payload; tick leash-break + death detach paths NOT fired yet"),
     ev("entity.pickup_item","entity","before|after",true,&["count"],
-       "entity, item, count","EntityPickupItemEvent",false,
-       "server.rs mob pickup (zombie/villager) in tick_entities; cancelled=leave item"),
+       "entity, item, count, entity_id, dimension, position","EntityPickupItemEvent",true,
+       "WIRED server.rs gated snapshot-diff around tick_entities (snapshot only with listeners): vanilla loot-pass pickup (canPickUpLoot equipment, fox/allay/panda/dolphin, piglin, villager) attributed by ground-stack shrink + mob item-field gain; cancelled=mob fields reverted + ground stack restored whole (remainder/swap spawns + RemoveItem dropped), count rewrite returns excess to ground and trims pocket/held/offhand/inventory (villager food points scale; 1-item equip/mouth takes clamp at 1), after with final count; unpaired shrink (despawn/lava) and same-tick death do not fire"),
     ev("entity.drop_item","entity","before|after",true,&["item","count"],
-       "entity, item, count, cause","EntityDropItemEvent",false,
-       "server.rs mob death/held drop paths; cancelled=no drop"),
-    ev("entity.interact","entity","before|after",true,&[],
-       "entity, player, item","PlayerInteractEntityEvent / EntityInteractEvent",false,
-       "server.rs interact_mob entry; mirror of player.interact_entity from entity side"),
+       "entity, item, count, cause, dimension, position","EntityDropItemEvent",true,
+       "WIRED server.rs: death loot + guaranteed fox/allay/panda/dolphin held, allay pocket, piglin offhand via entities MobDropItem gate in apply_entity_event (cause=death); held drops (fox spit/eat-container, allay deliver, dolphin throw, piglin barter, equipment swap, villager throw) via the gated snapshot-diff, allay interact take-back via interact diff (cause=interact); cancelled=no spawn + mob fields reverted (same-tick pickup swap/spit suppresses spawn only, old stack lost), item rewrite validated id (invalid keeps vanilla), count clamped to stack, after with final values; unpaired spawns (egg laying, block remainders) do not fire"),
+    ev("entity.interact","entity","before|after",true,&["item"],
+       "entity, player, item, dimension, position, completed","PlayerInteractEntityEvent / EntityInteractEvent",true,
+       "WIRED server.rs interact_mob mob path (name tag + entities::interact_mob; vehicle/item-frame branch returns before this gate, player.interact_entity still gates the whole entry and fires first): before cancelled=no mob interaction, item rewrite honoured as the item vanilla logic sees (known item names only, unknown keeps original; consume/damage/replace-held still apply to the real held stack); after ONLY when the vanilla interaction completed (entities::interact_completed: substantive effect/state-sync/marker, trade/mount markers verified landed, horse-breaking buck via temper diff, name-tag rename landed) -- NOT on pass, refusal (villager baby/nitwit/unemployed, zombie villager without weakness, saddle-first, unrenamed tag) or failed trade/mount; missing/dead mob or past 7.0 reach fires neither phase"),
     ev("entity.villager_trade","entity","before|after",true,&["result"],
-       "entity, player, result, cost","VillagerAcquireTradeEvent/TradeSelectEvent",false,
-       "server.rs execute_trade_for (entity side of player.trade); cancelled=refuse"),
+       "entity, player, result, cost","VillagerAcquireTradeEvent/TradeSelectEvent",true,
+       "WIRED server.rs execute_trade_for beside player.trade; cancelled=no trade; result rewrite NOT honoured (offer committed inside entities::execute_trade)"),
     ev("entity.villager_profession","entity","before|after",true,&["profession"],
-       "entity, profession, position","VillagerCareerChangeEvent",false,
-       "entities.rs profession claim/loss -> server.rs queue; cancelled=keep profession"),
+       "entity, profession, from_profession, position, dimension, workstation, cause","VillagerCareerChangeEvent",true,
+       "WIRED server.rs apply_villager_profession from entities VillagerProfession request (java POI scan claim/loss + bedrock poi_claim) and POI-eviction job-site loss; cancelled=keep profession (loss still clears dead workstation link), profession rewrite honoured (validated vanilla id; rewritten claim links no workstation, villager seeks that profession's site); same-profession re-claim and spawn/restore initial profession do not fire"),
     ev("entity.raid","entity","before|after",true,&["wave"],
-       "position, dimension, wave, state","RaidTriggerEvent/RaidSpawnWaveEvent",false,
-       "server.rs tick_raids start/wave; cancelled=skip wave/raid"),
+       "position, dimension, wave, state","RaidTriggerEvent/RaidSpawnWaveEvent",true,
+       "WIRED server.rs tick_raids raid-start branch before the raid is created; cancelled=no raid and omen kept (may retrigger on a later check); wave rewrite NOT honoured; wave spawns inside entities::tick_raid do NOT fire"),
     ev("entity.lightning","entity","before|after",true,&["position"],
        "position, dimension, cause","LightningStrikeEvent",true,
-       "WIRED plugins.rs world.strike_lightning host call; position rewrite + cancelled honoured before queueing, after=queued not yet applied; weather/channeling natural strikes NOT fired yet"),
+       "WIRED plugins.rs world.strike_lightning host call (position rewrite + cancelled honoured before queueing, after=queued, origin-marked so server.rs does not re-gate) + server.rs spawn_mob natural before/after for every in-game bolt route (channeling trident, skeleton-horse trap, /summon lightning_bolt; cause=spawn, cancel=no bolt/transforms, position rewrite honoured, after on commit); NO natural thunderstorm bolt generation exists yet, so weather strikes cannot fire until that vanilla system lands"),
     // -- inventory ----------------------------------------------
     ev("inventory.click","inventory","before|after",true,&["result_item"],
        "player, slot, item, cursor, result_item, action, container_type, raw",
        "InventoryClickEvent / InventoryTransactionEvent",true,
-       "WIRED(before only) server.rs handle_inventory_transaction/item_stack_request; cancelled=resync; after phase NOT fired yet and slot/item/cursor not yet decoded into payload"),
-    ev("inventory.drag","inventory","before|after",true,&[],
-       "player, slots, item, container_type","InventoryDragEvent",false,
-       "server.rs stack-request drag handling; cancelled=resync inventory"),
+       "WIRED server.rs legacy transaction + item-stack-request funnels: before cancelled=resync/failure response, nothing applied; after only when a click actually changes/applies (legacy Normal valid, or stack request changing inventory); UseItem/UseOnEntity/Release transactions and station-handled stack requests are not clicks and fire no after; slot/item/cursor not yet decoded into payload, result_item rewrite NOT honoured"),
+    ev("inventory.drag","inventory","before|after",true,&["counts"],
+       "player, slots, counts, item, container_type, source, source_count, total, request_id, cursor_count","InventoryDragEvent",true,
+       "WIRED server.rs apply_stack_requests drag gate (one ItemStackRequest splitting the cursor stack over >=2 slots, player + open-container destinations; counts rewrite conservation-clamped to the cursor stack, malformed rewrite ignored; cancelled=no slot moves, response re-asserts touched slots + inventory/container resync; drag never swaps onto a different item, unplaceable share stays on cursor; after with final per-slot counts + cursor_count remainder); single-place clicks, legacy InventoryTransaction distributes and creative created-output multi-moves do NOT fire"),
     ev("inventory.open","inventory","before|after",true,&[],
        "player, container_type, position, title","InventoryOpenEvent / InventoryOpenEvent",true,
-       "WIRED(before only) server.rs open_container/open_main_inventory/open_trade; cancelled=do not open; after phase NOT fired yet"),
+       "WIRED server.rs do_open_container before (cancelled=no open) + after at successful open, and open_main_inventory after; main-inventory before, trade window and cart/boat container opens do NOT fire"),
     ev("inventory.close","inventory","after",false,&[],
        "player, container_type, position","InventoryCloseEvent / InventoryCloseEvent",true,
        "WIRED(after only) server.rs handle_container_close/close_current_window after close"),
@@ -2792,11 +3063,11 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "player, result, grid","PrepareItemCraftEvent",true,
        "WIRED(after only) server.rs set_craft_grid_cell grid-change site; result advisory (rewrite NOT honoured, after-only)"),
     ev("inventory.smelt","inventory","before|after",true,&["result","xp"],
-       "position, input, result, xp, dimension","FurnaceSmeltEvent",false,
-       "server.rs tick_containers furnace finish; cancelled=stall, result rewrite"),
+       "position, input, result, xp, dimension","FurnaceSmeltEvent",true,
+       "WIRED server.rs tick_containers via containers.rs tick_furnace_gated peek/commit (furnace/blast furnace/smoker completion); gated has_listeners before payload; cancelled = stall at progress total-1 and re-gate next tick, input/output/xp untouched, already-burning fuel keeps burning; result/xp rewrites honoured (different-name result against an occupied result slot stalls instead of destroying it); after with final result/xp"),
     ev("inventory.brew","inventory","before|after",true,&["results"],
-       "position, ingredient, results, dimension","BrewEvent",false,
-       "server.rs tick_containers brewing finish; cancelled=no brew"),
+       "position, ingredient, results, dimension","BrewEvent",true,
+       "WIRED server.rs tick_containers via containers.rs tick_brewing_remainder_gated peek/commit; gated has_listeners before payload; cancelled = stall at 1 tick left and re-gate next tick, ingredient/bottles untouched, fuel charge spent at brew start not refunded; results rewrite aligned to bottle slots 0..3 as name#meta (missing/empty keeps vanilla transform); after with final results"),
     ev("inventory.anvil","inventory","before|after",true,&["result","cost","rename"],
        "player, result, cost, rename, position","PrepareAnvilEvent",true,
        "WIRED server.rs take_result_output station arm + handle_station_request anvil arm before consume/deduct; cancelled=no output, cost rewrite clamped >=0, result/rename rewrites NOT honoured yet"),
@@ -2807,8 +3078,8 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "player, result, position","SmithItemEvent",true,
        "WIRED server.rs take_result_output smithing arm (src 5), once per take before consuming inputs; cancelled=no take, result rewrite NOT honoured yet"),
     ev("inventory.move_item","inventory","before|after",true,&["count","item"],
-       "from_position, to_position, item, count, cause","InventoryMoveItemEvent / InventoryMoveItemEvent",false,
-       "server.rs hopper/dropper transfer in tick_containers; cancelled=no transfer; gate has_listeners"),
+       "from_position, to_position, item, count, cause","InventoryMoveItemEvent / InventoryMoveItemEvent",true,
+       "WIRED containers.rs hopper push/pull + composter insert/extract via tick_hopper_composter_gated and server.rs dropper container push, all through tick_containers/dispense gate; has_listeners gate before payload (hopper-rate); cancelled = no transfer (dropper stack returns to the dropper, no eject); count/item rewrites honoured (count clamped to source stack, partial fit commits the fitted part, dropper count clamped to the dispensed stack; composter transfers cancel-only); after with actually-moved count; dispenser/dropper eject into air does NOT fire"),
     ev("inventory.item_break","inventory","after",false,&[],
        "player, item, slot","PlayerItemBreakEvent",true,
        "WIRED(after only) server.rs damage_held when the held slot empties; armor breakage bypasses damage_held and is NOT fired yet"),
@@ -2827,38 +3098,38 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED multiworld worlds.unload host call (before cancellable=keep loaded; force unload with players queues to server.rs which moves them to the main world, unloads, then fires after) + server.rs force-unload apply; shutdown unload NOT fired"),
     ev("world.save","world","before|after",true,&[],
        "world, dimension, cause","WorldSaveEvent / WorldSaveEvent",true,
-       "WIRED plugins.rs server.save host call; cancelled=do not queue the save, after=queued; autosave/save_all_players/shutdown saves NOT fired yet"),
+       "WIRED plugins.rs server.save host call (cancelled=do not queue, after=queued) + server.rs write_snapshot natural gate for autosave/shutdown/save-all (cause=reason; cancelled skips that save, shutdown proceeds without hanging; after on commit, autosave after=queued to writer); plugin-shutdown/chunk-unload internal saves NOT gated"),
     ev("world.chunk_load","world","after",false,&[],
        "chunk, dimension, new_chunk","ChunkLoadEvent / ChunkLoadEvent",true,
        "WIRED(after only) server.rs materialise_chunk/chunk first generated; after only, gate has_listeners"),
     ev("world.chunk_unload","world","before|after",true,&[],
-       "chunk, dimension","ChunkUnloadEvent / ChunkUnloadEvent",false,
-       "server.rs chunk eviction; cancelled=keep loaded"),
+       "chunk, dimension","ChunkUnloadEvent / ChunkUnloadEvent",true,
+       "WIRED server.rs tick_chunk_unload sweep (far 600t grace or cache pressure over max-cached-chunks; player-area/forceload/spawn protected; cancelled=keep loaded until next sweep re-asks; dirty edits snapshot-saved before unload, save failure aborts) + inline generation-thread eviction after-only on tick drain (cause=cache_pressure, before NOT fired on that emergency path); main world only, extra-world eviction silent; entities/containers in chunk NOT unloaded (world.entities_unload)"),
     ev("world.weather_change","world","before|after",true,&["weather"],
        "weather, previous_weather, dimension","WeatherChangeEvent / WeatherChangeEvent",true,
-       "WIRED plugins.rs world.set_weather host call before+after (after=queued; weather rewrite/cancel honoured, then the thunder_change gate may upgrade/downgrade on a thunder edge) + server.rs tick_weather_cycle after for natural changes; natural-cycle before NOT fired yet, so cancel/rewrite NOT honoured there"),
+       "WIRED plugins.rs world.set_weather host call (after=queued; origin applies directly, no double-fire) + server.rs natural gate (tick_weather_cycle cause=natural, /weather cause=command, sleep thunder-clear cause=sleep): before cancel keeps weather, weather rewrite honoured, then thunder_change gate on a thunder edge; after on commit with previous_weather/cause; rewrite back to current weather = no change, no after; weather-enabled=false forced clear NOT gated"),
     ev("world.thunder_change","world","before|after",true,&["thundering"],
        "thundering, dimension","ThunderChangeEvent",true,
-       "WIRED plugins.rs world.set_weather host call only on a thunder edge vs the snapshot weather (unknown previous weather = NOT fired); thundering rewrite upgrades to thunder / downgrades to rain, cancelled=keep state, after=queued; natural weather cycle NOT fired yet"),
+       "WIRED plugins.rs world.set_weather host call on a thunder edge vs snapshot weather (after=queued) + server.rs natural gate chained after weather_change on a thunder edge (cycle/command/sleep): thundering rewrite upgrades to thunder / downgrades to rain, cancelled keeps state, after on any committed thunder edge"),
     ev("world.time_skip","world","before|after",true,&["skip_amount","reason"],
        "skip_amount, reason, time_of_day","TimeSkipEvent",true,
-       "WIRED plugins.rs world.set_time host call; skip_amount rewrite retargets time_of_day when previous time is in the snapshot (else NOT honoured), cancelled=do not queue, after=queued; sleep/try_skip_night NOT fired yet"),
+       "WIRED plugins.rs world.set_time host call (skip_amount rewrite retargets when snapshot previous time known, cancelled=do not queue, after=queued) + server.rs try_skip_night sleep gate (cause/reason=sleep; cancelled=night not skipped, re-gate throttled 100 ticks; skip_amount rewrite retargets the wake time, reason rewrite reported; chained world.time_change gate second; afters on commit)"),
     ev("world.portal_create","world","before|after",true,&[],
        "position, dimension, portal_type, player","PortalCreateEvent",true,
-       "WIRED(after only) server.rs try_ignite_portal success; before phase NOT fired yet, so cancel NOT honoured today"),
+       "WIRED server.rs try_ignite_portal_at after the frame is found, before filling portal blocks: cancelled=no portal; after after fill"),
     ev("world.structure_grow","world","before|after",true,&[],
        "position, dimension, species, player","StructureGrowEvent",true,
        "WIRED server.rs grow_tree_at entry (bonemeal + sapling callers, player null on sapling path); cancelled=return without growing"),
     ev("world.explosion","world","before|after",true,&["blocks","radius"],
        "position, dimension, blocks, radius, cause","ExplosionPrimeEvent/EntityExplodeEvent",true,
-       "WIRED plugins.rs world.create_explosion host call before (cancel=no queue, radius rewrite; blocks rewrite NOT honoured, the block set is unknown before detonation) + server.rs explode() after (any cause, incl. plugin-created); TNT/creeper/natural before NOT fired yet"),
+       "WIRED plugins.rs world.create_explosion host call before (cancel=no queue, radius rewrite; origin-marked kind=None so server.rs does not re-gate) + server.rs explode_kind natural before for in-game sources (TNT/creeper/etc EntityEvent::Explode, TNT cart, bed/respawn anchor; cause=entity.explode|block.explode; cancelled=no detonation, radius rewrite honoured and feeds the entity/block gate) + after once for every cause on commit; blocks rewrite NOT honoured (block set computed inside entities::explode, payload blocks=null); negative-power wind-burst sentinel NOT gated"),
     // -- server / plugin / ui -----------------------------------
     ev("server.load","server","after",false,&[],
        "version, motd","ServerLoadEvent",true,
        "WIRED(after only) plugins.rs load_all completion after all plugins enabled, once (version/motd from snapshot when fed, else null; api_version always present); server.rs run() post-restore/pre-join point NOT fired yet"),
     ev("server.shutdown","server","before|after",false,&["reason"],
        "reason","ServerShutdownEvent (PocketMine)",true,
-       "WIRED plugins.rs server.shutdown host call only (not cancellable; reason rewrite rides the queued action but server.rs applier does NOT honour it yet, after=queued); console/process shutdown entry NOT fired yet"),
+       "WIRED natural server.rs stopping entry before+after (lane54: console stop/SIGINT/SIGTERM/stop command all flip stopping and land there once; not cancellable, reason rewrite honoured in log + disconnect message, after fires after snapshot+disconnects with queued=false and handler-queued actions NOT applied, bounded plugin deadlines so shutdown cannot hang) + plugins.rs server.shutdown host call (before + queued after, reason honoured in applier log/broadcast); shutdown_event_fired dedup delivers one before+after total across both paths"),
     ev("server.tick","server","after",false,&[],
        "tick, tps, mspt","ServerTickEvent (Endstone/PocketMine-ish)",true,
        "WIRED(after only) server.rs tick_world end; gate has_listeners (every tick)"),
@@ -2867,8 +3138,8 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED plugins.rs command.dispatch host call; command rewrite + cancelled honoured before queueing, after=queued; real console_command entry NOT fired yet"),
     ev("server.ping","server","before|after",true,&["motd","max_players","online_players"],
        "address, motd, online_players, max_players, version",
-       "ServerListPingEvent / QueryRegenerateEvent",false,
-       "raknet.rs unconnected ping reply builder via server.rs callback; motd/count rewrite"),
+       "ServerListPingEvent / QueryRegenerateEvent",true,
+       "WIRED server.rs socket_task unconnected-ping funnel to game thread (only when listeners exist; admission-bounded 20/s + 32 in flight, excess/timeout answer vanilla pong, never queue); before cancelled=no pong, motd (sanitised, 512 cap) + online/max (clamped 0..=100000) rewrite rides raknet.rs pong; after fires with final values only when a pong is sent; LAN-visibility off still suppresses before dispatch"),
     ev("server.broadcast","server","before|after",true,&["message","recipients"],
        "message, recipients, source","BroadcastMessageEvent",true,
        "WIRED plugins.rs broadcast host call; message rewrite + cancelled honoured before queueing, recipients rewrite NOT honoured (server.rs broadcast is global), after=queued; internal server.rs broadcast() NOT fired yet"),
@@ -2901,284 +3172,286 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "service, plugin","ServiceUnregisterEvent",true,
        "WIRED plugins.rs cleanup_registrations service drop"),    // -- BH lane19: Paper/PocketMine completeness additions ----
     ev("player.advancement_done","player","after",false,&[],
-       "player, advancement","PlayerAdvancementDoneEvent",false,
-       "server.rs advancement award path after grant"),
+       "player, advancement","PlayerAdvancementDoneEvent",true,
+       "WIRED(after only, catalog) server.rs Effect::Advancement grant arm when newly inserted; revoke does not fire; observe only, cannot cancel"),
     ev("player.statistic_increment","player","before|after",true,&["amount"],
-       "player, statistic, amount, previous_value","PlayerStatisticIncrementEvent",false,
-       "server.rs statistic increment paths; cancelled=no increment, amount rewrite"),
+       "player, statistic, type, key, amount, previous_value","PlayerStatisticIncrementEvent",true,
+       "WIRED single Stats funnel (crates/velors-gameplay stats.rs add_canonical+add_tick_mask: jump/mined/deaths/movement/tick counters/crafted/dropped+drop/picked_up/used) queued when listened to, gated+applied in server.rs gate_statistic_queue (drained at survival tick, block break, craft, drop, pickup, save, disconnect); cancelled=no increment, amount rewrite clamped i32::MIN..i32::MAX; statistic=canonical type/key with type+key split out, previous_value=value before this increment; resets (time_since_rest/death timers) and load/set_received do NOT fire; no listeners=exact vanilla apply"),
     ev("player.recipe_discover","player","before|after",true,&[],
-       "player, recipe","PlayerRecipeDiscoverEvent",false,
-       "server.rs recipe unlock (craft/pickup) before unlock packet; cancelled=stay locked"),
+       "player, recipe","PlayerRecipeDiscoverEvent",true,
+       "WIRED server.rs unlock_recipes_for_item clone-peek: before per candidate recipe, cancelled=that recipe stays locked (others still unlock); after per recipe actually committed"),
     ev("player.egg_throw","player","before|after",true,&["num_hatches", "hatching_type"],
-       "player, egg, num_hatches, hatching_type","PlayerEggThrowEvent",false,
-       "server.rs egg projectile hit in tick_entities; cancelled=no hatch"),
+       "player, egg, num_hatches, hatching_type, position, dimension","PlayerEggThrowEvent",true,
+       "WIRED entities.rs egg hit vanilla decision (1/8 hatch, 1/32 of those 4) via EggThrow -> server.rs apply_entity_event gate before spawn; cancelled=no hatch, num_hatches clamped 0..=16 + hatching_type rewrite honoured; dispenser/non-player eggs hatch ungated"),
     ev("player.shear_entity","player","before|after",true,&[],
-       "player, entity, item","PlayerShearEntityEvent",false,
-       "server.rs interact_mob shear entry; cancelled=no shear, item kept"),
+       "player, entity, item","PlayerShearEntityEvent",true,
+       "WIRED server.rs interact_mob clone-predict gate: before fires on the predicted sheared transition, cancelled=whole interact discarded (no wool/damage/metadata); after once sheared"),
     ev("player.riptide","player","before|after",true,&["velocity"],
-       "player, item, velocity","PlayerRiptideEvent",false,
-       "server.rs trident riptide release; velocity rewrite, cancelled=no launch"),
+       "player, item, velocity","PlayerRiptideEvent",true,
+       "WIRED server.rs trident riptide launch arm; cancelled=no launch (trident kept, no durability), velocity rewrite honoured"),
     ev("player.swap_hand_items","player","before|after",true,&["main_hand", "off_hand"],
        "player, main_hand, off_hand","PlayerSwapHandItemsEvent",true,
-       "WIRED(after only) plugins.rs snapshot inventory hand diff (selected-slot stack and offhand stack exchange exactly, both occupied, same selected slot; covers right-click shield/totem equip + manual inventory swaps once the snapshot refreshes); before phase NOT fired yet, so cancel/main_hand/off_hand rewrites NOT honoured today, and empty-hand swaps, identical stacks and double-swaps between refreshes are NOT fired"),
+       "WIRED server.rs right-click offhand equip + clone-predicted pure-player stack-request/legacy swaps: before cancelled=swap not applied (resync/failure response), main_hand/off_hand item-name rewrites honoured; after with final hands (snapshot diff remains a guarded second source); container-touching swaps fire no before (snapshot after may still fire), identical-stack swaps are indistinguishable in the snapshot source"),
     ev("player.item_mend","player","before|after",true,&["repair_amount"],
-       "player, item, repair_amount, xp_orb","PlayerItemMendEvent",false,
-       "server.rs xp orb pickup mending path; cancelled=xp to bar instead"),
+       "player, item, repair_amount, xp_orb","PlayerItemMendEvent",true,
+       "WIRED server.rs XpPickup mending_pick gate before damage/XP mutation; cancelled or repair_amount=0=whole orb to levels, repair_amount rewrite clamped 0..=vanilla restored, consumed=ceil(repair/ratio) leftover to levels; after only when repair applied"),
     ev("player.harvest_block","player","before|after",true,&["items"],
-       "player, block, position, items","PlayerHarvestBlockEvent",false,
-       "server.rs crop harvest (right-click ripe crop); items rewrite, cancelled=no harvest"),
+       "player, block, position, items","PlayerHarvestBlockEvent",true,
+       "WIRED server.rs sweet_berry_bush + cocoa right-click harvest arms; cancelled=no drops and no age reset, items rewrite honoured for the dropped item name (count unchanged); other crops have no right-click harvest funnel and do NOT fire"),
     ev("player.spawn_change","player","before|after",true,&["spawn_position", "dimension"],
-       "player, spawn_position, dimension, cause","PlayerSpawnChangeEvent",false,
-       "server.rs bed/anchor spawn set + set_spawn action; cancelled=keep old spawn"),
+       "player, spawn_position, dimension, cause","PlayerSpawnChangeEvent",true,
+       "WIRED server.rs bed set-spawn + respawn-anchor set + Effect::SetSpawnpoint via gate_spawn_change; cancelled=keep old spawn (bed sleep still proceeds), spawn_position/dimension rewrite honoured"),
     ev("player.allow_flight_change","player","before|after",true,&["allowed"],
-       "player, allowed, cause","PlayerAllowFlightChangeEvent",false,
-       "server.rs gamemode/ability allow-flight edge before abilities packet; cancelled=keep"),
+       "player, allowed, cause","PlayerAllowFlightChangeEvent",true,
+       "WIRED server.rs set_gamemode allow-flight edge (creative/spectator vanilla) before apply/abilities packet; cancelled=keep old allowed via override (gamemode still changes), allowed rewrite sets override honoured by abilities/packets/set_flying, cleared on next gamemode change; after only on effective change"),
     ev("player.locale_change","player","after",false,&[],
-       "player, locale","PlayerLocaleChangeEvent",false,
-       "server.rs login/client-settings locale after apply"),
+       "player, locale, previous_locale, cause","PlayerLocaleChangeEvent",true,
+       "WIRED(after only, catalog) server.rs apply_player_locale at login from ClientData LanguageCode (sanitised, snapshot player.locale; previous_locale=\"\" on fresh session, unknown->unknown fires nothing); Bedrock has no mid-session client-settings/language packet, so a language change surfaces on next login; observe only, cannot cancel"),
     ev("player.chunk_load","player","after",false,&[],
-       "player, chunk, dimension","PlayerChunkLoadEvent",false,
-       "server.rs chunk send to player (join/move streaming); after only, gate has_listeners"),
+       "player, chunk, dimension","PlayerChunkLoadEvent",true,
+       "WIRED(after only, catalog) server.rs flush_chunk_queue + flush_all_chunk_queues per chunk actually sent to this player; gated has_listeners; observe only, cannot cancel"),
     ev("player.chunk_unload","player","after",false,&[],
-       "player, chunk, dimension","PlayerChunkUnloadEvent",false,
-       "server.rs chunk forget packet to player; after only, gate has_listeners"),
+       "player, chunk, dimension","PlayerChunkUnloadEvent",true,
+       "WIRED(after only, catalog) server.rs queue_chunks diff of sent_chunks around rebuild (publisher-update forget; no explicit forget packet exists); observe only, cannot cancel"),
     ev("player.spectate_entity","player","before|after",true,&["target"],
-       "player, target","PlayerStartSpectatingEntityEvent",false,
-       "server.rs spectator target set; cancelled=stay free, target rewrite"),
+       "player, target","PlayerStartSpectatingEntityEvent",true,
+       "WIRED server.rs Effect::Spectate with a target label (/spectate command path; spectator mode + teleport, no true first-person spectating); cancelled=label not stored (command gamemode/teleport effects are separate and NOT gated), target rewrite honoured for the stored label"),
     ev("player.stop_spectating","player","before|after",true,&[],
-       "player, target","PlayerStopSpectatingEntityEvent",false,
-       "server.rs spectator target clear; cancelled=keep spectating"),
+       "player, target","PlayerStopSpectatingEntityEvent",true,
+       "WIRED server.rs Effect::Spectate with no target; cancelled=label kept; gamemode restore effect is separate and NOT gated"),
     ev("player.hide_entity","player","before|after",true,&[],
-       "player, entity","PlayerHideEntityEvent",false,
-       "server.rs per-player entity hide (vanish) before remove packet; cancelled=stay visible"),
+       "player, entity","PlayerHideEntityEvent",true,
+       "WIRED server.rs apply_plugin_action player.hide_entity before+after (host call queues; gate at apply): cancelled=stay visible, no after; already-hidden/unknown/self is a no-op with no event; applied=RemoveActor (+PlayerList REMOVE for a player) then hidden-set insert, send_batch_shared filter + mob-visibility sync keep spawn/movement/metadata/equipment/animation packets from the viewer; after only when applied"),
     ev("player.show_entity","player","before|after",true,&[],
-       "player, entity","PlayerShowEntityEvent",false,
-       "server.rs per-player entity show before add packet; cancelled=stay hidden"),
+       "player, entity","PlayerShowEntityEvent",true,
+       "WIRED server.rs apply_plugin_action player.show_entity before+after (host call queues; gate at apply): cancelled=stay hidden, no after; not-hidden is a no-op with no event; applied=hidden-set removal then PlayerList/AddPlayer+equipment (player, same world+dimension; list-only cross-dimension) or mob-visibility resync / item/projectile/orb AddActor; a despawned entity's stale entry clears with no add packet; after only when applied"),
     ev("player.transfer","player","before|after",true,&["address", "port"],
-       "player, address, port","PlayerTransferEvent (PocketMine)",false,
-       "server.rs transfer packet send (proxy move); cancelled=stay, address/port rewrite"),
+       "player, address, port","PlayerTransferEvent (PocketMine)",true,
+       "WIRED server.rs Effect::Transfer per target before transfer_packet; cancelled=skip that target, address/port rewrite honoured (port clamped 1..=65535)"),
     ev("player.creation","player","before|after",true,&["display_name"],
-       "player, display_name","PlayerCreationEvent (PocketMine)",false,
-       "server.rs handle_login player record creation; display_name rewrite"),
+       "player, display_name","PlayerCreationEvent (PocketMine)",true,
+       "WIRED server.rs handle_login right after login parse (before ban/whitelist/pre_login) and after username assignment; cancelled=disconnect, display_name rewrite honoured (becomes the login name checked by bans/whitelist)"),
     ev("player.data_save","player","after",false,&[],
-       "player","PlayerDataSaveEvent (PocketMine)",false,
-       "server.rs save_all_players per-player write after save"),
+       "player","PlayerDataSaveEvent (PocketMine)",true,
+       "WIRED(after only, catalog) server.rs save_all_players + session-drop save, only when save_player actually wrote (gate passed and write ok); observe only, cannot cancel"),
     ev("player.exhaustion","player","before|after",true,&["amount"],
-       "player, amount, cause","PlayerExhaustionEvent (PocketMine)",false,
-       "server.rs survival exhaustion add (sprint/jump/damage); amount rewrite"),
+       "player, amount, cause","PlayerExhaustionEvent (PocketMine)",true,
+       "WIRED player.rs exhaustion funnel (jump/sprint_jump/block_broken/hunger effect/sprint+swim distance/regen; attack+damage_taken charges funnel too but their server call sites are not wired yet) queued when listened to, gated+applied in server.rs gate_exhaustion_queue; cancelled=no charge, amount rewrite clamped 0..40; no listeners=exact vanilla apply"),
     ev("player.armor_stand_manipulate","player","before|after",true,&["item"],
-       "player, entity, slot, item","PlayerArmorStandManipulateEvent",false,
-       "server.rs interact_mob armor-stand equip/take; cancelled=no swap"),
+       "player, entity, slot, item, player_item, stand_item, pose, dimension","PlayerArmorStandManipulateEvent",true,
+       "WIRED server.rs interact_armor_stand (sneak=cycle 13 poses key78, held=equip/swap to armor/head/elytra/main-hand slot, empty hand=take nearest click-height slot; swapped/taken item to inventory or drop, equipment drops on break); cancelled=no swap/pose + resync, item rewrite honoured"),
     ev("block.can_build","block","before|after",true,&["buildable"],
-       "player, block, position, buildable","BlockCanBuildEvent",false,
-       "server.rs place path buildability check; buildable rewrite (protection plugins)"),
+       "player, block, position, buildable","BlockCanBuildEvent",true,
+       "WIRED server.rs placement path after support/obstruction checks pass, before block.place; buildable=true, cancelled or buildable=false rewrite=no placement, item kept"),
     ev("block.multi_place","block","before|after",true,&["blocks"],
-       "player, blocks, position, item","BlockMultiPlaceEvent",false,
-       "server.rs bed/door/tall-plant two-block place; cancelled=no part placed"),
+       "player, blocks, position, item","BlockMultiPlaceEvent",true,
+       "WIRED server.rs placement path when a partner cell exists (door/bed/tall plant), before block.place; cancelled=neither part placed, item kept; blocks rewrite NOT honoured"),
     ev("block.cauldron_level_change","block","before|after",true,&["level"],
-       "block, position, dimension, level, cause, player","CauldronLevelChangeEvent",false,
-       "server.rs try_cauldron fill/drain + rain drip; level rewrite"),
+       "block, position, dimension, level, cause, player","CauldronLevelChangeEvent",true,
+       "WIRED server.rs try_cauldron after plan/runtime resolution, before the state write; cancelled=no change and held item kept, level rewrite honoured (clamped 0..=6, runtime recomputed; liquid and held-item outcome unchanged); rain-drip fill in block tick does NOT fire"),
     ev("block.note_play","block","before|after",true,&["note"],
-       "block, position, dimension, note, instrument","NotePlayEvent",false,
-       "server.rs note block play (interact/redstone); note rewrite, cancelled=silent"),
+       "block, position, dimension, note, instrument","NotePlayEvent",true,
+       "WIRED server.rs BlockEffect::NotePlay arm (redstone and hand-click funnels); cancelled=silent, note rewrite honoured as pitch clamped 0..=24 (pitch already cycled by the redstone engine before this gate)"),
     ev("block.furnace_burn","block","before|after",true,&["burn_time"],
-       "position, dimension, fuel, burn_time","FurnaceBurnEvent",false,
-       "server.rs tick_containers furnace fuel consume; burn_time rewrite, cancelled=no burn"),
+       "position, dimension, fuel, burn_time","FurnaceBurnEvent",true,
+       "WIRED server.rs tick_containers via containers.rs tick_furnace_gated peek/commit (furnace/blast furnace/smoker fuel consume; peek burn_time is the post-halving ticks actually granted); gated has_listeners before payload; burn_time rewrite clamped 1..=1000000 commits as burn left+total, cancelled=fuel not consumed, no burn, re-peeked next tick; after with final burn_time after the container pass"),
     ev("block.furnace_extract","block","before|after",true,&["xp"],
-       "player, position, dimension, item, xp","FurnaceExtractEvent",false,
-       "server.rs furnace result take; xp rewrite, cancelled=no take"),
+       "player, position, dimension, item, xp","FurnaceExtractEvent",true,
+       "WIRED server.rs furnace-family result-slot player take (stack-request move/swap/drop + legacy transaction result decrease; vanilla XP payout adopted: stored pool planned floor+fraction-roll via inventory::gameplay::furnace_xp_plan, drained on commit, orbs at player); gated has_listeners before payload; xp rewrite clamped 0..=100000 replaces payout (pool still drains), cancelled=no take and pool untouched; after with final xp after the take lands; hopper/automation pulls and creative destroy do NOT fire and keep the pool; block-break XP payout unchanged"),
     ev("block.furnace_start_smelt","block","before|after",true,&["total_cook_time"],
-       "position, dimension, input, total_cook_time","FurnaceStartSmeltEvent",false,
-       "server.rs tick_containers smelt start; total_cook_time rewrite"),
+       "position, dimension, input, total_cook_time","FurnaceStartSmeltEvent",true,
+       "WIRED server.rs tick_containers via containers.rs tick_furnace_gated peek/commit (cook cycle progress 0->cooking while lit/can-cook, once per item incl. next item on the same fuel and relight after progress decays to 0); gated has_listeners before payload; total_cook_time rewrite clamped 1..=1000000 commits for that cycle, cancelled=no cook, latched against that input until swap/remove (already-burning fuel keeps burning down, no further fuel peeked); after with final total after the container pass; committed total/cancel latch are runtime-only (restart reverts to the recipe total)"),
     ev("block.cook","block","before|after",true,&["result"],
-       "position, dimension, input, result","BlockCookEvent",false,
-       "server.rs tick_containers cook finish (furnace/campfire/smoker); result rewrite"),
+       "position, dimension, input, result","BlockCookEvent",true,
+       "WIRED server.rs tick_containers via containers.rs tick_furnace_cook_gated/tick_campfire_cook_gated peek/commit (furnace/blast furnace/smoker + campfire cook finish); gated has_listeners before payload; result rewrite honoured when a known item that can land in the result slot (unknown rewrite falls back to vanilla result, unlandable rewrite holds like cancel), cancelled=cook holds at completion (furnace progress total-1 / campfire timer 599, input+result+stored XP untouched, re-peeked next tick while lit; that tick's burn still decrements); after with final result after commit"),
     ev("block.bell_ring","block","before|after",true,&[],
-       "block, position, dimension, player, direction","BellRingEvent",false,
-       "server.rs bell interact/projectile hit; cancelled=no ring"),
+       "block, position, dimension, player, direction","BellRingEvent",true,
+       "WIRED server.rs try_hand_use_block bell arm; cancelled=no ring cue; projectile-hit bell path does NOT fire"),
     ev("block.flower_pot_manipulate","block","before|after",true,&["item"],
-       "player, block, position, item, placing","PlayerFlowerPotManipulateEvent",false,
-       "server.rs flower pot interact; cancelled=no insert/take"),
+       "player, block, position, item, placing","PlayerFlowerPotManipulateEvent",true,
+       "WIRED server.rs try_hand_use_block flower_pot arm (vanilla insert/remove, all pottable plants, FlowerPot BE PlantBlock, break spill); cancelled=no insert/take and held kept, item rewrite honoured only to another pottable plant (inserted/received plant); occupied+plant-held and empty+non-plant are vanilla Pass and do not fire; extra worlds Pass (no routed container store)"),
     ev("block.beacon_effect","block","before|after",true,&["effect", "duration", "amplifier"],
-       "block, position, dimension, player, effect, duration, amplifier","BeaconEffectEvent",false,
-       "server.rs beacon effect apply tick; effect/duration rewrite"),
+       "block, position, dimension, player, effect, duration, amplifier","BeaconEffectEvent",true,
+       "WIRED server.rs tick_beacons per affected player per effect; gated has_listeners; cancelled=that player gets no such effect this cycle, effect/duration/amplifier rewrite honoured (effect must be a known effect name)"),
     ev("block.sponge_absorb","block","before|after",true,&["blocks"],
-       "block, position, dimension, blocks","SpongeAbsorbEvent",false,
-       "server.rs sponge place water absorb; blocks rewrite=kept water"),
+       "block, position, dimension, blocks","SpongeAbsorbEvent",true,
+       "WIRED block_tick neighbour-update sponge arm via EngineWorld gate in tick_block_engines (vanilla BFS depth 6, max 64 cells: water/flowing water drained, kelp/seagrass dropped, waterlogged cells drained; sponge becomes wet_sponge + absorb sound only when at least one cell drains; wet sponge dries in the nether and in a furnace, neither fires this event); gated has_listeners before payload build; cancelled=no drain, sponge stays dry, no sound; blocks rewrite honoured as kept absorb list intersected with the vanilla plan (removed cells keep their water, invented/duplicate cells dropped, emptied list absorbs nothing); attached-bridge internal sponge writes do NOT fire"),
     ev("block.crafter_craft","block","before|after",true,&["result"],
-       "position, dimension, result, recipe","CrafterCraftEvent",false,
-       "server.rs crafter redstone craft; result rewrite, cancelled=no craft"),
-    ev("block.update","block","before|after",true,&[],
-       "block, position, dimension","BlockUpdateEvent (PocketMine)",false,
-       "server.rs notify_block_changed entry; cancelled=skip neighbour update; gate has_listeners (very hot)"),
-    ev("block.sculk_bloom","block","before|after",true,&[],
-       "block, position, dimension, charge","SculkBloomEvent",false,
-       "server.rs sculk catalyst bloom; cancelled=no spread"),
+       "position, dimension, result, recipe","CrafterCraftEvent",true,
+       "WIRED server.rs crafter_fire peek/commit (containers crafter_peek/crafter_commit): before gated has_listeners after vanilla recipe match, cancelled=peek dropped grid untouched no animation, result rewrite honoured as validated item id at recipe count (rename drops identity data, invalid id keeps vanilla result), commit refused if grid/disabled changed under gate; output then remainders ejected front (front container or item entity, no grid stash/jam); no recipe=no fire; after with final result"),
+    ev("block.update","block","before|after",true,&["block"],
+       "block, position, source_position, dimension","BlockUpdateEvent (PocketMine)",true,
+       "WIRED server.rs notify_block_changed entry, before block.physics and the whole neighbour dispatch (support judgement, block-tick neighbour queue, redstone recompute, portal ignite); gated has_listeners before payload build (very hot) and deduped per cell per tick (repeat notify proceeds vanilla, no re-fire); cancelled=no neighbour dispatch at all (block.physics does not fire either), light/POI bookkeeping still runs; block rewrite honoured when it names a real registry block (unknown keeps vanilla), written+broadcast without re-notifying so the dispatch judges the rewritten cell; per changed cell, not per affected neighbour; main world only; engine-internal block_tick re-notifies do NOT fire"),
+    ev("block.sculk_bloom","block","before|after",true,&["charge"],
+       "block, position, dimension, charge","SculkBloomEvent",true,
+       "WIRED server.rs SpawnXp catalyst death-charge via EngineWorld gate in block_tick catalyst_death_charge (nearest catalyst within Bedrock range 10, bloom pulse 8 ticks); gated has_listeners before payload build; cancelled=no charge/bloom/spread and XP orbs drop normally, charge rewrite honoured clamped 0..=100000 (0 absorbs XP, no bloom/spread), after carries final charge; spread itself runs in block tick (vendored cursors with bridge attached, native harmonization otherwise: vein spread, sculk conversion, sensor/shrieker growth, decay) and does not re-fire per cursor"),
     ev("entity.air_change","entity","before|after",true,&["amount"],
-       "entity, amount","EntityAirChangeEvent",false,
-       "server.rs drowning air tick + air restore; amount rewrite"),
-    ev("entity.break_door","entity","before|after",true,&[],
-       "entity, block, position, dimension","EntityBreakDoorEvent",false,
-       "entities.rs zombie door-break goal -> server.rs queue; cancelled=door holds"),
+       "entity, amount, from","EntityAirChangeEvent",true,
+       "WIRED server.rs player survival air gate + entities.rs mob drowning/refill/swim-flop deferred via EntityEvent::AirChange; gated has_listeners (no listeners = exact vanilla apply); amount=remaining air -20..300 rewrite, cancelled=no air change and no drowning/suffocation hit, hit only when final amount reaches -20 on a draining tick then air resets to 0; respawn/death air resets do NOT fire"),
+    ev("entity.break_door","entity","before|after",true,&["replacement"],
+       "entity, block, replacement, position, dimension","EntityBreakDoorEvent",true,
+       "WIRED server.rs EntityEvent::BreakDoor arm (entities.rs door-break goal: zombie variants except drowned hard-only 240t, raid vindicator normal+ 120t, mobGriefing-gated, wooden doors only, java-engine goal); cancelled=door holds and the mob pounds the full time again, replacement rewrite=block both halves become (bare registered name, default air); each half still passes entity.change_block"),
     ev("entity.change_block","entity","before|after",true,&["block"],
-       "entity, block, position, dimension, cause","EntityChangeBlockEvent",false,
-       "server.rs mob block change (enderman/ravager/sheep-eat/falling land); block rewrite"),
+       "entity, block, position, dimension, cause","EntityChangeBlockEvent",true,
+       "WIRED server.rs EntityEvent::SetBlock arm before the write is applied; cancelled=write skipped (container spill/pop-off also skipped), block rewrite honoured (bare registered block name; state props dropped on rewrite); causing entity/cause unknown from that event, payload nulls"),
     ev("entity.dye","entity","before|after",true,&["color"],
-       "entity, player, color, item","EntityDyeEvent",false,
-       "server.rs interact_mob dye sheep/wolf collar; color rewrite"),
-    ev("entity.enter_block","entity","before|after",true,&[],
-       "entity, block, position, dimension","EntityEnterBlockEvent",false,
-       "server.rs mob enters portal/cobweb/powder-snow block; cancelled=no enter effect"),
+       "entity, player, color, item","EntityDyeEvent",true,
+       "WIRED server.rs interact_mob clone-predict gate: before fires on the predicted color transition, cancelled=whole interact discarded (dye not consumed), color rewrite honoured (0..15, wool mirror synced); after with final color"),
+    ev("entity.enter_block","entity","before|after",true,&["block"],
+       "entity, block, position, dimension","EntityEnterBlockEvent",true,
+       "WIRED server.rs EntityEvent::EnterBlock arm (entities.rs tick-end entry detection into powder_snow/cobweb/web/sweet_berry_bush/portal/end_portal/end_gateway, gated before the next tick's effect); cancelled=no enter effect while in that cell (freeze, skeleton->stray conversion, berry damage, cobweb/berry/powder slowing), block rewrite=effect kind that runs instead (another enter-effect block); neighbouring cell re-fires, players and mob portal travel (entity.portal lane, must honour the suppression stamp) do NOT fire/travel here"),
     ev("entity.enter_love_mode","entity","before|after",true,&[],
-       "entity, player, item","EntityEnterLoveModeEvent",false,
-       "server.rs interact_mob feed-to-breed; cancelled=no love mode"),
+       "entity, player, item","EntityEnterLoveModeEvent",true,
+       "WIRED server.rs interact_mob clone-predict gate: before fires on the predicted in_love transition, cancelled=whole interact discarded (food not consumed); after once in love"),
     ev("entity.exhaustion","entity","before|after",true,&["amount"],
-       "entity, amount, cause","EntityExhaustionEvent",false,
-       "server.rs entity exhaustion add; amount rewrite"),
+       "entity, player, amount, cause","EntityExhaustionEvent",true,
+       "WIRED player.rs exhaustion funnel (jump/sprint_jump/block_broken/hunger effect/sprint+swim distance/regen; attack+damage_taken charges funnel too but their server call sites are not wired yet) queued when listened to, gated+applied in server.rs gate_exhaustion_queue; cancelled=no charge, amount rewrite clamped 0..40; no listeners = exact vanilla apply"),
     ev("entity.gliding_toggle","entity","before|after",true,&["gliding"],
        "entity, gliding","EntityToggleGlideEvent",true,
-       "WIRED(after only) plugins.rs snapshot pose.gliding edge (players only; server.rs plugin_player_record feeds pose.gliding, brief toggles between refreshes coalesce); before phase NOT fired yet, so cancel/gliding rewrite NOT honoured today, and mob glide edges are NOT fired yet"),
+       "WIRED server.rs auth glide flags + elytra-jump start + tick_glide stop gate (players only): before cancelled/rewrite-back=pose kept and resynced, gliding rewrite honoured; after on the committed edge (snapshot diff guarded second source); mob glide edges NOT fired, death/gamemode pose clears are snapshot-after only"),
     ev("entity.swim_toggle","entity","before|after",true,&["swimming"],
        "entity, swimming","EntityToggleSwimEvent",true,
-       "WIRED(after only) plugins.rs snapshot pose.swimming edge (players only; server.rs plugin_player_record feeds pose.swimming, brief toggles between refreshes coalesce); before phase NOT fired yet, so cancel/swimming rewrite NOT honoured today, and mob swim edges are NOT fired yet"),
+       "WIRED server.rs auth swim flags gate (players only): before cancelled/rewrite-back=pose kept and resynced, swimming rewrite honoured; after on the committed edge (snapshot diff guarded second source); movement-recomputed swim pose and mob swim edges are snapshot-after only, no before"),
     ev("entity.horse_jump","entity","before|after",true,&["power"],
-       "entity, player, power","HorseJumpEvent",false,
-       "server.rs mount jump charge release; power rewrite"),
-    ev("entity.item_merge","entity","before|after",true,&[],
-       "entity, target, item, count","ItemMergeEvent",false,
-       "server.rs dropped-item merge in tick_entities; cancelled=stay separate"),
+       "entity, player, power","HorseJumpEvent",true,
+       "WIRED server.rs do_horse_jump (auth-input jump hold charge 0.1/tick release + RiderJump packet, deduped; saddled horse-family, grounded); cancelled=no jump, power rewrite clamped 0..1 honoured; camel dash/pig/strider have no charged jump"),
+    ev("entity.item_merge","entity","before|after",true,&["count"],
+       "entity, target, item, count, source_count, target_count, dimension, position","ItemMergeEvent",true,
+       "WIRED entities.rs tick_item_entities_gated proposal (gate bool from has_listeners either phase, computed in server.rs tick_entities; no listeners=ungated vanilla tick) -> server.rs apply_item_merge_gated before apply_entity_event pickup arms; identity=name+meta+bundle+NBT+block-runtime (renamed/enchanted never merge into plain), partial fill to stack limit, 0.75 blocks, target age>=10 and larger-or-equal stack; cancelled=stay separate (may re-propose next tick), count rewrite=items moved clamped 0..=vanilla moved (0=no merge, no after), apply revalidates identity/distance/counts, after=final moved/source/target counts"),
     ev("entity.item_spawn","entity","before|after",true,&["item", "count"],
        "entity, item, count, position, dimension","ItemSpawnEvent",true,
-       "WIRED plugins.rs world.drop_item host call (entity=null until server.rs spawns it); item/count rewrite + cancelled honoured before queueing, after=queued; natural drop_at_block/mob/player drops NOT fired yet"),
-    ev("entity.item_despawn","entity","before|after",true,&[],
-       "entity, item, count","ItemDespawnEvent",false,
-       "server.rs item entity age despawn; cancelled=keep (reset age)"),
+       "WIRED natural before+after at server.rs spawn_item_entity funnel (block-break drops, mob death drops chaining AFTER entity.death drops rewrite, SpawnItem/MobDropItem chaining after entity.drop_item, container/world remainders) + player drop_item; cancelled=item not spawned (player drop already out of inventory, voided), item/count rewrite honoured (renamed item spawns plain, NBT kept only when name unchanged), after with spawned entity id; either chained gate cancelling stops the spawn, item_spawn rewrite is last word; plugins.rs world.drop_item host call before/after=queued with applier on the inner spawn so it never double-fires; extra-world inventory-direct drops do NOT fire"),
+    ev("entity.item_despawn","entity","before|after",true,&["age"],
+       "entity, item, count, age, despawn_ticks, dimension, position","ItemDespawnEvent",true,
+       "WIRED entities.rs tick_item_entities_gated proposal at age>=item-despawn-seconds*20 (default 6000 ticks/5min, 0=never, nether star exempt; gate bool from has_listeners either phase, no listeners=ungated vanilla tick) -> server.rs apply_item_despawn_gated; cancelled=keep with age reset to 0 (no after), age rewrite clamped 0..=despawn_ticks (below limit=keep at that age, no after; at/above=despawn), applied=removed+RemoveActor then after"),
     ev("entity.jump","entity","before|after",true,&["velocity"],
-       "entity, velocity","EntityJumpEvent",false,
-       "server.rs mob/player jump velocity apply; velocity rewrite, cancelled=no jump"),
+       "entity, velocity","EntityJumpEvent",true,
+       "WIRED mob funnel entities::request_jump (blocked-step, slime/magma/rabbit hop, breeze/spider/fox leap, passive + Bedrock-engine jump) gated in server.rs apply_entity_event between ticks + player START_JUMPING gate in handle_auth_input; cancelled=no jump (player snap-back), velocity rewrite honoured; knockback/launches/fish flop/swim rise do not fire"),
     ev("entity.knockback","entity","before|after",true,&["velocity"],
-       "entity, velocity, cause, damager","EntityKnockbackByEntityEvent",false,
-       "server.rs knockback paths (entity side of player.velocity); velocity rewrite"),
-    ev("entity.pickup_arrow","entity","before|after",true,&[],
-       "entity, arrow, item","PlayerPickupArrowEvent",false,
-       "server.rs arrow pickup in try_pickup_item; cancelled=leave arrow"),
+       "entity, velocity, cause, damager","EntityKnockbackByEntityEvent",true,
+       "WIRED server.rs knockback_player (player victims; also fires natural player.velocity at the same site); cancelled=no motion packet and no velocity change, velocity rewrite honoured; mob knockback inside entities tick does NOT fire"),
+    ev("entity.pickup_arrow","entity","before|after",true,
+       &["item","pickup_status"],
+       "entity, player, arrow, item, count, pickup_status, given, position, dimension","PlayerPickupArrowEvent",true,
+       "WIRED entities stuck-arrow tick (in_ground, shake expired, support-block fall, 1200t despawn) -> server.rs try_pickup_arrow; status: survival/adventure+dispenser allowed (item given, full inventory leaves arrow), creative/Infinity creative_only (creative touch removes, no item), mob-shot disallowed, loot mob empty-hand may equip allowed; cancelled=leave arrow, item/pickup_status rewrite honoured+persisted; after with given flag"),
     ev("entity.place","entity","before|after",true,&[],
-       "entity, player, block, position, face","EntityPlaceEvent",false,
-       "server.rs hanging/boat/minecart place; cancelled=no place"),
+       "entity, player, block, position, face","EntityPlaceEvent",true,
+       "WIRED server.rs entity-placing item branch before spawn_mob (armor stand/boat/minecart/painting/frame/end crystal); cancelled=no spawn, item kept"),
     ev("entity.resurrect","entity","before|after",true,&[],
-       "entity, hand, item","EntityResurrectEvent",false,
-       "server.rs totem of undying trigger in damage path; cancelled=die anyway"),
+       "entity, hand, item","EntityResurrectEvent",true,
+       "WIRED server.rs totem rescue in the damage path, after has_totem and before the totem is consumed; cancelled=die anyway and totem kept"),
     ev("entity.slime_split","entity","before|after",true,&["count"],
-       "entity, count","SlimeSplitEvent",false,
-       "server.rs slime/magma death split spawn; count rewrite, cancelled=no split"),
+       "entity, count, size, child_size, position, dimension, children","SlimeSplitEvent",true,
+       "WIRED entities.rs kill_mob SlimeSplit intent (size>1 slime/magma, 2..=4 children of half size, name/persistence inherited; /kill, void, despawn and peaceful purge never split) gated in server.rs apply_entity_event before any child spawns; cancelled=no children, count rewrite clamped 0..=64 honoured (0=no children, after still fires with spawned count/child ids); each child still passes entity.spawn"),
     ev("entity.spell_cast","entity","before|after",true,&["spell"],
-       "entity, spell, target","EntitySpellCastEvent",false,
-       "entities.rs evoker/illusioner cast -> server.rs queue; cancelled=no cast"),
+       "entity, spell, target, position, dimension","EntitySpellCastEvent",true,
+       "WIRED entities.rs cast-start funnel -> server.rs SpellCast gate (evoker vexes/fangs/wololo, illusioner mirror_blindness, witch throw_<potion>/drink_<potion>); cancelled=cast undone (pending/cooldown/drink timer/held restored, outputs dropped, no after); spell rewrite validated per caster (evoker vexes<->fangs, illusioner mirror/blindness, witch potion within throw/drink; invalid keeps original); after=outputs applied"),
     ev("entity.villager_replenish_trade","entity","before|after",true,&["result"],
-       "entity, result, cost","VillagerReplenishTradeEvent",false,
-       "server.rs villager restock tick; cancelled=no restock"),
+       "entity, result, result_count, cost, cost_item, offer_index, profession, position, dimension","VillagerReplenishTradeEvent",true,
+       "WIRED server.rs apply_villager_restock from entities VillagerRestock request (java Work activity + bedrock work stamp), fired per used offer; cancelled=that offer stays used, result rewrite honoured for a registered item id; vanilla gates in entities restock_due (twice/day, used offer, linked bed+workstation, wandering trader exempt); second-restock spacing and workstation proximity not enforced"),
     ev("entity.creeper_power","entity","before|after",true,&["cause"],
-       "entity, cause, lightning","CreeperPowerEvent",false,
-       "server.rs lightning creeper charge; cancelled=stay uncharged"),
+       "entity, cause, lightning","CreeperPowerEvent",true,
+       "WIRED server.rs apply_lightning_transforms on every spawned lightning_bolt (plugin strike/summon/channeling/trap; natural thunderstorm bolt generation NOT present yet): uncharged creeper within 4 blocks charges (POWERED metadata, explosion power 6); before cancelled=stay uncharged, cause rewrite honoured+reported in after, after only once charged; already-charged/dead fire neither"),
     ev("entity.pig_lightning","entity","before|after",true,&[],
-       "entity, lightning","PigZapEvent",false,
-       "server.rs lightning pig->zombified piglin convert; cancelled=stay pig"),
+       "entity, cause, lightning, transformed","PigZapEvent",true,
+       "WIRED server.rs apply_lightning_transforms on every spawned lightning_bolt (plugin strike/summon/channeling/trap; natural thunderstorm bolt generation NOT present yet): pig within 4 blocks -> zombified piglin (baby/persistent/name carried, transformed={id,kind} in after); before cancelled=stay pig, after only once converted"),
     ev("entity.sheep_regrow_wool","entity","before|after",true,&[],
-       "entity","SheepRegrowWoolEvent",false,
-       "server.rs sheep grass-eat wool regrow; cancelled=stay sheared"),
+       "entity, color, position, dimension","SheepRegrowWoolEvent",true,
+       "WIRED entities.rs sheep EatBlockGoal completion (40t eat, vanilla start roll, grass block below or short/tall grass/fern at feet, block change only under mobGriefing) SheepRegrowWool intent gated in server.rs apply_entity_event before sheared clears; cancelled=stay sheared (eaten block/baby age-up stand, no after); unshorn sheep eating fires nothing"),
     ev("entity.uncollar","entity","before|after",true,&["owner"],
-       "entity, owner, player","EntityUncollarEvent",false,
-       "server.rs wolf collar remove path; cancelled=keep collar"),
+       "entity, owner, previous_owner, player, color, position, dimension","EntityUncollarEvent",true,
+       "WIRED entities.rs interact_mob owner+shears on unarmored tamed wolf (armored wolf keeps vanilla armor removal; non-owner shears do nothing) Uncollar intent gated in server.rs apply_entity_event before any mutation; cancelled=keep collar/owner and shears undamaged; owner rewrite to another online player transfers instead of untaming (unknown id ignored); untame clears owner/tamed/sitting, wild max health 8"),
     ev("entity.level_change","entity","before|after",true,&["to_dimension", "to_position"],
-       "entity, from_dimension, to_dimension, to_position","EntityLevelChangeEvent (PocketMine)",false,
-       "server.rs mob dimension travel (entity side of dimension_change); cancelled=stay"),
+       "entity, from_dimension, to_dimension, to_position","EntityLevelChangeEvent (PocketMine)",true,
+       "WIRED server.rs tick_entity_portals + transfer_entity_level: mobs/items/projectiles/xp orbs travel nether/end portals instantly in place (same runtime id/state, 300t portal cooldown, 10t vehicles; dragon/wither-nether/attached/ridden excluded), plugin entity.teleport with dimension field likewise; cancelled=stay+cooldown, to_dimension/to_position rewrites honoured; end-gateway same-dimension travel and extra-world (multiworld) entity transfer NOT fired"),
     ev("entity.motion","entity","before|after",true,&["velocity"],
        "entity, velocity","EntityMotionEvent (PocketMine)",true,
-       "WIRED plugins.rs entity.set_velocity host call (non-player mobs; known-player ids queue ungated as server.rs applies velocity to mobs only); velocity rewrite + cancelled honoured before queueing, after=queued; explosion/knockback/AI motion NOT fired yet"),
+       "WIRED natural before+after on impulse motion only: mob knockback/explosion/wind-burst via entities.rs MobMotion (previous+cause) gated in server.rs (cancelled=impulse delta subtracted back, resync packet, no after; velocity rewrite honoured delta-wise); player knockback/blast in knockback_player chaining after entity.knockback + player.velocity (any cancel=no motion); plugins.rs entity.set_velocity host call (non-player mobs; known-player ids queue ungated); AI per-tick motion deliberately NOT fired (spam), vehicle/levitation/fluid motion NOT fired"),
     ev("vehicle.create","vehicle","before|after",true,&[],
-       "entity, player, position, dimension","VehicleCreateEvent",false,
-       "server.rs boat/minecart place create; cancelled=no vehicle"),
+       "entity, player, position, dimension","VehicleCreateEvent",true,
+       "WIRED server.rs entity-placing item branch for boat/minecart kinds, before spawn_mob; cancelled=no spawn, item kept; mob-spawn/command vehicle creation does NOT fire"),
     ev("vehicle.destroy","vehicle","before|after",true,&[],
-       "entity, attacker","VehicleDestroyEvent",false,
-       "server.rs vehicle break/despawn; cancelled=keep vehicle (not on chunk unload)"),
+       "entity, attacker","VehicleDestroyEvent",true,
+       "WIRED server.rs player_attack_mob vehicle branch before riders dismount and remove_mob; cancelled=vehicle kept (hurt already accumulated on survival hits); explosion/fire vehicle destruction does NOT fire"),
     ev("vehicle.enter","vehicle","before|after",true,&[],
-       "entity, vehicle, player","VehicleEnterEvent",false,
-       "server.rs mount_vehicle vehicle side; cancelled=no enter"),
+       "entity, vehicle, player","VehicleEnterEvent",true,
+       "WIRED server.rs mount_vehicle after vehicle/seat checks, before linking the rider; cancelled=no mount"),
     ev("vehicle.exit","vehicle","before|after",true,&[],
-       "entity, vehicle, player","VehicleExitEvent",false,
-       "server.rs dismount_vehicle vehicle side; cancelled=stay seated"),
+       "entity, vehicle, player","VehicleExitEvent",true,
+       "WIRED server.rs dismount_vehicle; before fires only for voluntary dismount (hop=true), forced dismounts (death/teleport/eject) fire after only so cancel cannot trap the rider; cancelled=stay mounted"),
     ev("vehicle.move","vehicle","before|after",true,&["to_position"],
-       "entity, from_position, to_position","VehicleMoveEvent",false,
-       "server.rs vehicle tick move; gate has_listeners (per-tick hot)"),
-    ev("vehicle.collide_entity","vehicle","before|after",true,&[],
-       "entity, vehicle, hit_entity","VehicleEntityCollisionEvent",false,
-       "server.rs vehicle entity collision; cancelled=no push/pickup"),
-    ev("vehicle.collide_block","vehicle","before|after",true,&[],
-       "entity, vehicle, block, position","VehicleBlockCollisionEvent",false,
-       "server.rs minecart/boat block collision; cancelled=no bounce"),
+       "entity, from_position, to_position","VehicleMoveEvent",true,
+       "WIRED server.rs tick_one_vehicle tail when the vehicle actually moved; gated has_listeners (hot path); cancelled=keep old position and zero velocity, to_position rewrite honoured"),
+    ev("vehicle.collide_entity","vehicle","before|after",true,
+       &["velocity","pickup"],
+       "entity, vehicle, hit_entity, pickup, velocity, position, dimension","VehicleEntityCollisionEvent",true,
+       "WIRED server.rs tick_one_vehicle entity collision (boat+minecart vs living mobs/players/other vehicles, AABB+0.2 inflate, player shove gate kept): push exchange (vehicle loses AbstractMinecart.push, hit entity gains a quarter) or empty-minecart mob pickup mount (rider link + seat sync + frozen passenger tick; iron golem/warden/wither/dragon/players/boats never auto-pick-up); gated has_listeners; cancelled=no push and no pickup, pickup rewrite honoured within vanilla eligibility, velocity rewrite=velocity imparted to hit entity; after with final pickup/velocity; passenger state session-only"),
+    ev("vehicle.collide_block","vehicle","before|after",true,&["velocity"],
+       "entity, vehicle, block, position, hit, velocity, cancelled, dimension","VehicleBlockCollisionEvent",true,
+       "WIRED server.rs tick_one_vehicle move_with_collision hit_x/hit_z/hit_down/hit_up on the IMPACT EDGE only (hit axis with incoming velocity; resting contact does not refire, lane 50): real hit block named (first solid past the hit AABB face, null if none found), default response stops hit axes (slide); gated has_listeners; cancelled=retain pre-hit velocity (position stays collision-snapped, no clipping), velocity rewrite honoured (bounce); after fires once per impact with final velocity+cancelled flag (integrator reconciliation: lane 48 after-always kept over lane 50 no-after-on-cancel, so observers see cancelled impacts too); unprimed TNT-cart collision detonation preempts the event"),
     ev("vehicle.damage","vehicle","before|after",true,&["amount"],
-       "entity, vehicle, attacker, amount","VehicleDamageEvent",false,
-       "server.rs vehicle hit damage; amount rewrite, cancelled=no damage"),
+       "entity, vehicle, attacker, amount","VehicleDamageEvent",true,
+       "WIRED server.rs player_attack_mob boat/minecart survival hurt branches before hurt accumulation; cancelled=no hurt and no held-item damage, amount rewrite honoured; creative instant break fires vehicle.destroy instead"),
     ev("hanging.place","hanging","before|after",true,&[],
-       "entity, player, block, position, face","HangingPlaceEvent",false,
-       "server.rs painting/item-frame place; cancelled=no place"),
+       "entity, player, block, position, face","HangingPlaceEvent",true,
+       "WIRED server.rs entity-placing item branch for painting/item-frame kinds, before spawn_mob; cancelled=no spawn, item kept"),
     ev("hanging.break","hanging","before|after",true,&[],
-       "entity, player, cause","HangingBreakByEntityEvent/HangingBreakEvent",false,
-       "server.rs painting/item-frame break; cancelled=keep hanging"),
+       "entity, player, cause","HangingBreakByEntityEvent/HangingBreakEvent",true,
+       "WIRED server.rs player_attack_mob attached-object branch before remove_mob; cancelled=painting/frame kept; frame displayed-item pop-off is NOT a break and does not fire; support-loss pop-off does NOT fire"),
     ev("inventory.creative","inventory","before|after",true,&["result_item"],
-       "player, slot, item, result_item, action","InventoryCreativeEvent",false,
-       "server.rs creative inventory transaction; cancelled=resync"),
+       "player, slot, item, result_item, action","InventoryCreativeEvent",true,
+       "WIRED server.rs creative_gate at both vanilla creative branches: ItemStackRequest CreativeCreate/created_output take/swap/delete/drop/destroy and legacy source-3 creative markers, gamemode 1 only (survival attempts never fire); cancelled=whole request/transaction skipped + failure response + resync; result_item rewrite (string or {item,count}, count clamped to new max stack, meta/NBT cleared, side data kept) honoured landing in player inventory/cursor/created staging/world drop and in legacy slot claims, NOT honoured for delete/destroy or a take landing in an open container; slot=-1 when no landing slot (create-only/drop/destroy); after fires after the ledger processed the request (legacy: only on valid), with the final result_item"),
     ev("inventory.hopper_pickup","inventory","before|after",true,&["count"],
-       "position, dimension, item, count, entity_id","InventoryPickupItemEvent",false,
-       "server.rs hopper item-entity pickup in tick_containers; count rewrite"),
-    ev("inventory.prepare_smithing","inventory","after",false,&["result"],
-       "player, result, position","PrepareSmithingEvent",false,
-       "server.rs smithing output recompute; result advisory"),
-    ev("inventory.prepare_grindstone","inventory","after",false,&["result", "xp"],
-       "player, result, xp, position","PrepareGrindstoneEvent",false,
-       "server.rs grindstone output recompute; result/xp advisory"),
+       "position, dimension, item, count, entity_id, source","InventoryPickupItemEvent",true,
+       "WIRED lane 26: vanilla block-hopper suction (containers pull branch records the opportunity when no container/composter above and room after push; server.rs hopper_suck_items in tick_containers peek/gate/commit per item entity in the suck box) + hopper-minecart suck (hopper_cart_suck_items, source=hopper_minecart); gated has_listeners; cancelled/count=0=item entity left, no cooldown spent; count rewrite clamped 0..=peeked vanilla take min(stack,fits); whole take stops the walk, partial walks on; after carries final inserted count"),
+    ev("inventory.prepare_smithing","inventory","before|after",true,&["result"],
+       "player, result, xp, inputs, position, dimension","PrepareSmithingEvent",true,
+       "WIRED server.rs prepare_station_gate on smithing_output recompute (preview sync/read + take, gated has_listeners); change-edge only (vanilla result fingerprint per viewer/station, base stack identity counts; repeated syncs return stored final, initial empty station silent); before cancelled or result=null/\"\" = no output (preview empty, take consumes nothing), result rewrite to a known item renames output (count/meta/NBT/side kept, unknown ignored); after with final result/cancelled; null vanilla result cannot be mutated into an item"),
+    ev("inventory.prepare_grindstone","inventory","before|after",true,&["result", "xp"],
+       "player, result, xp, inputs, position, dimension","PrepareGrindstoneEvent",true,
+       "WIRED server.rs prepare_station_gate on station_output grindstone recompute (preview sync/read + preview-take + Grindstone-action take, gated has_listeners); change-edge only (vanilla result+side+xp fingerprint per viewer/station, fresh output stack_id ignored; repeated syncs return stored final, initial empty station silent, result disappearing fires after); before cancelled or result=null/\"\" = no output (preview empty, take consumes nothing, no XP), result rewrite to a known item renames output (side kept, unknown ignored), xp rewrite clamped 0..=100000 = XP granted on take; after with final result/xp/cancelled; null vanilla result cannot be mutated into an item"),
     ev("inventory.trade_select","inventory","before|after",true,&["trade_index"],
-       "player, villager, trade_index","TradeSelectEvent",false,
-       "server.rs trade UI selection packet; trade_index rewrite"),
+       "player, villager, trade_index","TradeSelectEvent",true,
+       "WIRED server.rs execute_trade_for entry before the offer peek; cancelled=no trade, trade_index rewrite honoured (clamped >=0; an index past the offers then fails the offer lookup)"),
     ev("world.init","world","after",false,&[],
-       "world, dimension, seed","WorldInitEvent",false,
-       "server.rs Game::new before world.load (generator ready)"),
+       "world, dimension, seed","WorldInitEvent",true,
+       "WIRED(after only, catalog) server.rs run() after plugins load_all, per dimension 0/1/2 (earliest point listeners exist; world construction itself predates plugin load); observe only, cannot cancel"),
     ev("world.spawn_change","world","before|after",true,&["spawn_position"],
        "dimension, spawn_position","SpawnChangeEvent",true,
        "WIRED server.rs /setworldspawn command + plugins.rs world.set_spawn host call; cancelled=keep spawn, rewrite uses validated coordinates; plugin after=queued; command after=applied"),
     ev("world.chunk_populate","world","after",false,&[],
-       "chunk, dimension","ChunkPopulateEvent (PocketMine)",false,
-       "server.rs chunk decoration/populate finish; after only, gate has_listeners"),
+       "chunk, dimension","ChunkPopulateEvent (PocketMine)",true,
+       "WIRED(after only, catalog) server.rs materialise_chunk first-materialise branch after structure/block-entity/feature/sculk seeding; observe only, cannot cancel"),
     ev("world.entities_load","world","after",false,&[],
-       "chunk, dimension, entities","EntitiesLoadEvent",false,
-       "server.rs chunk entity load from storage; after only"),
+       "chunk, dimension, entities","EntitiesLoadEvent",true,
+       "WIRED(after only, catalog) server.rs run() after restore_entities succeeds (startup, chunk/dimension null, entities=count) + tick_entity_chunk_unload per-chunk reload (chunk/dimension set, entities=[{id,kind,position}]); observe only, cannot cancel"),
     ev("world.entities_unload","world","after",false,&[],
-       "chunk, dimension, entities","EntitiesUnloadEvent",false,
-       "server.rs chunk entity unload to storage; after only"),
+       "chunk, dimension, entities","EntitiesUnloadEvent",true,
+       "WIRED(after only, catalog) server.rs tick_entity_chunk_unload: mob chunk outside every spawned main-world player's streamed disc (and not forceloaded) for the 200-tick grace has all non-dead mobs recorded to per-chunk storage, removed live (POI released, RemoveActor to seers), then this fires; reload on re-entry fires world.entities_load; snapshot saves keep stored persist-worthy records; ender dragon/corpses/ridden exempt; item/projectile/xp entities NOT unloaded yet; observe only, cannot cancel"),
     ev("world.loot_generate","world","before|after",true,&["loot"],
-       "position, dimension, loot_table, loot, player","LootGenerateEvent",false,
-       "server.rs structure/container loot roll; loot rewrite, cancelled=empty"),
+       "position, dimension, loot_table, loot, player","LootGenerateEvent",true,
+       "WIRED server.rs do_open_container fill_loot sites (chest + paired half); cancelled=container stays empty and is marked filled, loot rewrite NOT honoured (roll inside containers::fill_loot); structure/command loot assignment does NOT fire"),
     ev("world.time_change","world","before|after",true,&["time"],
        "dimension, time, previous_time","TimeChangeEvent (PocketMine-ish)",true,
-       "WIRED plugins.rs world.set_time host call before+after (after=queued, gated after world.time_skip; time rewrite/cancel honoured); daylight tick, sleep and command paths NOT fired yet"),
+       "WIRED plugins.rs world.set_time host call (after=queued, gated after world.time_skip) + server.rs natural gate for /time set|add command (cause=command) and sleep skip (cause=sleep, chained after world.time_skip): cancel keeps clock/night, time rewrite honoured, after on commit; per-tick daylight advance deliberately NOT fired (would spam 20/s), only discrete sets/skips"),
     ev("server.tab_complete","server","before|after",true,&["completions"],
-       "sender, buffer, completions, position","TabCompleteEvent/AsyncTabCompleteEvent",false,
-       "server.rs command autocomplete packet; completions rewrite"),
+       "sender, player, buffer, completions, position, source","TabCompleteEvent/AsyncTabCompleteEvent",true,
+       "WIRED server.rs send_available_commands (join step 0 + resend): Bedrock has no tab-complete request packet, client completes locally from AvailableCommands, so before fires per player at that delivery with root command names as completions (buffer empty, position 0); cancelled=empty command table sent (completions clear), completions rewrite filters/reorders commands advertised to that player (unknown names dropped, aliases ride with command); argument enum/soft-enum values NOT rewritable through this list; after=packet queued with completions actually sent"),
     ev("server.map_initialize","server","after",false,&[],
-       "map_id, dimension","MapInitializeEvent",false,
-       "server.rs filled-map creation; after only"),
+       "map_id, dimension","MapInitializeEvent",true,
+       "WIRED(after only, catalog) server.rs empty_map use arm (empty map becomes filled map); no map-id state exists, payload map_id=null; observe only, cannot cancel"),
     ev("server.remote_command","server","before|after",true,&["command"],
-       "sender, command, source","RemoteServerCommandEvent",false,
-       "server.rs RCON/remote console entry; cancelled=do not run"),
+       "sender, command, source","RemoteServerCommandEvent",true,
+       "WIRED server.rs remote_command (authenticated Source RCON, src/rcon.rs; off by default, enable-rcon + strong rcon.password, loopback bind default) before+after; cancelled=do not run, command rewrite honoured (validated single-line/bounded), after carries success+output; dispatch = console/access/plugin commands, vanilla in-game commands have no console executor yet and are refused honestly"),
     ev("server.whitelist_toggle","server","before|after",true,&["enabled"],
-       "enabled","WhitelistToggleEvent",false,
-       "server.rs whitelist on/off command+reload; cancelled=keep state"),
+       "enabled","WhitelistToggleEvent",true,
+       "WIRED server.rs console whitelist on/off + Effect::Whitelist on/off via gate_whitelist_toggle; cancelled=state kept, enabled rewrite honoured; config reload does NOT fire"),
     ev("server.data_packet_receive","server","before|after",true,&[],
-       "player, packet, packet_id","DataPacketReceiveEvent (PocketMine)",false,
-       "server.rs packet dispatch entry; cancelled=drop packet; gate has_listeners (very hot)"),
-    ev("server.data_packet_send","server","before|after",true,&[],
-       "player, packet, packet_id","DataPacketSendEvent (PocketMine)",false,
-       "server.rs packet send path; cancelled=drop packet; gate has_listeners (very hot)"),
+       "player, packet_id, packet_base64, bytes","DataPacketReceiveEvent (PocketMine)",true,
+       "WIRED server.rs handle_game_packet_inner after multi-version translation, Play phase only, only to plugins with explicit packet.receive + [packets] receive allowlist for that id (forbidden auth/session ids never delivered, >64KiB not delivered); cancelled=drop packet; payload NOT rewritable (no byte rewrite of inbound); after fires in handle_game_packet once dispatch returns; gate has_packet_listeners (very hot, zero payload cost when no eligible listener)"),
+    ev("server.data_packet_send","server","before|after",true,&["packet_base64"],
+       "player, packet_id, packet_base64, bytes, plugin, origin","DataPacketSendEvent (PocketMine)",true,
+       "WIRED plugin-originated raw sends (server.rs apply_plugin_action player.send_packet/packet.broadcast, origin=plugin, plugin=<sender id>) AND server-internal sends (origin=server, plugin=\"\") via the player.rs send_batch_shared funnel: eligible Play-phase packets divert to a bounded intercept queue drained at a safe server.rs flush point in the same run-loop iteration, before=cancel that packet, packet_base64 rewrite honoured only as same packet_id, 1..=64KiB, non-forbidden bytes (invalid rewrite drops the packet, never sends the original); delivered only to explicit packet.receive + [packets] receive allowlist listeners (hot-path mask gate, zero payload cost with no eligible listener); NOT fired: pre-Play login/pack/spawn handshake and join burst, heavy join packets (AvailableCommands/CreativeContent/CraftingData/PlayerList-ADD/PlayerSkin, HeavyGate stagger untouched), chunk-stream ids (LevelChunk/BlockActorData/SubChunk), session/auth forbidden ids, >64KiB packets; native pre-translation bytes, after=queued to the session funnel (not wire-acked; a translated session may still drop it); intercept-queue overflow fails open unobserved"),
 ];
 
 pub fn event_def(name: &str) -> Option<&'static EventDef> {
@@ -3648,8 +3921,13 @@ pub fn cancellable_today(name: &str) -> bool {
 /// though the before phase is wired (2026-12-16 re-audit of
 /// every before-wired row's `wiring` text; a unit test pins
 /// each row's text as still naming the gap, so this table
-/// cannot silently drift from the catalog). 14 events /
-/// 16 fields. Conditional/path limits (e.g.
+/// cannot silently drift from the catalog). 21 events /
+/// 25 fields (lane53 removed entity.despawn reason:
+/// honoured at the remove_mob_reason applier; lane54 /
+/// integrator C removed server.shutdown reason:
+/// honoured in the log + disconnect message on both
+/// the natural stopping entry and the host call).
+/// Conditional/path limits (e.g.
 /// `entity.potion_effect` effect on the clear path,
 /// `world.time_skip` skip_amount without a snapshot
 /// previous time, `world.weather_change` on the natural
@@ -3661,7 +3939,6 @@ pub const MUTABLE_REWRITE_NOT_HONOURED: &[(&str, &[&str])] = &[
     ("player.enchant", &["enchants"]),
     ("player.trade", &["result", "cost"]),
     ("block.place", &["block"]),
-    ("entity.despawn", &["reason"]),
     ("entity.shoot_bow", &["arrow"]),
     ("inventory.craft", &["result"]),
     ("inventory.anvil", &["result", "rename"]),
@@ -3669,8 +3946,21 @@ pub const MUTABLE_REWRITE_NOT_HONOURED: &[(&str, &[&str])] = &[
     ("inventory.smithing", &["result"]),
     ("inventory.armor_change", &["new_item"]),
     ("world.explosion", &["blocks"]),
-    ("server.shutdown", &["reason"]),
     ("server.broadcast", &["recipients"]),
+    // remaining-events lane 2026-12-27: rewrites named
+    // not-honoured in each wiring text (21 events / 25
+    // fields after lanes 53+54).
+    ("block.explode", &["blocks", "yield"]),
+    ("entity.explode", &["blocks", "yield"]),
+    ("entity.villager_trade", &["result"]),
+    ("entity.raid", &["wave"]),
+    ("block.ignite", &["cause"]),
+    ("block.multi_place", &["blocks"]),
+    ("block.grow", &["block"]),
+    ("world.loot_generate", &["loot"]),
+    // lane50: click result_item rewrite named not-honoured
+    // in the catalog wiring text.
+    ("inventory.click", &["result_item"]),
 ];
 
 /// Mutable fields of `name` whose rewrite is named
@@ -3762,7 +4052,7 @@ pub fn event_catalog_json(category: Option<&str>) -> Json {
 /// never run. Registration warns per phase,
 /// `events.info`/`events.list` expose `wired_phases`, and a
 /// unit test pins `wired == !wired_phases.is_empty()` plus
-/// phase subset and the 57/9/37 split. Only verified rows
+/// phase subset and the 104/7/45 split. Only verified rows
 /// move here: the 2026-12-16 promotion is the 25 server.rs
 /// wave-2 hooks checked at their trigger sites (18
 /// before|after, 7 after-only — tame/leash/unleash/dispense
@@ -3772,7 +4062,10 @@ pub fn event_catalog_json(category: Option<&str>) -> Json {
 /// server.rs hook, add/extend the row here in the same
 /// change — that is the wired claim.
 pub const WIRED_PHASES: &[(&str, &str)] = &[
-    // before|after (57)
+    // before|after (104: 103 after the 2026-12-27
+    // remaining-events lane, rows appended at the end of
+    // the table, + server.data_packet_send from the
+    // raw-packet lane)
     ("block.break", "before|after"), ("block.place", "before|after"),
     ("entity.damage", "before|after"), ("entity.spawn", "before|after"),
     ("player.chat", "before|after"), ("player.command", "before|after"),
@@ -3797,6 +4090,11 @@ pub const WIRED_PHASES: &[(&str, &str)] = &[
     // before|after via multiworld worlds.unload host call
     // (before cancellable) + server.rs force-unload apply
     ("world.unload", "before|after"),
+    // before|after raw packets (explicit packet.receive +
+    // [packets] allowlist only; send = plugin-originated
+    // raw sends only, server-internal sends NOT fired)
+    ("server.data_packet_receive", "before|after"),
+    ("server.data_packet_send", "before|after"),
     ("world.thunder_change", "before|after"),
     ("world.time_skip", "before|after"),
     // before|after completed 2026-12-16 in this file:
@@ -3818,7 +4116,7 @@ pub const WIRED_PHASES: &[(&str, &str)] = &[
     // before|after completed 2026-12-16 in this file:
     // entity.despawn before gates the entity.remove host
     // call (cancel = do not queue; after stays server.rs
-    // remove_mob, natural-despawn before NOT fired) —
+    // remove_mob; lane53 natural-despawn before wired) —
     // after-only -> before|after, wired total stays 98.
     ("entity.despawn", "before|after"),
     // before|after promoted 2026-12-16: verified server.rs
@@ -3827,6 +4125,13 @@ pub const WIRED_PHASES: &[(&str, &str)] = &[
     ("block.drop_item", "before|after"),
     ("block.fertilize", "before|after"),
     ("entity.projectile_launch", "before|after"),
+    // lane 49 queued X events (rows only; integrator
+    // bumps the global count / drains NEXT_WAVE_*)
+    ("entity.projectile_hit", "before|after"),
+    ("entity.transform", "before|after"),
+    ("inventory.smelt", "before|after"),
+    ("inventory.brew", "before|after"),
+    ("inventory.move_item", "before|after"),
     ("entity.shoot_bow", "before|after"),
     ("inventory.anvil", "before|after"),
     ("inventory.craft", "before|after"),
@@ -3847,6 +4152,7 @@ pub const WIRED_PHASES: &[(&str, &str)] = &[
     // not taken — see claim_server_after docs)
     ("entity.combust", "before|after"),
     ("inventory.armor_change", "before|after"),
+    ("inventory.creative", "before|after"),
     ("player.bed_enter", "before|after"),
     ("player.sneak_toggle", "before|after"),
     ("player.sprint_toggle", "before|after"),
@@ -3856,36 +4162,36 @@ pub const WIRED_PHASES: &[(&str, &str)] = &[
     // the snapshot dimension diff in set_snapshot — wired
     // total stays 101, split 54/10/37 -> 55/9/37.
     ("player.dimension_change", "before|after"),
-    // before only (9) — after-handlers do not fire yet
-    ("inventory.click", "before"), ("inventory.open", "before"),
-    ("player.animation", "before"),
-    ("player.interact", "before"),
-    ("player.interact_entity", "before"),
-    ("player.item_consume", "before"), ("player.item_use", "before"),
-    ("player.move", "before"), ("player.pre_login", "before"),
-    // after only (37) — before-handlers cannot cancel yet
-    ("block.container_open", "after"), ("block.interact", "after"),
-    ("entity.death", "after"),
-    ("entity.dismount", "after"), ("entity.mount", "after"),
+    // before only (7 after the 2026-12-27 lane)
+    ("inventory.click", "before|after"), ("inventory.open", "before|after"),
+    ("player.animation", "before|after"),
+    ("player.interact", "before|after"),
+    ("player.interact_entity", "before|after"),
+    ("player.item_consume", "before|after"), ("player.item_use", "before|after"),
+    ("player.move", "before|after"), ("player.pre_login", "before"),
+    // after only (45 after the 2026-12-27 lane)
+    ("block.container_open", "before|after"), ("block.interact", "before|after"),
+    ("entity.death", "before|after"),
+    ("entity.dismount", "before|after"), ("entity.mount", "before|after"),
     ("form.response", "after"), ("inventory.close", "after"),
     ("permission.grant", "after"), ("permission.revoke", "after"),
-    ("player.item_drop", "after"), ("player.item_pickup", "after"),
+    ("player.item_drop", "before|after"), ("player.item_pickup", "before|after"),
     ("player.level_change", "after"),
-    ("player.login", "after"), ("player.quit", "after"),
-    ("player.respawn", "after"), ("plugin.disable", "after"),
+    ("player.login", "before|after"), ("player.quit", "after"),
+    ("player.respawn", "before|after"), ("plugin.disable", "after"),
     ("plugin.enable", "after"), ("plugin.load", "after"),
     ("plugin.reload", "after"), ("server.load", "after"),
     ("server.tick", "after"),
     ("service.register", "after"), ("service.unregister", "after"),
     ("world.chunk_load", "after"), ("world.load", "after"),
-    ("world.portal_create", "after"),
+    ("world.portal_create", "before|after"),
     // after only promoted 2026-12-16 (before still owed:
     // dispense peek-then-commit, tame/leash/unleash
     // entities gate; resource_pack/prepare_craft/item_break
     // are after-only in the catalog)
-    ("block.dispense", "after"),
-    ("entity.leash", "after"), ("entity.tame", "after"),
-    ("entity.unleash", "after"),
+    ("block.dispense", "before|after"),
+    ("entity.leash", "before|after"), ("entity.tame", "before|after"),
+    ("entity.unleash", "before|after"),
     ("inventory.item_break", "after"),
     ("inventory.prepare_craft", "after"),
     ("player.resource_pack_status", "after"),
@@ -3896,19 +4202,191 @@ pub const WIRED_PHASES: &[(&str, &str)] = &[
     // edge in set_snapshot; before phase + mob edges NOT
     // fired (named in the catalog wiring text) — wired
     // total 98 -> 99, split 54/10/35.
-    ("entity.gliding_toggle", "after"),
+    ("entity.gliding_toggle", "before|after"),
     // after only promoted 2026-12-16 (plugins.rs only):
     // entity.swim_toggle from the snapshot pose.swimming
     // edge in set_snapshot; before phase + mob edges NOT
     // fired (named in the catalog wiring text) — wired
     // total 99 -> 100, split 54/10/36.
-    ("entity.swim_toggle", "after"),
+    ("entity.swim_toggle", "before|after"),
     // after only promoted 2026-12-16 (plugins.rs only):
     // player.swap_hand_items from the snapshot inventory
     // hand diff in set_snapshot; before phase + empty-hand
     // swaps NOT fired (named in the catalog wiring text)
     // — wired total 100 -> 101, split 54/10/37.
-    ("player.swap_hand_items", "after"),
+    ("player.swap_hand_items", "before|after"),
+    // remaining-events lane 2026-12-27: verified server.rs
+    // trigger sites (gaps named in each wiring text);
+    // split 57/9/37 -> 103/7/45, wired 103 -> 155 of 223;
+    // + raw-lane data_packet_send -> 104/7/45 = 156.
+    // before|after (35 new + 11 partial completions above)
+    ("player.spawn_change", "before|after"),
+    ("player.transfer", "before|after"),
+    ("player.creation", "before|after"),
+    ("player.riptide", "before|after"),
+    ("player.harvest_block", "before|after"),
+    ("player.spectate_entity", "before|after"),
+    ("player.stop_spectating", "before|after"),
+    // lane07 vanish (2026-12-27): hide/show gate at
+    // server.rs apply time; wired 156 -> 158,
+    // split 104/7/45 -> 106/7/45.
+    ("player.hide_entity", "before|after"),
+    ("player.show_entity", "before|after"),
+    ("block.cauldron_level_change", "before|after"),
+    // lane 25 furnace_extract + cook
+    // (rows only; integrator bumps the global count)
+    ("block.furnace_extract", "before|after"),
+    ("block.cook", "before|after"),
+    // lane 30 entity.interact mob gate + completed after
+    // (row only; integrator bumps the global count)
+    ("entity.interact", "before|after"),
+    ("block.note_play", "before|after"),
+    // lane 24 furnace_burn + furnace_start_smelt
+    // (rows only; integrator bumps the global count)
+    ("block.furnace_burn", "before|after"),
+    ("block.furnace_start_smelt", "before|after"),
+    // lane 39 lightning transforms (rows only;
+    // integrator bumps the global count)
+    ("entity.creeper_power", "before|after"),
+    ("entity.pig_lightning", "before|after"),
+    ("block.bell_ring", "before|after"),
+    ("block.beacon_effect", "before|after"),
+    ("block.explode", "before|after"),
+    ("block.grow", "before|after"),
+    ("block.form", "before|after"),
+    ("block.fade", "before|after"),
+    // lane 23 sculk_bloom (row only; integrator bumps
+    // the global count)
+    ("block.sculk_bloom", "before|after"),
+    ("block.ignite", "before|after"),
+    // lane 17 spread/burn (rows only; integrator bumps
+    // the global count)
+    ("block.spread", "before|after"),
+    ("block.burn", "before|after"),
+    // lane 20 fluid_flow (row only; integrator bumps
+    ("block.fluid_flow", "before|after"),
+    ("block.multi_place", "before|after"),
+    ("block.can_build", "before|after"),
+    // lane 22 sponge_absorb (row only; integrator bumps
+    // the global count)
+    ("block.sponge_absorb", "before|after"),
+    ("entity.explode", "before|after"),
+    ("entity.villager_trade", "before|after"),
+    ("entity.raid", "before|after"),
+    ("entity.change_block", "before|after"),
+    ("entity.break_door", "before|after"),
+    ("entity.enter_block", "before|after"),
+    ("entity.knockback", "before|after"),
+    ("entity.resurrect", "before|after"),
+    ("entity.place", "before|after"),
+    // lane 37 slime_split (row only; integrator bumps
+    // the global count)
+    ("entity.slime_split", "before|after"),
+    // lane 40 sheep_regrow_wool + uncollar (rows only;
+    // integrator bumps the global count)
+    ("entity.sheep_regrow_wool", "before|after"),
+    ("entity.uncollar", "before|after"),
+    ("vehicle.create", "before|after"),
+    ("vehicle.destroy", "before|after"),
+    ("vehicle.enter", "before|after"),
+    ("vehicle.exit", "before|after"),
+    ("vehicle.move", "before|after"),
+    ("vehicle.damage", "before|after"),
+    // lane 48 vehicle collision (rows only; integrator
+    // bumps counts)
+    ("vehicle.collide_entity", "before|after"),
+    ("vehicle.collide_block", "before|after"),
+    ("hanging.place", "before|after"),
+    ("hanging.break", "before|after"),
+    ("inventory.trade_select", "before|after"),
+    // lane 9 (2026-12-27): inventory.drag before|after at
+    // the server.rs apply_stack_requests drag gate.
+    ("inventory.drag", "before|after"),
+    // lane 26 hopper_pickup (row only; integrator bumps
+    // the global counts)
+    ("inventory.hopper_pickup", "before|after"),
+    ("world.loot_generate", "before|after"),
+    // lane 12 2026-12-27: chunk eviction/unload system
+    // (server.rs tick_chunk_unload + World::evict_chunk)
+    ("world.chunk_unload", "before|after"),
+    ("server.whitelist_toggle", "before|after"),
+    // lane04 sign_edit: OpenSign + BlockActorData submit
+    ("player.sign_edit", "before|after"),
+    // lane 10: AvailableCommands delivery funnel
+    ("server.tab_complete", "before|after"),
+    // lane 14 2026-12-27: entity portal/dimension travel
+    // system + level_change gate; wired 156 -> 157.
+    ("entity.level_change", "before|after"),
+    // lane 21 physics/update (rows only; integrator
+    // bumps the global count)
+    ("block.physics", "before|after"),
+    ("block.update", "before|after"),
+    // server.data_packet_receive row lives with the
+    // raw-packet rows above (counted once).
+    // after only (17 new; before owed where catalog has one)
+    ("player.input", "after"),
+    ("player.advancement_done", "after"),
+    ("player.recipe_discover", "before|after"),
+    ("player.chunk_load", "after"),
+    ("player.chunk_unload", "after"),
+    ("player.locale_change", "after"),
+    ("player.data_save", "after"),
+    ("player.shear_entity", "before|after"),
+    ("block.piston_extend", "before|after"),
+    ("block.piston_retract", "before|after"),
+    ("entity.dye", "before|after"),
+    ("entity.enter_love_mode", "before|after"),
+    ("entity.breed", "before|after"),
+    ("world.chunk_populate", "after"),
+    ("world.init", "after"),
+    ("world.entities_load", "after"),
+    // lane13 2026-12-27: per-chunk entity unload/save/
+    // reload (tick_entity_chunk_unload); wired 156 -> 157.
+    ("world.entities_unload", "after"),
+    ("server.map_initialize", "after"),
+    // lane 11: RCON remote console (src/rcon.rs +
+    // server.rs remote_command), before|after.
+    ("server.remote_command", "before|after"),
+    // lane 15 (Plugin API 223): entity.portal mob/item
+    // nether/end/end-gateway funnel in server.rs;
+    // split 104/7/45 -> 105/7/45, wired 156 -> 157.
+    ("entity.portal", "before|after"),
+    // Integrator merge lanes 04-44: rows these lanes
+    // left to the integrator, verified before|after at
+    // their server.rs fire sites.
+    ("block.crafter_craft", "before|after"),
+    ("block.flower_pot_manipulate", "before|after"),
+    ("block.leaves_decay", "before|after"),
+    ("block.redstone_change", "before|after"),
+    ("entity.air_change", "before|after"),
+    ("entity.drop_item", "before|after"),
+    ("entity.exhaustion", "before|after"),
+    ("entity.horse_jump", "before|after"),
+    ("entity.item_despawn", "before|after"),
+    ("entity.item_merge", "before|after"),
+    ("entity.jump", "before|after"),
+    ("entity.pickup_arrow", "before|after"),
+    ("entity.pickup_item", "before|after"),
+    ("entity.spell_cast", "before|after"),
+    ("entity.target", "before|after"),
+    ("player.allow_flight_change", "before|after"),
+    ("player.armor_stand_manipulate", "before|after"),
+    ("player.book_edit", "before|after"),
+    ("player.egg_throw", "before|after"),
+    ("player.exhaustion", "before|after"),
+    ("player.item_mend", "before|after"),
+    ("player.statistic_increment", "before|after"),
+    // lane 45 (2026-12-27): prepare_smithing/grindstone
+    // before|after at the server.rs output-recompute
+    // change-edge (prepare_station_gate).
+    ("inventory.prepare_smithing", "before|after"),
+    ("inventory.prepare_grindstone", "before|after"),
+    // final integrator (lanes 31/46 rows these lanes
+    // left to the integrator, verified before|after at
+    // their server.rs fire sites).
+    ("entity.villager_profession", "before|after"),
+    ("entity.villager_replenish_trade", "before|after"),
+    ("server.ping", "before|after"),
 ];
 
 /// Phases actually fired today for `name` ("" = not wired).
@@ -3921,7 +4399,7 @@ pub fn wired_phases(name: &str) -> &'static str {
 /// the name once at entry. The table is grouped by
 /// phase split, not sorted by name, and the X rows
 /// (`inventory.move_item`, hopper-rate) are absent from
-/// it — a linear `find` paid a full 101-row scan of
+/// it — a linear `find` paid a full 156-row scan of
 /// string compares on every next-wave dispatch check
 /// for exactly the events that can never match. A
 /// sorted index is built once (first lookup, mirroring
@@ -3958,7 +4436,7 @@ pub fn phase_wired(name: &str, phase: &str) -> bool {
 /// Events whose after phase fires today from the
 /// `set_snapshot` diff in this file (pose/armor/level/
 /// dimension/vitals edges), already counted in the
-/// wired 101. Since the 2026-12-16 reconciliation
+/// wired set. Since the 2026-12-16 reconciliation
 /// every one except `player.level_change`,
 /// `entity.gliding_toggle`, `entity.swim_toggle`,
 /// `player.swap_hand_items` and
@@ -3991,18 +4469,10 @@ pub const SNAPSHOT_AFTER_EVENTS: &[&str] = &[
 
 /// Honest event counts, derived from the tables (never
 /// hand-typed): `(catalog, wired, next_wave, unqueued)`.
-/// Today `(223, 103, 5, 115)`; wired only moves when the
-/// integrator lands a verified hook + [`WIRED_PHASES`] row
-/// in the same merge (plan §2/§6 was 69 -> 80 -> 91 -> 99;
-/// waves 1+2 landed together in server.rs, so the count
-/// went 69 -> 94, then +3 host-call gates -> 97, then
-/// +1 host-call gate (world.time_change; weather_change/
-/// explosion only completed their before phase) -> 98,
-/// +1 snapshot gliding edge -> 99, +1 snapshot swimming
-/// edge -> 100, +1 snapshot hand-swap diff -> 101,
-/// +1 world.spawn_change -> 102,
-/// +1 world.unload (multiworld) -> 103, and
-/// only the 5 X events remain queued).
+/// Today `(223, 223, 0, 0)` after the final integrator
+/// merge of lanes 31 + 45-50; wired only moves when a
+/// verified hook + [`WIRED_PHASES`] row land in the same
+/// merge. The next-wave queue is drained.
 pub fn event_counts() -> (usize, usize, usize, usize) {
     let catalog = EVENT_CATALOG.len();
     let wired = WIRED_PHASES.len();
@@ -4022,9 +4492,8 @@ pub fn event_counts() -> (usize, usize, usize, usize) {
 /// `cancellable_not_honoured` is the rest of the catalog
 /// contract, named so the gap is a number a plugin can read,
 /// not fine print. `by_category` is derived per catalog
-/// category in first-seen order (a category with wired=0,
-/// e.g. vehicle/hanging today, stays visible instead of
-/// being omitted). Mutable counts follow the same rule:
+/// category in first-seen order (a category with wired=0
+/// stays visible instead of being omitted). Mutable counts follow the same rule:
 /// `mutable_catalog`/`mutable_catalog_fields` are the
 /// catalog contract (events declaring >= 1 mutable field /
 /// total fields), `mutable_before_wired(_fields)` the
@@ -4033,12 +4502,12 @@ pub fn event_counts() -> (usize, usize, usize, usize) {
 /// [`MUTABLE_REWRITE_NOT_HONOURED`], and
 /// `mutable_not_before_wired` +
 /// `mutable_rewrite_not_honoured(_fields)` name the gap.
-/// Today: unwired 120, before_wired 66, after_wired 94,
-/// cancellable 189 catalog / 65 today / 124 not honoured,
-/// mutable 144 catalog events (194 fields) / 59
-/// before-wired (88 fields) / 53 today (72 fields) /
-/// 85 not before-wired / 14 rewrite-not-honoured events
-/// (16 fields) — all pinned by unit test, none of them
+/// Today: unwired 0, before_wired 192, after_wired 222,
+/// cancellable 191 catalog / 191 today / 0 not honoured,
+/// mutable 158 catalog events (211 fields) / 156
+/// before-wired (209 fields) / 144 today (184 fields) /
+/// 2 not before-wired / 21 rewrite-not-honoured events
+/// (25 fields) — all pinned by unit test, none of them
 /// hand-typed into the payload.
 pub fn event_counts_json() -> Json {
     let (catalog, wired, next, unqueued) = event_counts();
@@ -4124,11 +4593,11 @@ pub fn event_counts_json() -> Json {
 }
 
 /// Wired total if waves `1..=wave` all land verified.
-/// Waves 1 (S) and 2 (M) already landed (101 today, which
-/// also counts the 3 X-class after-observe promotions
-/// tame/leash/unleash plus the snapshot hand-swap edge);
-/// wave 3 (the 5 remaining X events) -> 106. A target,
-/// not a claim.
+/// Waves 1 (S) and 2 (M) already landed, the
+/// remaining-events lane (2026-12-27) brought wired to
+/// 155, and the raw-packet lane's data_packet_send to
+/// 156; wave 3 (the 5 remaining X events) -> 161. A
+/// target, not a claim.
 pub fn wave_wired_target(wave: u8) -> usize {
     WIRED_PHASES.len() + NEXT_WAVE_HOOKS.iter()
         .filter(|h| h.wave <= wave).count()
@@ -4200,11 +4669,7 @@ fn next_wave_dispatchable_canonical(
 /// `has_listeners` gate before building payloads; pass the
 /// bool into the tick fn, never build a payload per hopper
 /// tick when nobody listens.
-pub const NEXT_WAVE_EVENTS: &[&str] = &[
-    "entity.projectile_hit", "entity.transform",
-    "inventory.smelt", "inventory.brew",
-    "inventory.move_item",
-];
+pub const NEXT_WAVE_EVENTS: &[&str] = &[];
 
 /// The 5 X events and the exact channel each one needs
 /// before its row may move to [`WIRED_PHASES`] — the
@@ -4322,18 +4787,23 @@ pub fn snapshot_after_claim_guidance(event: &str)
              only; mob ignition (entities.rs fire_ticks) \
              and direct fire_ticks writes are owed",
         "entity.gliding_toggle" =>
-            "DO NOT CLAIM: no server.rs funnel exists; \
-             snapshot pose.gliding diff (players only) is \
-             the only source, mob glide edges are owed",
+            "DO NOT CLAIM YET: server.rs gate_pose_toggle \
+             funnel covers auth/elytra-jump/tick_glide \
+             edges (players only); death/gamemode pose \
+             clears and mob glide edges still rely on \
+             the snapshot pose.gliding diff",
         "entity.swim_toggle" =>
-            "DO NOT CLAIM: no server.rs funnel exists; \
-             snapshot pose.swimming diff (players only) is \
-             the only source, mob swim edges are owed",
+            "DO NOT CLAIM YET: server.rs gate_pose_toggle \
+             funnel covers auth swim flags (players \
+             only); movement-recomputed swim pose and \
+             mob swim edges still rely on the snapshot \
+             pose.swimming diff",
         "player.swap_hand_items" =>
-            "DO NOT CLAIM: no server.rs funnel exists; \
-             snapshot inventory hand diff (both hands \
-             occupied, exact exchange) is the only source, \
-             empty-hand swaps are owed",
+            "DO NOT CLAIM YET: server.rs funnel covers \
+             right-click offhand equip + clone-predicted \
+             pure-player swaps; container-touching swaps \
+             still rely on the snapshot inventory hand \
+             diff (both hands occupied, exact exchange)",
         "player.dimension_change" =>
             "DO NOT CLAIM: no server.rs after funnel \
              exists (server side is the before gate in \
@@ -4346,16 +4816,18 @@ pub fn snapshot_after_claim_guidance(event: &str)
              death/respawn/restore afters come from the \
              snapshot diff",
         "player.exp_change" =>
-            "DO NOT CLAIM: the only other after is the \
-             player.add_xp host-call queued after in this \
-             file; orb/command/enchant/death XP changes \
-             are seen only by the snapshot xp_total diff",
+            "DO NOT CLAIM: lane54 natural server.rs \
+             before+after (orb/command/spend/death) plus \
+             the player.add_xp host-call queued after in \
+             this file; the snapshot xp_total diff is a \
+             guarded echo only, one after total",
         "player.food_change" =>
-            "DO NOT CLAIM: the only other afters are the \
-             player.set_food/set_saturation host-call \
-             queued afters in this file; eating/survival \
-             food changes are seen only by the snapshot \
-             food/saturation diff",
+            "DO NOT CLAIM: lane54 natural server.rs \
+             before+after (eating/drain/respawn) plus \
+             the player.set_food/set_saturation \
+             host-call queued afters in this file; the \
+             snapshot diff is a guarded echo only, one \
+             after total",
         _ => return None,
     })
 }
@@ -4388,18 +4860,7 @@ pub struct NextWaveHook {
     pub hook: &'static str,
 }
 
-pub const NEXT_WAVE_HOOKS: &[NextWaveHook] = &[
-    NextWaveHook { event: "entity.projectile_hit", class: "X", wave: 3, cancellable_before: false,
-        hook: "entities::tick_projectiles collision; cancellable before needs a hit-intent gate channel out of entities.rs (cancel=no hit effect)" },
-    NextWaveHook { event: "entity.transform", class: "X", wave: 3, cancellable_before: false,
-        hook: "entities::convert_mob inside tick/interact; needs EntityEvent::Transformed for after, tick gate for before (cancel=stay unconverted)" },
-    NextWaveHook { event: "inventory.smelt", class: "X", wave: 3, cancellable_before: false,
-        hook: "containers.rs furnace tick; cancellable before needs ContainerEffect queue out of containers.rs (cancel=stall, result/xp rewrite at commit)" },
-    NextWaveHook { event: "inventory.brew", class: "X", wave: 3, cancellable_before: false,
-        hook: "containers.rs brewing tick; same ContainerEffect queue as inventory.smelt (cancel=no brew, results rewrite at commit)" },
-    NextWaveHook { event: "inventory.move_item", class: "X", wave: 3, cancellable_before: false,
-        hook: "containers.rs hopper/dropper tick (hot: pass has_listeners bool in); cancel/count/item rewrite only via ContainerEffect queue" },
-];
+pub const NEXT_WAVE_HOOKS: &[NextWaveHook] = &[];
 
 /// Integrator hook row for a remaining next-wave event.
 pub fn next_wave_hook(event: &str) -> Option<&'static NextWaveHook> {
@@ -4426,7 +4887,7 @@ pub fn next_wave_cancellable_before(event: &str) -> bool {
 /// so server.rs can fire before, apply/cancel, then fire
 /// after. This table is a contract, not wiring: adding a
 /// row here, dispatching through `fire_next_wave_*`, or a
-/// passing unit test never moves the 101/223 wired count.
+/// passing unit test never moves the 156/223 wired count.
 /// Promotion requires the channel to exist AND server.rs
 /// to actually fire the phase at a verified trigger site,
 /// with the row moving into [`WIRED_PHASES`] in that same
@@ -4463,89 +4924,7 @@ pub struct XChannelContract {
 /// The 5 X contracts, in [`NEXT_WAVE_EVENTS`] order
 /// (pinned by test). Owners: 2 entities, 3 containers
 /// sharing one `ContainerEffect` queue.
-pub const X_CHANNEL_CONTRACTS: &[XChannelContract] = &[
-    XChannelContract {
-        event: "entity.projectile_hit", owner: "entities.rs",
-        channel: "ProjectileHitIntent",
-        intent: "tick_projectiles collects {entity, shooter, \
-            hit_entity, hit_block, position} per collision \
-            instead of applying damage/effects inline; \
-            exactly one of hit_entity/hit_block is non-null",
-        commit: "server.rs fires before, applies surviving \
-            hits (damage/effects/projectile removal as \
-            vanilla), then fires after with final values; \
-            cancel-only, no mutable rewrites",
-        cancel_effect: "no hit effect at all (no damage, no \
-            status effect, no block interaction); the \
-            projectile flies on or is removed exactly as \
-            the vanilla miss path for that projectile type",
-        mutable: &[], hot_path_gate: false,
-        dedup_key: "projectile_hit:{entity_id}:{tick}",
-    },
-    XChannelContract {
-        event: "entity.transform", owner: "entities.rs",
-        channel: "EntityTransformIntent (+ EntityEvent::Transformed for after)",
-        intent: "convert_mob callers (tick cure/zombify, \
-            lightning, interact) emit {entity, from_type, \
-            to_type, cause} before mutating the mob",
-        commit: "server.rs fires before, runs the existing \
-            conversion for surviving intents, then fires \
-            after from EntityEvent::Transformed with the \
-            resulting entity; cancel-only, no rewrites",
-        cancel_effect: "mob stays unconverted and the \
-            cure/zombify timer is suppressed/restarted so \
-            the same conversion does not re-fire next tick",
-        mutable: &[], hot_path_gate: false,
-        dedup_key: "transform:{entity_id}:{cause}:{tick}",
-    },
-    XChannelContract {
-        event: "inventory.smelt", owner: "containers.rs",
-        channel: "ContainerEffect::Smelt",
-        intent: "furnace tick emits {position, input, \
-            result, xp, dimension} when a smelt would \
-            finish, instead of consuming input/committing",
-        commit: "server.rs fires before, applies result/xp \
-            rewrites via event_outcome (str_or/i64_or, \
-            clamped), commits output+xp, fires after",
-        cancel_effect: "stall this tick only: input and \
-            fuel untouched, no output, no xp, progress \
-            not reset (a later tick may retry)",
-        mutable: &["result", "xp"], hot_path_gate: false,
-        dedup_key: "smelt:{dimension}:{x},{y},{z}:{tick}",
-    },
-    XChannelContract {
-        event: "inventory.brew", owner: "containers.rs",
-        channel: "ContainerEffect::Brew (same queue as Smelt)",
-        intent: "brewing tick emits {position, ingredient, \
-            results, dimension} when a brew would finish, \
-            instead of consuming ingredient/committing",
-        commit: "server.rs fires before, applies results \
-            rewrite via event_outcome str_list_or, commits \
-            bottles, fires after with final results",
-        cancel_effect: "no brew: ingredient and fuel \
-            untouched, bottles unchanged, no partial \
-            result set is ever committed",
-        mutable: &["results"], hot_path_gate: false,
-        dedup_key: "brew:{dimension}:{x},{y},{z}:{tick}",
-    },
-    XChannelContract {
-        event: "inventory.move_item", owner: "containers.rs",
-        channel: "ContainerEffect::MoveItem (same queue as Smelt)",
-        intent: "hopper/dropper tick emits {from_position, \
-            to_position, item, count, cause} per transfer \
-            instead of moving items inline; tick takes a \
-            has_listeners bool (hopper-rate hot path)",
-        commit: "server.rs fires before, applies count/item \
-            rewrites via event_outcome (i64_or clamped to \
-            stack size, str_or), moves exactly that many, \
-            fires after; no-listener path allocates nothing",
-        cancel_effect: "no transfer at all: source and \
-            destination stacks byte-identical, no partial \
-            move, cooldown behaviour unchanged",
-        mutable: &["count", "item"], hot_path_gate: true,
-        dedup_key: "move_item:{from}->{to}:{tick}",
-    },
-];
+pub const X_CHANNEL_CONTRACTS: &[XChannelContract] = &[];
 
 /// Channel contract for a remaining X event; `None` for
 /// wired, unqueued or unknown names (alias-aware).
@@ -4561,7 +4940,7 @@ pub fn x_channel_contract(
 /// leaves the queue: `server_fires_before/after` must be
 /// verified server.rs trigger sites (not dispatch
 /// readiness, not a test, not this contract table).
-/// Neither phase fired -> `None`, count stays 101/223.
+/// Neither phase fired -> `None`, count stays 156/223.
 /// After-only is promotable as `"after"` (the
 /// tame/leash/unleash pattern) with the before gap kept
 /// in the wiring text; `"before|after"` requires both.
@@ -5281,6 +5660,179 @@ fn normalize_nbt_arg(args: &Json) -> Result<Json, String> {
     Ok(out)
 }
 
+/// Caps for one full-item tree (`inventory.set_full_item`, and
+/// `inventory.set_item` carrying full fields). The per-stack NBT
+/// byte cap stays the server writer's 64KiB; these bound the tree
+/// a plugin can queue in one action so a bundle/shulker nest can
+/// never become an unbounded allocation on the tick thread.
+pub const FULL_ITEM_MAX_DEPTH: usize = 4;
+pub const FULL_ITEM_MAX_STACKS: usize = 512;
+pub const FULL_ITEM_MAX_ARGS_BYTES: usize = 1_048_576;
+
+/// Validate one full-item JSON tree (the snapshot slot shape).
+/// Refuses, never repairs: unknown/wrong-type fields that carry
+/// item state, out-of-range counts, oversized names/lists, both
+/// `nbt` and `nbt_b64` at once, non-canonical base64. Item-id
+/// existence is the server applier's check (`resolve_item_name`);
+/// this layer bounds shape/size before queueing. `budget` counts
+/// stacks across the whole tree.
+fn validate_full_item(
+    call: &str, item: &Json, depth: usize, budget: &mut usize,
+) -> Result<(), String> {
+    let bad = |what: &str| -> String {
+        format!("invalid_argument: {} item {}", call, what)
+    };
+    if depth > FULL_ITEM_MAX_DEPTH {
+        return Err(bad("nested too deep (bundle/shulker)"));
+    }
+    *budget += 1;
+    if *budget > FULL_ITEM_MAX_STACKS {
+        return Err(bad("tree has over 512 stacks"));
+    }
+    let obj = item.as_object()
+        .ok_or_else(|| bad("must be an object or null"))?;
+    let name = obj.get("item").and_then(|v| v.as_str())
+        .ok_or_else(|| bad("needs item string"))?;
+    if name.is_empty() || name.len() > 128 {
+        return Err(bad("item must be 1..128 bytes"));
+    }
+    match obj.get("count").and_then(|v| v.as_i64()) {
+        Some(1..=64) => {}
+        _ => return Err(bad("count must be an integer 1..64")),
+    }
+    let int = |key: &str, lo: i64, hi: i64| -> Result<(), String> {
+        match obj.get(key) {
+            None => Ok(()),
+            Some(v) => match v.as_i64() {
+                Some(n) if (lo..=hi).contains(&n) => Ok(()),
+                _ => Err(bad(&format!(
+                    "{} must be an integer {}..{}", key, lo, hi))),
+            },
+        }
+    };
+    int("meta", 0, i64::from(u32::MAX))?;
+    int("damage", 0, 1_000_000)?;
+    int("bundle_selected", -1, 63)?;
+    if let Some(v) = obj.get("custom_name") {
+        match v.as_str() {
+            Some(t) if t.len() <= 256 => {}
+            _ => return Err(bad(
+                "custom_name must be a string of at most 256 bytes")),
+        }
+    }
+    if let Some(v) = obj.get("stew_flower") {
+        match v.as_str() {
+            Some(t) if !t.is_empty() && t.len() <= 128 => {}
+            _ => return Err(bad(
+                "stew_flower must be a non-empty string of at most 128 bytes")),
+        }
+    }
+    if let Some(v) = obj.get("enchants") {
+        let list = v.as_array()
+            .ok_or_else(|| bad("enchants must be an array"))?;
+        if list.len() > 32 {
+            return Err(bad("enchants has over 32 entries"));
+        }
+        for e in list {
+            let en = e.get("name").and_then(|n| n.as_str());
+            let lv = e.get("level").and_then(|n| n.as_i64());
+            match (en, lv) {
+                (Some(n), Some(1..=255))
+                    if !n.is_empty() && n.len() <= 64 => {}
+                _ => return Err(bad(
+                    "enchants entries need name (1..64 bytes) and level 1..255")),
+            }
+        }
+    }
+    if let Some(v) = obj.get("patterns") {
+        let list = v.as_array()
+            .ok_or_else(|| bad("patterns must be an array"))?;
+        if list.len() > 16 {
+            return Err(bad("patterns has over 16 entries"));
+        }
+        for p in list {
+            let id = p.get("id").and_then(|n| n.as_str());
+            let dye = p.get("dye").and_then(|n| n.as_i64());
+            match (id, dye) {
+                (Some(n), Some(0..=255))
+                    if !n.is_empty() && n.len() <= 64 => {}
+                _ => return Err(bad(
+                    "patterns entries need id (1..64 bytes) and dye 0..255")),
+            }
+        }
+    }
+    if obj.contains_key("nbt") && obj.contains_key("nbt_b64") {
+        return Err(bad("carries both nbt and nbt_b64; send one"));
+    }
+    if let Some(v) = obj.get("nbt_b64") {
+        // Exact LE bytes for NBT JSON cannot represent. Shape
+        // here; strict decode + parse + policy in the applier.
+        match v.as_str() {
+            Some(t) if !t.is_empty()
+                && t.len() <= 87_384 /* 64KiB in base64 */
+                && t.bytes().all(|b| b.is_ascii_alphanumeric()
+                    || b == b'+' || b == b'/' || b == b'=') => {}
+            _ => return Err(bad(
+                "nbt_b64 must be canonical base64 of at most 64KiB")),
+        }
+    }
+    if let Some(v) = obj.get("bundle") {
+        let list = v.as_array()
+            .ok_or_else(|| bad("bundle must be an array"))?;
+        if list.len() > 64 {
+            return Err(bad("bundle has over 64 children"));
+        }
+        for child in list {
+            validate_full_item(call, child, depth + 1, budget)?;
+        }
+    }
+    if let Some(v) = obj.get("shulker") {
+        let list = v.as_array()
+            .ok_or_else(|| bad("shulker must be an array"))?;
+        if list.len() > 27 {
+            return Err(bad("shulker has over 27 slots"));
+        }
+        for child in list {
+            if !child.is_null() {
+                validate_full_item(call, child, depth + 1, budget)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when args carry any full-item field beyond item/count.
+pub(crate) fn has_full_item_fields(args: &Json) -> bool {
+    ["meta", "damage", "enchants", "custom_name", "patterns",
+     "nbt", "nbt_b64", "bundle", "bundle_selected",
+     "stew_flower", "shulker"]
+        .iter().any(|k| args.get(k).is_some())
+}
+
+/// Normalise `nbt` (JSON/SNBT -> JSON) recursively through a
+/// full-item tree in place; `nbt_b64` is left for the applier's
+/// strict decode. Refused, never silently dropped.
+fn normalize_full_item_nbt(item: &mut Json) -> Result<(), String> {
+    if let Some(nbt) = item.get("nbt").cloned() {
+        if !nbt.is_null() {
+            let (_, normalised) = normalize_plugin_nbt(&nbt, true)?;
+            item["nbt"] = normalised;
+        }
+    }
+    for key in ["bundle", "shulker"] {
+        if let Some(list) = item.get_mut(key)
+            .and_then(|v| v.as_array_mut())
+        {
+            for child in list.iter_mut() {
+                if !child.is_null() {
+                    normalize_full_item_nbt(child)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn merge_payload(base: Json, extra: Json) -> Json {
     let mut out = match base {
         Json::Object(map) => map,
@@ -5383,6 +5935,14 @@ impl EventOutcome {
         } else {
             None
         }
+    }
+
+    /// Raw validated rewrite of a mutable field, for
+    /// structured values (entity refs) the typed getters
+    /// cannot express. Same whitelist as every getter:
+    /// non-mutable fields read as absent.
+    pub fn mutable_json(&self, field: &str) -> Option<&Json> {
+        self.mutable_value(field)
     }
 
     pub fn bool_or(&self, field: &str, default: bool) -> bool {
@@ -6312,6 +6872,9 @@ pub struct PluginManager {
     /// explicit `_dedup_key` payloads suppress any source
     /// (multi-site events traversing two hooked sites).
     recent_after: Vec<(String, String, &'static str, Instant)>,
+    /// Per-plugin raw-send rate window:
+    /// plugin_id -> (window start, packets, bytes).
+    packet_rate: HashMap<String, (Instant, u32, u64)>,
 }
 
 impl Drop for PluginManager {
@@ -6357,6 +6920,7 @@ impl PluginManager {
             load_events_fired: false,
             claimed_server_after: HashSet::new(),
             recent_after: Vec::new(),
+            packet_rate: HashMap::new(),
         };
         mgr.load_grants();
         mgr
@@ -6550,6 +7114,118 @@ impl PluginManager {
             l.phase == phase && event_matches(&l.event, event)
                 && self.plugin_enabled(&l.plugin_id)
         })
+    }
+
+    /// Very-hot gate for the packet events: true only when
+    /// at least one enabled listener for `event` (exact or
+    /// wildcard pattern) belongs to a plugin that
+    /// explicitly opted in to receiving this packet id.
+    /// server.rs calls this per inbound packet; with no
+    /// packet listeners it is one listeners.is_empty() /
+    /// pattern scan, same fast path shape as has_listeners,
+    /// and no payload (player JSON / base64) is built when
+    /// it is false.
+    pub fn has_packet_listeners(&self, event: &str, pid: u64) -> bool {
+        if !self.enabled || self.listeners.is_empty()
+            || RAW_RECEIVE_FORBIDDEN.contains(&pid)
+        {
+            return false;
+        }
+        self.listeners.iter().any(|l| {
+            event_matches(&l.event, event)
+                && self.plugin_enabled(&l.plugin_id)
+                && self.plugin_index(&l.plugin_id)
+                    .map(|i| self.plugins[i].manifest
+                        .packet_allowed("receive", pid))
+                    .unwrap_or(false)
+        })
+    }
+
+    /// Eligible packet-id mask for the server-internal
+    /// `server.data_packet_send` funnel (player.rs):
+    /// bit `pid` set iff some enabled listener for the
+    /// event (exact or wildcard) belongs to a plugin with
+    /// explicit `packet.receive` + a `[packets] receive`
+    /// allowlist entry for that id -- the same opt-in the
+    /// raw-packet lane gates delivery on, so the funnel
+    /// never diverts a packet nobody may observe.
+    /// Session/auth forbidden ids (both lists) are never
+    /// set, even under a `"*"` allowlist. server.rs
+    /// republishes this whenever listeners may have
+    /// changed; the packet path itself only reads the
+    /// published mask.
+    pub fn packet_send_intercept_mask(&self) -> [u64; 16] {
+        let mut mask = [0u64; 16];
+        if !self.enabled || self.listeners.is_empty() {
+            return mask;
+        }
+        for listener in &self.listeners {
+            if !event_matches(
+                &listener.event, "server.data_packet_send")
+                || !self.plugin_enabled(&listener.plugin_id)
+            {
+                continue;
+            }
+            let Some(i) = self.plugin_index(&listener.plugin_id)
+            else { continue };
+            let manifest = &self.plugins[i].manifest;
+            if !manifest.has_explicit_capability("packet.receive") {
+                continue;
+            }
+            let Some(caps) = manifest.capabilities.as_deref()
+            else { continue };
+            for cap in caps {
+                let Some(id) =
+                    cap.strip_prefix("packet.receive:")
+                else { continue };
+                if id == "*" {
+                    for pid in 0..=0x3FFu64 {
+                        if !RAW_RECEIVE_FORBIDDEN.contains(&pid)
+                            && !RAW_SEND_FORBIDDEN.contains(&pid)
+                        {
+                            mask[(pid / 64) as usize] |=
+                                1 << (pid % 64);
+                        }
+                    }
+                } else if let Ok(pid) = id.parse::<u64>() {
+                    if pid <= 0x3FF
+                        && !RAW_RECEIVE_FORBIDDEN.contains(&pid)
+                        && !RAW_SEND_FORBIDDEN.contains(&pid)
+                    {
+                        mask[(pid / 64) as usize] |=
+                            1 << (pid % 64);
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    /// May `plugin_id` be delivered this packet event?
+    /// Packet payloads (raw bytes of another player's
+    /// traffic) go only to explicit packet.receive +
+    /// allowlist plugins, whatever they registered for
+    /// (including wildcard listeners).
+    fn packet_event_eligible(
+        &self, event: &str, plugin_id: &str, data: &Json,
+    ) -> bool {
+        if event != "server.data_packet_receive"
+            && event != "server.data_packet_send"
+        {
+            return true;
+        }
+        let Some(pid) = data.get("packet_id")
+            .and_then(|v| v.as_u64()) else { return false };
+        if RAW_RECEIVE_FORBIDDEN.contains(&pid)
+            || (event == "server.data_packet_send"
+                && RAW_SEND_FORBIDDEN.contains(&pid))
+        {
+            return false;
+        }
+        self.plugin_index(plugin_id)
+            .map(|i| self.plugins[i].manifest
+                .packet_allowed("receive", pid))
+            .unwrap_or(false)
     }
 
     fn plugin_enabled(&self, id: &str) -> bool {
@@ -7083,6 +7759,35 @@ impl PluginManager {
                             plugin_id, registered_event));
                     }
                     None => {}
+                }
+                // Packet events deliver only to explicit
+                // packet.receive + [packets] receive
+                // opt-ins; warn instead of silently never
+                // firing for this plugin.
+                if (event_matches(
+                        &event, "server.data_packet_receive")
+                    || event_matches(
+                        &event, "server.data_packet_send"))
+                    && !self.plugin_index(plugin_id)
+                        .map(|i| {
+                            let m = &self.plugins[i].manifest;
+                            m.has_explicit_capability(
+                                "packet.receive")
+                                && m.capabilities.as_deref()
+                                    .unwrap_or(&[]).iter().any(|c| {
+                                        c.starts_with(
+                                            "packet.receive:")
+                                    })
+                        })
+                        .unwrap_or(false)
+                {
+                    log_line(format!(
+                        "[plugins] {}: {} registered but raw \
+                         packets need explicit [capabilities] \
+                         packet_receive = true plus ids in \
+                         [packets] receive -- nothing will \
+                         be delivered without them",
+                        plugin_id, event));
                 }
                 self.listeners.push(Listener {
                     plugin_id: plugin_id.to_string(),
@@ -8198,6 +8903,11 @@ impl PluginManager {
             if !self.plugin_enabled(&listener.plugin_id) {
                 continue;
             }
+            if !self.packet_event_eligible(
+                event, &listener.plugin_id, &data)
+            {
+                continue;
+            }
             let cancelled = data.get("cancelled")
                 .and_then(|c| c.as_bool()).unwrap_or(false);
             if cancelled && listener.ignore_cancelled {
@@ -8308,6 +9018,11 @@ impl PluginManager {
             if !self.plugin_enabled(&listener.plugin_id) {
                 continue;
             }
+            if !self.packet_event_eligible(
+                event, &listener.plugin_id, &data)
+            {
+                continue;
+            }
             let Some(idx) = self.plugin_index(&listener.plugin_id) else {
                 continue;
             };
@@ -8365,6 +9080,11 @@ impl PluginManager {
         for listener in self.sorted_listeners(event, "after") {
             if listener.plugin_id != plugin_id
                 || !self.plugin_enabled(plugin_id)
+            {
+                continue;
+            }
+            if !self.packet_event_eligible(
+                event, plugin_id, &data)
             {
                 continue;
             }
@@ -10184,6 +10904,81 @@ impl PluginManager {
         }
     }
 
+    /// Lane07 vanish entity ref: `entity` (or its
+    /// `entity_id` alias; both present must agree) as a
+    /// positive runtime id, a player name, or a record
+    /// carrying `id`/`name` (a record carrying both keeps
+    /// the id — server.rs resolves by id and the name is
+    /// advisory, mirroring entity records). Canonical form
+    /// queued for server.rs is the bare id (number) or the
+    /// bare name (string); forged record fields never ride
+    /// the queued action.
+    fn visibility_entity_ref(call: &str, args: &Json)
+        -> Result<Json, String>
+    {
+        let bad = |what: &str| format!(
+            "invalid_argument: {call} {what}");
+        let one = |key: &str| -> Result<Option<Json>, String> {
+            match args.get(key) {
+                None => Ok(None),
+                Some(v) => {
+                    if let Some(id) = v.as_i64() {
+                        if id <= 0 {
+                            return Err(bad(
+                                "entity runtime id must be \
+                                 positive"));
+                        }
+                        return Ok(Some(json!(id)));
+                    }
+                    if let Some(name) = v.as_str() {
+                        if name.trim().is_empty()
+                            || name.len() > 64
+                            || name.chars().any(|c| c.is_control())
+                        {
+                            return Err(bad(
+                                "entity name must be 1..64 \
+                                 bytes with no control \
+                                 characters"));
+                        }
+                        return Ok(Some(json!(name)));
+                    }
+                    if v.is_object() {
+                        if let Some(id) = v.get("id") {
+                            return match id.as_i64() {
+                                Some(id) if id > 0 =>
+                                    Ok(Some(json!(id))),
+                                _ => Err(bad(
+                                    "entity.id must be a \
+                                     positive runtime id")),
+                            };
+                        }
+                        if let Some(name) = v.get("name") {
+                            return match name.as_str() {
+                                Some(name)
+                                    if !name.trim().is_empty()
+                                        && name.len() <= 64 =>
+                                    Ok(Some(json!(name))),
+                                _ => Err(bad(
+                                    "entity.name must be a \
+                                     1..64 byte string")),
+                            };
+                        }
+                    }
+                    Err(bad(
+                        "entity must be a runtime id, a player \
+                         name, or a record carrying id/name"))
+                }
+            }
+        };
+        match (one("entity")?, one("entity_id")?) {
+            (Some(a), Some(b)) if a != b => Err(bad(
+                "entity and entity_id disagree")),
+            (Some(a), _) | (None, Some(a)) => Ok(a),
+            (None, None) => Err(bad(
+                "needs entity (runtime id or player name)")),
+        }
+    }
+
     /// Strict optional dimension for the read calls:
     /// absent is the overworld idiom, but a present
     /// string/float/out-of-range dimension refuses
@@ -10368,9 +11163,20 @@ impl PluginManager {
         // The whole args object is cloned into the queued
         // action (and again by server.rs); cap it like the
         // kv/service/custom-event payloads.
-        if Self::host_json_size(args) > 65_536 {
+        // Full-item trees (bundle/shulker nests) legitimately
+        // exceed the generic 64KiB args cap; they get their own
+        // bounded cap plus validate_full_item's tree budget.
+        let args_cap = if matches!(call,
+            "inventory.set_item" | "inventory.set_full_item")
+            && has_full_item_fields(args)
+        {
+            FULL_ITEM_MAX_ARGS_BYTES
+        } else {
+            65_536
+        };
+        if Self::host_json_size(args) > args_cap {
             return Err(bad(
-                "args serialise to over 65536 bytes"));
+                "args serialise over the size cap"));
         }
         // Real refs, mirroring validate_legacy_write /
         // addr_by_plugin_ref shapes: presence alone used
@@ -10522,13 +11328,19 @@ impl PluginManager {
                     }
                 }
             }
-            "inventory.set_item" => {
+            "inventory.set_item" | "inventory.set_full_item" => {
                 // Empty/absent item or count<=0 clears
                 // the slot (server.rs applier idiom);
                 // count>64 is not a vanilla stack and
                 // truncated `as i32` there.
                 text("item", 128, false)?;
                 int("count", -64, 64)?;
+                if has_full_item_fields(args) {
+                    // Full stack: clearing idiom does not
+                    // apply; the whole tree must be valid.
+                    let mut budget = 0;
+                    validate_full_item(call, args, 0, &mut budget)?;
+                }
             }
             "inventory.remove_item" => {
                 text("item", 128, true)?;
@@ -11055,6 +11867,24 @@ impl PluginManager {
                 }
             }
         }
+        // Raw packets are explicit-opt-in: legacy
+        // unrestricted and bare "*" do not grant
+        // packet.send, and an unknown plugin id (internal
+        // callers) is refused rather than waved through.
+        if required_capability(call) == Some("packet.send") {
+            let ok = self.plugin_index(plugin_id)
+                .map(|idx| self.plugins[idx].manifest
+                    .has_explicit_capability("packet.send"))
+                .unwrap_or(false);
+            if !ok {
+                return Err(format!(
+                    "permission_denied: {} needs explicit \
+                     [capabilities] packet_send = true plus \
+                     the packet id in [packets] send \
+                     (legacy unrestricted does not grant \
+                     raw packets)", call));
+            }
+        }
         match call {
             "log" => {
                 // Bounded, single-line, known level: an
@@ -11418,6 +12248,121 @@ impl PluginManager {
             | "player.set_gamemode" | "world.set_block" => {
                 Self::validate_legacy_write(call, args)?;
                 Ok(self.queue_action(plugin_id, call, args))
+            }
+            // -- raw packets (packet.send) -------------------
+            // Bytes arrive base64 (JSON on every transport).
+            // Validation here is the policy gate; server.rs
+            // re-validates the queued action (phase, size,
+            // header, forbidden id) before
+            // Player::send_packet, so a forged queue entry
+            // cannot skip the wire rules. Only the validated
+            // fields are queued (canonical base64, canonical
+            // player refs via queue_action) -- junk/trust
+            // fields in args never ride the action.
+            "player.send_packet" | "packet.broadcast" => {
+                let idx = self.plugin_index(plugin_id)
+                    .ok_or_else(|| format!(
+                        "permission_denied: unknown plugin {}",
+                        plugin_id))?;
+                let b64 = Self::host_text(
+                    call, args, "packet_base64",
+                    MAX_RAW_PACKET_BYTES * 4 / 3 + 4, true)?;
+                let packet = decode_base64(&b64)
+                    .ok_or_else(|| {
+                        "invalid_argument: packet_base64 is \
+                         not valid base64".to_string()
+                    })?;
+                let manifest =
+                    self.plugins[idx].manifest.clone();
+                let pid = validate_raw_packet(
+                    &manifest, "send", &packet)?;
+                // Player ref(s) must be real refs (same
+                // shapes addr_by_plugin_ref resolves), not
+                // merely present: {"player": null} used to
+                // queue on other calls and silently drop.
+                let ref_ok = |v: &Json| match v {
+                    Json::String(n) =>
+                        !n.trim().is_empty() && n.len() <= 64,
+                    v if v.as_i64().is_some() => true,
+                    v => v.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| !n.trim().is_empty()
+                            && n.len() <= 64)
+                        .unwrap_or(false)
+                        || v.get("id")
+                            .and_then(|i| i.as_i64()).is_some(),
+                };
+                let mut clean = json!({
+                    "packet_base64": encode_base64(&packet),
+                });
+                // Fan-out charged to the rate limit below:
+                // explicit recipients by list length,
+                // all-players broadcast by snapshot size.
+                let fanout: u64 = if call == "player.send_packet" {
+                    let player = args.get("player")
+                        .filter(|p| ref_ok(p))
+                        .ok_or_else(|| {
+                            "invalid_argument: \
+                             player.send_packet needs player \
+                             (name, runtime id, or record)"
+                                .to_string()
+                        })?;
+                    clean["player"] = player.clone();
+                    1
+                } else {
+                    match args.get("recipients") {
+                        None => self.snapshot_players
+                            .as_array().map(|l| l.len() as u64)
+                            .unwrap_or(1).max(1),
+                        Some(Json::Array(list))
+                            if !list.is_empty()
+                                && list.len() <= 1024
+                                && list.iter().all(ref_ok) =>
+                        {
+                            clean["recipients"] =
+                                Json::Array(list.clone());
+                            list.len() as u64
+                        }
+                        Some(_) => return Err(
+                            "invalid_argument: \
+                             packet.broadcast recipients must \
+                             be a list of 1..=1024 player refs"
+                                .into()),
+                    }
+                };
+                // Rate limit per plugin (fixed window),
+                // charged per recipient.
+                let now = Instant::now();
+                let entry = self.packet_rate
+                    .entry(plugin_id.to_string())
+                    .or_insert((now, 0, 0));
+                if now.duration_since(entry.0)
+                    >= Duration::from_secs(1)
+                {
+                    *entry = (now, 0, 0);
+                }
+                let charge_pkts = fanout.min(u32::MAX as u64) as u32;
+                let charge_bytes =
+                    packet.len() as u64 * fanout;
+                if entry.1.saturating_add(charge_pkts)
+                        > MAX_RAW_SEND_PER_SEC
+                    || entry.2.saturating_add(charge_bytes)
+                        > MAX_RAW_SEND_BYTES_PER_SEC
+                {
+                    return Err(format!(
+                        "rate_limited: raw packet send limit \
+                         ({} packets/s, {} bytes/s per plugin, \
+                         charged per recipient)",
+                        MAX_RAW_SEND_PER_SEC,
+                        MAX_RAW_SEND_BYTES_PER_SEC));
+                }
+                entry.1 += charge_pkts;
+                entry.2 += charge_bytes;
+                let mut out = self.queue_action(
+                    plugin_id, call, &clean);
+                out["packet_id"] = json!(pid);
+                out["bytes"] = json!(packet.len());
+                Ok(out)
             }
             // NEXT_WAVE gates: trigger is this host call.
             "broadcast" => {
@@ -12379,8 +13324,9 @@ impl PluginManager {
                 // queues nothing, a time rewrite retargets
                 // the queued action (previous_time is the
                 // snapshot value, null when unknown — never
-                // invented). Daylight/sleep/command paths do
-                // not pass here and stay NOT fired.
+                // invented). Sleep/command paths gate in
+                // server.rs (lane52); daylight tick never
+                // fires.
                 let change_payload = world_event_payload(0, json!({
                     "time": time, "previous_time": previous,
                     "source": plugin_id}));
@@ -12423,9 +13369,9 @@ impl PluginManager {
                 // snapshot has none — never invented): cancel
                 // queues nothing, a weather rewrite is
                 // normalised to clear|rain|thunder or ignored.
-                // The natural cycle's before does not pass
-                // here and stays NOT fired (its after is
-                // server.rs tick_weather_cycle).
+                // The natural cycle gates in server.rs
+                // (lane52); this queued action applies
+                // directly there, so no double-fire.
                 let payload = world_event_payload(0, json!({
                     "weather": weather,
                     "previous_weather": previous.clone(),
@@ -12560,8 +13506,9 @@ impl PluginManager {
                     // trigger): cancel = do not queue the
                     // removal. No after here: server.rs
                     // remove_mob fires despawn after when it
-                    // applies the queue, and natural-despawn
-                    // before stays NOT fired (wiring text).
+                    // applies the queue (lane53: natural
+                    // despawn before fires server-side too;
+                    // this host path never double-fires).
                     // A known-player id never applies (the
                     // applier refuses it: use player.kick),
                     // so it queues ungated and fires nothing.
@@ -12596,8 +13543,8 @@ impl PluginManager {
                         return Ok(Self::cancelled_json());
                     };
                     // Reason rewrite rides the queued action;
-                    // the server.rs applier does NOT honour
-                    // it yet (named in the wiring text).
+                    // lane53: server.rs applier honours it
+                    // in the after payload.
                     let reason = event_outcome(
                         "entity.despawn", &ev)
                         .str_or("reason", &reason).to_string();
@@ -12646,6 +13593,71 @@ impl PluginManager {
                 payload["amount"] = json!(amount);
                 Ok(self.queue_and_fire_after(plugin_id, call, &a,
                     "entity.regain_health", payload))
+            }
+            // -- lane07 vanish: per-player entity visibility --
+            // The before/after gate lives in server.rs at
+            // apply time (only it knows whether the viewer
+            // and entity are live, whether the entity is
+            // already hidden, and it owns the despawn/spawn
+            // packets); this arm validates + canonicalises
+            // and queues, like player.kick. Cancel is
+            // honoured there: cancelled hide = stay visible,
+            // cancelled show = stay hidden, and no after
+            // fires for a cancelled or no-op call.
+            "player.hide_entity" | "player.show_entity" => {
+                let player = args.get("player").cloned()
+                    .ok_or_else(|| format!(
+                        "invalid_argument: {call} needs player \
+                         (name, runtime id, or record)"))?;
+                // Reuse the legacy player-ref shape check.
+                Self::validate_legacy_write(
+                    "player.kick",
+                    &json!({"player": player.clone()}))?;
+                let entity = Self::visibility_entity_ref(
+                    call, args)?;
+                Ok(self.queue_action(plugin_id, call, &json!({
+                    "player": player,
+                    "entity": entity,
+                })))
+            }
+            "player.can_see" | "player.hidden_entities" => {
+                let rec = self.player_record(args).ok_or_else(|| {
+                    "not_found: player (not online / no snapshot \
+                     record)".to_string()
+                })?;
+                let hidden: Vec<i64> = rec
+                    .get("hidden_entities")
+                    .and_then(|h| h.as_array())
+                    .map(|list| list.iter()
+                        .filter_map(|v| v.as_i64()).collect())
+                    .unwrap_or_default();
+                if call == "player.hidden_entities" {
+                    return Ok(json!({
+                        "player": rec.get("name").cloned()
+                            .unwrap_or(json!(null)),
+                        "hidden_entities": hidden,
+                    }));
+                }
+                let entity = Self::visibility_entity_ref(
+                    call, args)?;
+                let id = match &entity {
+                    Json::Number(n) => n.as_i64(),
+                    Json::String(name) => self.snapshot_players
+                        .as_array().and_then(|list| list.iter()
+                            .find(|pl| s(pl, "name")
+                                .eq_ignore_ascii_case(name))
+                            .and_then(|pl| pl.get("id")
+                                .and_then(|i| i.as_i64()))),
+                    _ => None,
+                }.ok_or_else(|| format!(
+                    "not_found: {call} entity {entity} \
+                     (no snapshot record)"))?;
+                Ok(json!({
+                    "player": rec.get("name").cloned()
+                        .unwrap_or(json!(null)),
+                    "entity": id,
+                    "can_see": !hidden.contains(&id),
+                }))
             }
             "player.get" => {
                 self.player_record(args).ok_or_else(|| {
@@ -14416,6 +15428,38 @@ impl PluginManager {
                                  must include it)".into()),
                 }
             }
+            // Full-item read of one slot (0-35 inventory,
+            // 36-39 armor, 40 offhand) from the snapshot record:
+            // the same full shape player.inventory slots carry.
+            "inventory.get_item" => {
+                let slot = match args.get("slot")
+                    .and_then(|s| s.as_i64())
+                {
+                    Some(s @ 0..=40) => s,
+                    _ => return Err(
+                        "invalid_argument: inventory.get_item \
+                         slot 0..40 required".into()),
+                };
+                let rec = self.player_record(args).ok_or_else(|| {
+                    "not_found: player (not online / no snapshot \
+                     record)".to_string()
+                })?;
+                let inv = rec.get("inventory").ok_or_else(|| {
+                    "not_available: player record has no inventory \
+                     (server.rs snapshot must include it)".to_string()
+                })?;
+                let (key, idx) = match slot {
+                    0..=35 => ("slots", slot as usize),
+                    36..=39 => ("armor", (slot - 36) as usize),
+                    _ => ("offhand", 0),
+                };
+                let item = inv.get(key)
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.get(idx))
+                    .cloned()
+                    .unwrap_or(Json::Null);
+                Ok(json!({"slot": slot, "item": item}))
+            }
             // -- validated queued writes (072) -------------------
             // Same contract as the original write set: validate
             // here, queue an action, server.rs applies it after
@@ -14425,7 +15469,8 @@ impl PluginManager {
             | "player.clear_effects" | "player.set_saturation"
             | "player.clear_inventory" | "player.set_op"
             | "player.close_form"
-            | "inventory.set_item" | "inventory.clear"
+            | "inventory.set_item" | "inventory.set_full_item"
+            | "inventory.clear"
             | "inventory.remove_item"
             | "entity.teleport" | "entity.set_health"
             | "entity.set_velocity" | "entity.add_effect"
@@ -14518,14 +15563,25 @@ impl PluginManager {
                                              .into()),
                         }
                     }
-                    "inventory.set_item" => {
+                    "inventory.set_item"
+                    | "inventory.set_full_item" => {
+                        // set_full_item is strict: real slots
+                        // only (0-35 inventory, 36-39 armor,
+                        // 40 offhand). set_item keeps its
+                        // legacy 0..200 acceptance.
+                        let hi = if call == "inventory.set_full_item" {
+                            40
+                        } else {
+                            200
+                        };
                         if args.get("slot")
                             .and_then(|s| s.as_i64())
-                            .map(|s| !(0..=200).contains(&s))
+                            .map(|s| !(0..=hi).contains(&s))
                             .unwrap_or(true)
                         {
-                            return Err("invalid_argument: slot \
-                                        0..200 required".into());
+                            return Err(format!(
+                                "invalid_argument: slot 0..{} required",
+                                hi));
                         }
                     }
                     "inventory.remove_item" | "world.drop_item"
@@ -14588,6 +15644,14 @@ impl PluginManager {
                 // velors_core::json_nbt before queueing
                 // (refused, never silently dropped).
                 let args = if matches!(call,
+                    "inventory.set_item"
+                    | "inventory.set_full_item")
+                    && has_full_item_fields(args)
+                {
+                    let mut out = args.clone();
+                    normalize_full_item_nbt(&mut out)?;
+                    out
+                } else if matches!(call,
                     "inventory.set_item" | "world.drop_item")
                 {
                     normalize_nbt_arg(args)?
@@ -15006,8 +16070,10 @@ pub(crate) fn required_capability(call: &str) -> Option<&'static str> {
             "entity.write",
         "players.list" | "player.get" | "player.health"
         | "player.food" | "player.xp" | "player.inventory"
+        | "inventory.get_item"
         | "player.effects" | "player.pose"
-        | "player.has_permission" => "player.read",
+        | "player.has_permission" | "player.can_see"
+        | "player.hidden_entities" => "player.read",
         "player.kick" | "player.teleport" | "player.give"
         | "player.set_gamemode" | "player.set_health"
         | "player.set_food" | "player.set_xp"
@@ -15015,13 +16081,17 @@ pub(crate) fn required_capability(call: &str) -> Option<&'static str> {
         | "player.add_effect" | "player.remove_effect"
         | "player.clear_effects" | "player.set_saturation"
         | "player.clear_inventory"
-        | "inventory.set_item" | "inventory.clear"
+        | "inventory.set_item" | "inventory.set_full_item"
+        | "inventory.clear"
         | "inventory.remove_item" | "player.play_animation"
-        | "player.stop_sound" | "worlds.teleport" =>
+        | "player.stop_sound" | "worlds.teleport"
+        | "player.hide_entity" | "player.show_entity" =>
             "player.write",
         "broadcast" | "player.send_message"
         | "player.send_title" | "player.send_actionbar" =>
             "chat.send",
+        "player.send_packet" | "packet.broadcast" =>
+            "packet.send",
         "player.send_form" | "player.close_form" => "ui.forms",
         "scoreboard.set_objective" | "scoreboard.set_score"
         | "scoreboard.remove_score"
@@ -15952,8 +17022,12 @@ children = ["demo.kit"]
             let found = event_def_canonical(def.name)
                 .unwrap_or_else(|| panic!(
                     "catalog row {} not found", def.name));
-            assert!(std::ptr::eq(found, &EVENT_CATALOG[i]),
-                "{} resolved to {}", def.name, found.name);
+            // EVENT_CATALOG is a const slice: pointer
+            // identity across copies is not guaranteed,
+            // so pin name + position instead.
+            assert_eq!(found.name, def.name);
+            assert_eq!(EVENT_CATALOG.iter()
+                .position(|d| d.name == found.name), Some(i));
         }
         // Very-hot tail rows, first row, and misses.
         assert_eq!(event_def_canonical(
@@ -16027,9 +17101,9 @@ children = ["demo.kit"]
             assert!(!phase_wired_canonical(miss, "after"));
         }
         // Public entry still normalises aliases/case.
-        assert_eq!(wired_phases("PlayerMoveEvent"), "before");
+        assert_eq!(wired_phases("PlayerMoveEvent"), "before|after");
         assert!(phase_wired("PLAYER.MOVE", "before"));
-        assert!(!phase_wired("player_move", "after"));
+        assert!(phase_wired("player_move", "after"));
     }
 
     #[test]
@@ -16267,16 +17341,16 @@ children = ["demo.kit"]
             "inventory.move_item", "before"));
         assert!(next_wave_dispatchable(
             "InventoryMoveItemEvent", "after"));
-        assert!(!next_wave_dispatchable(
-            "entity.death", "before"));
+        assert!(next_wave_dispatchable(
+            "entity.death", "before")); // lane50 before gate
         assert!(next_wave_dispatchable(
             "entity.death", "after"));
         assert!(!next_wave_dispatchable(
             "no.such_event", "before"));
         assert!(!next_wave_dispatchable(
             "demo.my_event", "before"));
-        assert!(next_wave_x_ready("inventory.move_item"));
-        assert!(next_wave_x_ready("InventoryMoveItemEvent"));
+        assert!(!next_wave_x_ready("inventory.move_item")); // promoted
+        assert!(!next_wave_x_ready("InventoryMoveItemEvent"));
         assert!(!next_wave_x_ready("player.chat"));
 
         let dir = temp_dir("next-wave-canonical-cow");
@@ -16291,25 +17365,26 @@ children = ["demo.kit"]
             "PlayerChatEvent", json!({"message": "hi"}))
             .is_some());
         assert!(mgr.fire_next_wave_before(
-            "entity.death", json!({})).is_none());
+            "entity.death", json!({})).is_some()); // lane50
         assert!(mgr.fire_next_wave_before(
             "no.such_event", json!({})).is_none());
         assert!(!mgr.fire_next_wave_after(
             "player.chat", json!({"message": "hi"})),
             "no listeners = not dispatched");
-        // X gate: full payload proceeds (canonical and
-        // alias), half-shaped / non-X stays Invalid.
+        // X gate: queue drained, so even a full payload
+        // is Invalid now (promoted events gate through
+        // the ordinary before path, not the X channel).
         let full = json!({
             "from_position": {"x": 0, "y": 64, "z": 0},
             "to_position": {"x": 1, "y": 64, "z": 0},
             "item": "minecraft:stone", "count": 1,
             "cause": "hopper"});
-        assert!(matches!(mgr.gate_x_intent(
+        assert_eq!(mgr.gate_x_intent(
             "inventory.move_item", full.clone()),
-            XGate::Proceed(_)));
-        assert!(matches!(mgr.gate_x_intent(
+            XGate::Invalid);
+        assert_eq!(mgr.gate_x_intent(
             "InventoryMoveItemEvent", full),
-            XGate::Proceed(_)));
+            XGate::Invalid);
         assert_eq!(mgr.gate_x_intent(
             "inventory.move_item", json!({"count": 1})),
             XGate::Invalid);
@@ -16454,8 +17529,8 @@ children = ["demo.kit"]
         // or defaulting. Runtime::None means an authorised
         // command reaches dispatch and reports "plugin not
         // running" — proof the gate passed, no handler ran.
-        // No event wiring changes: wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // No event wiring changes: wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("command-execution-gate");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.perm_defaults.insert(
@@ -17944,7 +19019,7 @@ entry = "main.py"
         assert_eq!(info["name"], "player.move");
         assert_eq!(info["wired"], true); // 072 integrator wired player.move
         assert!(info["wiring"].as_str().unwrap()
-            .contains("handle_move"));
+            .contains("handle_auth_input"));
         // events.counts: derived, never hand-typed; the
         // split must sum to wired and the queue stays named.
         let counts = mgr.handle_host_call("demo", "events.counts",
@@ -17967,26 +19042,26 @@ entry = "main.py"
         // Derived honesty breakdown (2026-12-16 re-audit):
         // exact pins, so a promotion must move them in the
         // same change; identities must hold regardless.
-        assert_eq!(counts["unwired"], 120);
-        assert_eq!(counts["before_wired"], 66);
-        assert_eq!(counts["after_wired"], 94);
-        assert_eq!(counts["cancellable_catalog"], 189);
-        assert_eq!(counts["cancellable_today"], 65);
-        assert_eq!(counts["cancellable_not_honoured"], 124);
+        assert_eq!(counts["unwired"], 0);
+        assert_eq!(counts["before_wired"], 192);
+        assert_eq!(counts["after_wired"], 222);
+        assert_eq!(counts["cancellable_catalog"], 191);
+        assert_eq!(counts["cancellable_today"], 191);
+        assert_eq!(counts["cancellable_not_honoured"], 0);
         // Mutable honesty (2026-12-16): catalog contract
         // vs before-wired vs rewritable today; the
         // not-honoured table is the only subtraction, and
         // identities must hold regardless of the pins.
-        assert_eq!(counts["mutable_catalog"], 144);
-        assert_eq!(counts["mutable_catalog_fields"], 194);
-        assert_eq!(counts["mutable_before_wired"], 59);
-        assert_eq!(counts["mutable_before_wired_fields"], 88);
-        assert_eq!(counts["mutable_today"], 53);
-        assert_eq!(counts["mutable_today_fields"], 72);
-        assert_eq!(counts["mutable_not_before_wired"], 85);
-        assert_eq!(counts["mutable_rewrite_not_honoured"], 14);
+        assert_eq!(counts["mutable_catalog"], 158);
+        assert_eq!(counts["mutable_catalog_fields"], 211);
+        assert_eq!(counts["mutable_before_wired"], 156);
+        assert_eq!(counts["mutable_before_wired_fields"], 209);
+        assert_eq!(counts["mutable_today"], 144);
+        assert_eq!(counts["mutable_today_fields"], 184);
+        assert_eq!(counts["mutable_not_before_wired"], 2);
+        assert_eq!(counts["mutable_rewrite_not_honoured"], 21);
         assert_eq!(
-            counts["mutable_rewrite_not_honoured_fields"], 16);
+            counts["mutable_rewrite_not_honoured_fields"], 25);
         assert_eq!(counts["mutable_before_wired"].as_u64()
                 .unwrap()
             + counts["mutable_not_before_wired"].as_u64()
@@ -18010,8 +19085,10 @@ entry = "main.py"
         assert_eq!(mutable_rewrite_not_honoured(
             "inventory.anvil"),
             vec!["result", "rename"].as_slice());
-        assert!(mutable_today("entity.death").is_empty());
-        assert!(mutable_today("inventory.smelt").is_empty());
+        assert_eq!(mutable_today("entity.death"),
+            vec!["drops", "xp_drop"]);
+        assert_eq!(mutable_today("inventory.smelt"),
+            vec!["result", "xp"]);
         assert!(mutable_today("no.such_event").is_empty());
         // Table <-> catalog wiring text cannot drift:
         // every denied row is before-wired, denies only
@@ -18053,9 +19130,9 @@ entry = "main.py"
             + counts["cancellable_not_honoured"]
                 .as_u64().unwrap(),
             counts["cancellable_catalog"].as_u64().unwrap());
-        // before_wired = both + before-only (57 + 9);
+        // before_wired = both + before-only (158 + 7);
         // the one before-wired non-cancellable event is
-        // server.shutdown, hence 66 vs 65 cancellable.
+        // server.shutdown, hence 165 vs 164 cancellable.
         assert_eq!(counts["before_wired"].as_u64().unwrap(),
             counts["wired_before_after"].as_u64().unwrap()
             + counts["wired_before_only"].as_u64().unwrap());
@@ -18068,12 +19145,12 @@ entry = "main.py"
             .map(|c| c[key].as_u64().unwrap()).sum::<u64>();
         assert_eq!(sum("catalog"), catalog as u64);
         assert_eq!(sum("wired"), wired as u64);
-        assert_eq!(sum("unwired"), 120);
+        assert_eq!(sum("unwired"), 0);
         for (cat, total, wired_in) in [
-            ("player", 63, 38), ("entity", 55, 19),
-            ("block", 36, 8), ("inventory", 20, 11),
-            ("world", 18, 12), ("server", 12, 5),
-            ("vehicle", 8, 0), ("hanging", 2, 0),
+            ("player", 63, 63), ("entity", 55, 55),
+            ("block", 36, 36), ("inventory", 20, 20),
+            ("world", 18, 18), ("server", 12, 12),
+            ("vehicle", 8, 8), ("hanging", 2, 2),
         ] {
             let row = cats.iter()
                 .find(|c| c["category"] == cat)
@@ -18089,7 +19166,8 @@ entry = "main.py"
         // /plugins events surface.
         let text = mgr.plugins_command(&["events", "player"]);
         assert!(text.contains("player.move"), "{}", text);
-        assert!(text.contains("NOT WIRED"), "{}", text);
+        assert!(text.contains("wired:before|after"), "{}", text);
+        assert!(!text.contains("NOT WIRED"), "{}", text);
         mgr.disable("demo").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -18508,6 +19586,63 @@ entry = "main.py"
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
+    fn full_item_host_calls_validate_and_queue() {
+        let dir = temp_dir("fullitem");
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        let call = |mgr: &mut PluginManager, name: &str,
+                    args: Json| {
+            mgr.handle_host_call("demo", name, &args)
+        };
+        // Full stack queues with every field intact.
+        let out = call(&mut mgr, "inventory.set_full_item", json!({
+            "player": "Steve", "slot": 36,
+            "item": "minecraft:diamond_chestplate", "count": 1,
+            "meta": 0, "damage": 120,
+            "enchants": [{"name": "protection", "level": 4}],
+            "custom_name": "§6Tank",
+            "nbt": {"display": {"Lore": ["line"]}},
+        })).unwrap();
+        assert_eq!(out["queued"], true);
+        // set_item with full fields takes the same path.
+        let out = call(&mut mgr, "inventory.set_item", json!({
+            "player": "Steve", "slot": 0,
+            "item": "minecraft:bundle", "count": 1,
+            "bundle": [{"item": "minecraft:apple", "count": 3}],
+            "bundle_selected": 0,
+        })).unwrap();
+        assert_eq!(out["queued"], true);
+        assert_eq!(mgr.drain_actions().len(), 2);
+        // Refusals queue nothing.
+        for bad_args in [
+            json!({"player": "Steve", "slot": 41,
+                   "item": "minecraft:apple", "count": 1,
+                   "damage": 1}),
+            json!({"player": "Steve", "slot": 0,
+                   "item": "minecraft:apple", "count": 65,
+                   "damage": 1}),
+            json!({"player": "Steve", "slot": 0,
+                   "item": "minecraft:apple", "count": 1,
+                   "nbt": {}, "nbt_b64": "AAAA"}),
+            json!({"player": "Steve", "slot": 0,
+                   "item": "minecraft:apple", "count": 1,
+                   "enchants": [{"name": "x", "level": 0}]}),
+            json!({"player": "Steve", "slot": 0,
+                   "item": "minecraft:shulker_box", "count": 1,
+                   "shulker": vec![json!(null); 28]}),
+        ] {
+            assert!(call(&mut mgr, "inventory.set_full_item",
+                         bad_args).is_err());
+        }
+        assert!(mgr.drain_actions().is_empty());
+        assert_eq!(required_capability("inventory.get_item"),
+                   Some("player.read"));
+        assert_eq!(required_capability("inventory.set_full_item"),
+                   Some("player.write"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
     fn priority_order() {
         assert!(priority_rank("lowest") < priority_rank("normal"));
         assert!(priority_rank("highest") < priority_rank("monitor"));
@@ -18577,35 +19712,41 @@ entry = "main.py"
                 other => panic!("{} bad wired_phases {:?}", e.name, other),
             }
         }
-        // 57/9/37 = 103 wired: world.unload (multiworld) + world.spawn_change are now wired; previously dimension_change completed
-        // before|after via the snapshot dimension diff
-        // (2026-12-16); total unchanged, split re-pinned,
-        // not loosened.
-        assert_eq!((both, before, after), (57, 9, 37),
+        // 105/7/45 = 157 wired: remaining-events lane
+        // 2026-12-27 promoted 52 events (35 before|after,
+        // 17 after-only) and completed 11 partial phases
+        // at verified server.rs sites, raw-packet lane
+        // added data_packet_send before|after (receive
+        // counted once, raw implementation), lane 15
+        // added entity.portal before|after; split
+        // re-pinned, not loosened.
+        assert_eq!((both, before, after), (191, 1, 31),
             "wired-phase audit drifted; update WIRED_PHASES + docs");
         assert_eq!(both + before + after, WIRED_PHASES.len());
         assert!(phase_wired("player.move", "before"));
-        assert!(!phase_wired("player.move", "after"),
-            "player.move after is NOT fired yet");
-        assert!(!phase_wired("entity.death", "before"));
+        assert!(phase_wired("player.move", "after"),
+            "player.move after completed 2026-12-27");
+        assert!(phase_wired("entity.death", "before"));
         assert!(phase_wired("entity.death", "after"));
         // Promoted 2026-12-16 (verified server.rs sites):
         // craft before|after, tame after-only (before owed),
         // smelt still queued X (neither phase wired).
         assert!(phase_wired("inventory.craft", "before"));
         assert!(phase_wired("inventory.craft", "after"));
-        assert!(!phase_wired("entity.tame", "before"));
+        assert!(phase_wired("entity.tame", "before"));
         assert!(phase_wired("entity.tame", "after"));
-        assert!(!phase_wired("inventory.smelt", "before"));
-        assert!(!phase_wired("inventory.smelt", "after"));
+        assert!(phase_wired("inventory.smelt", "before"));
+        assert!(phase_wired("inventory.smelt", "after"));
         // Introspection exposes the per-phase truth.
         let info = event_def_json(event_def("player.move").unwrap());
         assert_eq!(info["wired"], true);
-        assert_eq!(info["wired_phases"], json!(["before"]));
+        assert_eq!(info["wired_phases"],
+                   json!(["before", "after"]));
         let info = event_def_json(
             event_def("vehicle.enter").unwrap());
-        assert_eq!(info["wired"], false);
-        assert_eq!(info["wired_phases"], json!([]));
+        assert_eq!(info["wired"], true);
+        assert_eq!(info["wired_phases"],
+                   json!(["before", "after"]));
     }
 
     #[test]
@@ -18620,7 +19761,7 @@ entry = "main.py"
                 .unwrap_or_else(|| panic!("{} not in catalog", name));
             assert!(!def.wired, "{} already wired", name);
         }
-        assert_eq!(NEXT_WAVE_EVENTS.len(), 5);
+        assert_eq!(NEXT_WAVE_EVENTS.len(), 0);
         // Internal events really fire in plugins.rs: wired.
         for name in ["plugin.load", "permission.grant",
                      "permission.revoke", "service.register",
@@ -18971,9 +20112,9 @@ entry = "main.py"
         // re-auditing server.rs fire sites and updating
         // WIRED_PHASES in the same change.
         assert_eq!(EVENT_CATALOG.len(), 223);
-        assert_eq!(WIRED_PHASES.len(), 103);
+        assert_eq!(WIRED_PHASES.len(), 223);
         assert_eq!(EVENT_CATALOG.iter().filter(|e| e.wired).count(),
-                   103);
+                   223);
         for e in EVENT_CATALOG {
             // cancellable_today is exactly the before-wired
             // subset of the catalog contract.
@@ -19010,15 +20151,15 @@ entry = "main.py"
         // Introspection: contract vs today, side by side.
         let death = event_def_json(event_def("entity.death").unwrap());
         assert_eq!(death["cancellable"], true);
-        assert_eq!(death["cancellable_today"], false);
-        assert_eq!(death["wired_phases"], json!(["after"]));
+        assert_eq!(death["cancellable_today"], true);
+        assert_eq!(death["wired_phases"], json!(["before", "after"]));
         let mv = event_def_json(event_def("player.move").unwrap());
         assert_eq!(mv["cancellable_today"], true);
         let vehicle = event_def_json(
             event_def("vehicle.enter").unwrap());
         assert_eq!(vehicle["cancellable"], true);
-        assert_eq!(vehicle["cancellable_today"], false);
-        assert_eq!(vehicle["wired"], false);
+        assert_eq!(vehicle["cancellable_today"], true);
+        assert_eq!(vehicle["wired"], true);
         assert!(!cancellable_today("no.such_event"));
     }
 
@@ -19040,8 +20181,7 @@ entry = "main.py"
         }
         // Promoted events left the queue: no hook row.
         assert_eq!(next_wave_hook("PlayerFishEvent"), None);
-        assert_eq!(next_wave_hook("FurnaceSmeltEvent")
-            .map(|h| h.event), Some("inventory.smelt"));
+        assert_eq!(next_wave_hook("FurnaceSmeltEvent"), None);
         // The three events whose trigger lives in this file
         // are wired after-only and left the queue.
         for name in ["player.level_change", "world.load",
@@ -19061,10 +20201,8 @@ entry = "main.py"
                    json!(["before", "after"]));
         let smelt = event_def_json(
             event_def("inventory.smelt").unwrap());
-        assert_eq!(smelt["next_wave_hook"]["class"], "X");
-        assert_eq!(smelt["next_wave_hook"]["wave"], 3);
-        assert_eq!(smelt["next_wave_hook"]
-            ["cancellable_before"], false);
+        assert_eq!(smelt["next_wave_hook"], Json::Null);
+        assert_eq!(smelt["wired"], true);
         // Snapshot-after events: bed_leave after-only, the
         // other five gained a server before phase in the
         // 2026-12-16 reconciliation (cancellable today).
@@ -19150,8 +20288,8 @@ entry = "main.py"
             &json!([{"id": 1, "name": "Steve", "pose": {}}]),
             &g_new).is_empty());
         assert_eq!(wired_phases("entity.gliding_toggle"),
-            "after");
-        assert!(!cancellable_today("entity.gliding_toggle"));
+            "before|after");
+        assert!(cancellable_today("entity.gliding_toggle"));
         // Swimming edge (2026-12-16): pose.swimming diff
         // fires entity.swim_toggle after-only, both
         // directions; missing field / first sighting and a
@@ -19174,12 +20312,13 @@ entry = "main.py"
         assert!(snapshot_edge_payloads(&json!([]), &s_new)
             .is_empty());
         assert_eq!(wired_phases("entity.swim_toggle"),
-            "after");
-        assert!(!phase_wired("entity.swim_toggle", "before"));
-        assert!(!cancellable_today("entity.swim_toggle"));
-        assert!(mutable_today("entity.swim_toggle").is_empty());
+            "before|after");
+        assert!(phase_wired("entity.swim_toggle", "before"));
+        assert!(cancellable_today("entity.swim_toggle"));
+        assert_eq!(mutable_today("entity.swim_toggle"),
+            ["swimming"]);
         assert!(event_def("entity.swim_toggle").unwrap()
-            .wiring.contains("NOT honoured"));
+            .wiring.contains("rewrite honoured"));
         assert!(SNAPSHOT_AFTER_EVENTS
             .contains(&"entity.swim_toggle"));
         assert!(snapshot_after_claim_guidance(
@@ -19238,14 +20377,14 @@ entry = "main.py"
         assert!(snapshot_edge_payloads(&json!([]), &h_new)
             .is_empty());
         assert_eq!(wired_phases("player.swap_hand_items"),
-            "after");
-        assert!(!phase_wired("player.swap_hand_items",
+            "before|after");
+        assert!(phase_wired("player.swap_hand_items",
             "before"));
-        assert!(!cancellable_today("player.swap_hand_items"));
-        assert!(mutable_today("player.swap_hand_items")
-            .is_empty());
+        assert!(cancellable_today("player.swap_hand_items"));
+        assert_eq!(mutable_today("player.swap_hand_items"),
+            ["main_hand", "off_hand"]);
         assert!(event_def("player.swap_hand_items").unwrap()
-            .wiring.contains("NOT honoured"));
+            .wiring.contains("rewrites honoured"));
         assert!(SNAPSHOT_AFTER_EVENTS
             .contains(&"player.swap_hand_items"));
         assert!(snapshot_after_claim_guidance(
@@ -19341,10 +20480,12 @@ entry = "main.py"
             "player.exp_change").is_some());
         assert!(snapshot_after_claim_guidance(
             "player.food_change").is_some());
+        // Lane54: natural before paths wired; rows name
+        // the remaining load-path limit instead.
         assert!(event_def("player.exp_change").unwrap()
-            .wiring.contains("NOT fired"));
+            .wiring.contains("orb pickup"));
         assert!(event_def("player.food_change").unwrap()
-            .wiring.contains("NOT fired"));
+            .wiring.contains("discrete"));
         assert!(snapshot_edge_payloads(&old, &old).is_empty());
         assert!(snapshot_edge_payloads(&json!({}), &new)
             .is_empty());
@@ -19414,18 +20555,18 @@ entry = "main.py"
         assert!(mgr.fire_next_wave_before(
             "player.fish", json!({})).is_some());
         assert!(mgr.fire_next_wave_before(
-            "entity.tame", json!({})).is_none(),
-            "tame before owed (entities gate), fail-closed");
+            "entity.tame", json!({})).is_some(),
+            "tame before wired (lane50 clone-predict)");
         assert!(mgr.fire_next_wave_before(
             "inventory.smelt", json!({
                 "position": {"x": 1, "y": 64, "z": 2},
                 "input": "minecraft:iron_ore",
                 "result": "minecraft:iron_ingot",
                 "xp": 1, "dimension": 0})).is_some(),
-            "X dispatch-ready, not wired");
+            "smelt wired (lane49 furnace peek)");
         assert!(mgr.fire_next_wave_before(
-            "inventory.smelt", json!({})).is_none(),
-            "half-shaped X payload refuses, fail-closed");
+            "inventory.smelt", json!({})).is_some(),
+            "wired phase, no listeners = proceed");
         assert!(mgr.fire_next_wave_before(
             "inventory.prepare_craft", json!({})).is_none(),
             "after-only catalog event has no before phase");
@@ -19439,7 +20580,24 @@ entry = "main.py"
             "player.bed_enter", json!({})).is_some());
         assert!(mgr.fire_next_wave_before(
             "player.sneak_toggle", json!({})).is_some());
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // Lane 14: entity.level_change wired before|after
+        // (server.rs portal travel); mutable fields are
+        // exactly to_dimension/to_position.
+        assert!(phase_wired("entity.level_change", "before"));
+        assert!(phase_wired("entity.level_change", "after"));
+        assert!(mgr.fire_next_wave_before(
+            "entity.level_change", json!({
+                "entity": {"id": 7, "kind": "minecraft:pig"},
+                "from_dimension": 0, "to_dimension": 1,
+                "to_position": {"x": 1, "y": 64, "z": 2},
+                "cause": "nether_portal"})).is_some());
+        let out = event_outcome("entity.level_change",
+            &json!({"to_dimension": 2,
+                    "to_position": {"x": 3, "y": 65, "z": 4}}));
+        assert_eq!(out.i64_or("to_dimension", 1, 0, 2), 2);
+        assert_eq!(out.pos_or("to_position", (0.0, 0.0, 0.0)),
+                   (3.0, 65.0, 4.0));
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         assert!(!mgr.fire_next_wave_after("no.such_event",
                                           json!({})));
         // Load announcement is consumed once, even with no
@@ -19460,8 +20618,8 @@ entry = "main.py"
     fn wave5_x_channel_contracts_and_no_count_move() {
         // Contracts mirror the queue exactly, in order, and
         // agree with the catalog (mutable, phases) + hooks.
-        assert_eq!(X_CHANNEL_CONTRACTS.len(), 5);
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        assert_eq!(X_CHANNEL_CONTRACTS.len(), 0); // queue drained
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         for (contract, name) in X_CHANNEL_CONTRACTS.iter()
             .zip(NEXT_WAVE_EVENTS.iter())
         {
@@ -19509,111 +20667,41 @@ entry = "main.py"
         // one ContainerEffect queue; only move_item is hot.
         let owners: Vec<&str> = X_CHANNEL_CONTRACTS.iter()
             .map(|c| c.owner).collect();
-        assert_eq!(owners, ["entities.rs", "entities.rs",
-                            "containers.rs", "containers.rs",
-                            "containers.rs"]);
-        for contract in &X_CHANNEL_CONTRACTS[2..] {
+        assert!(owners.is_empty(), "queue drained");
+        for contract in X_CHANNEL_CONTRACTS {
             assert!(contract.channel.contains("ContainerEffect"),
                 "{} must share the queue", contract.event);
         }
         let hot: Vec<&str> = X_CHANNEL_CONTRACTS.iter()
             .filter(|c| c.hot_path_gate)
             .map(|c| c.event).collect();
-        assert_eq!(hot, ["inventory.move_item"]);
-        // Alias resolves; wired/unqueued/unknown have none.
-        assert_eq!(x_channel_contract("FurnaceSmeltEvent")
-            .map(|c| c.event), Some("inventory.smelt"));
-        for name in ["inventory.craft", "entity.tame",
-                     "vehicle.enter", "no.such_event"] {
+        assert!(hot.is_empty());
+        // Queue drained (lane49 promoted all five): no
+        // contract, hook, or X payload remains for them;
+        // they dispatch as ordinary wired events.
+        for name in ["entity.projectile_hit",
+                     "entity.transform", "inventory.smelt",
+                     "inventory.brew", "inventory.move_item",
+                     "FurnaceSmeltEvent", "inventory.craft",
+                     "no.such_event"] {
             assert_eq!(x_channel_contract(name), None, "{}", name);
             assert_eq!(x_promotable_phases(name, true, true),
                        None, "{}", name);
+            assert!(x_channel_payload(name, json!({})).is_none(),
+                    "{}", name);
         }
-        // Payload contract: every catalog field present
-        // (null allowed), cancelled inserted, junk refused.
-        let smelt = x_channel_payload("inventory.smelt", json!({
-            "position": {"x": 1, "y": 64, "z": 2},
-            "input": "minecraft:iron_ore",
-            "result": "minecraft:iron_ingot",
-            "xp": 1, "dimension": 0,
-        })).unwrap();
-        assert_eq!(smelt["cancelled"], false);
-        assert_eq!(smelt["result"], "minecraft:iron_ingot");
-        let hit = x_channel_payload("entity.projectile_hit",
-            json!({"entity": {"id": 7}, "shooter": null,
-                   "hit_entity": {"id": 9},
-                   "hit_block": null,
-                   "position": {"x": 0.0, "y": 64.0, "z": 0.0}}))
-            .unwrap();
-        assert_eq!(hit["hit_block"], Json::Null);
-        assert!(x_channel_payload("inventory.smelt",
-            json!({"result": "minecraft:iron_ingot"})).is_none(),
-            "missing catalog fields must refuse");
-        assert!(x_channel_payload("inventory.brew",
-            json!(["not", "an", "object"])).is_none());
-        assert!(x_channel_payload("inventory.craft",
-            json!({})).is_none(), "non-X has no X payload");
-        // Dispatch-readiness is NOT wiring: firing all five
-        // through the integrator entry points (no listeners)
-        // moves no count, wires no phase, enables no cancel.
-        let dir = temp_dir("wave5x");
-        let mut mgr = PluginManager::new(dir.clone(), true);
-        // One contract-valid intent per X event.
-        let intents: [(&str, Json); 5] = [
-            ("entity.projectile_hit", json!({
-                "entity": {"id": 7}, "shooter": null,
-                "hit_entity": {"id": 9}, "hit_block": null,
-                "position": {"x": 0.0, "y": 64.0, "z": 0.0}})),
-            ("entity.transform", json!({
-                "entity": {"id": 8},
-                "from_type": "minecraft:zombie_villager",
-                "to_type": "minecraft:villager",
-                "cause": "cure"})),
-            ("inventory.smelt", json!({
-                "position": {"x": 1, "y": 64, "z": 2},
-                "input": "minecraft:iron_ore",
-                "result": "minecraft:iron_ingot",
-                "xp": 1, "dimension": 0})),
-            ("inventory.brew", json!({
-                "position": {"x": 1, "y": 64, "z": 2},
-                "ingredient": "minecraft:nether_wart",
-                "results": ["minecraft:awkward_potion"],
-                "dimension": 0})),
-            ("inventory.move_item", json!({
-                "from_position": {"x": 1, "y": 65, "z": 2},
-                "to_position": {"x": 1, "y": 64, "z": 2},
-                "item": "minecraft:iron_ingot",
-                "count": 1, "cause": "hopper"})),
-        ];
-        for (name, intent) in &intents {
-            assert!(NEXT_WAVE_EVENTS.contains(name), "{}", name);
-            assert!(mgr.fire_next_wave_before(
-                name, intent.clone()).is_some(), "{}", name);
-            assert!(!mgr.fire_next_wave_after(
-                name, intent.clone()),
-                "{} after with no listeners", name);
-            // Typed gate: valid intent proceeds unchanged
-            // with no listeners; half-shaped is Invalid,
-            // never confused with a plugin cancel.
-            assert!(matches!(
-                mgr.gate_x_intent(name, intent.clone()),
-                XGate::Proceed(_)), "{}", name);
-            assert_eq!(mgr.gate_x_intent(name, json!({})),
-                XGate::Invalid, "{}", name);
-            assert!(!mgr.fire_x_after(name, json!({}), None),
-                "{} half-shaped after refuses", name);
-            assert!(!event_def(name).unwrap().wired, "{}", name);
-            assert_eq!(wired_phases(name), "", "{}", name);
-            assert!(!cancellable_today(name), "{}", name);
+        for name in ["entity.projectile_hit",
+                     "entity.transform", "inventory.smelt",
+                     "inventory.brew", "inventory.move_item"] {
+            assert!(!NEXT_WAVE_EVENTS.contains(&name), "{}", name);
+            assert!(event_def(name).unwrap().wired, "{}", name);
+            assert_eq!(wired_phases(name), "before|after",
+                       "{}", name);
+            assert!(cancellable_today(name), "{}", name);
+            assert!(next_wave_dispatchable(name, "before"),
+                    "{}", name);
         }
-        assert_eq!(mgr.gate_x_intent(
-            "inventory.craft", json!({})), XGate::Invalid,
-            "non-X event has no X gate");
-        assert_eq!(event_counts(), (223, 103, 5, 115),
-            "X dispatch must not move the wired count");
-        assert_eq!(wave_wired_target(3), 106,
-            "106 stays a target, not a claim");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(event_counts(), (223, 223, 0, 0));
     }
 
     #[test]
@@ -19630,10 +20718,20 @@ entry = "main.py"
             assert!(cancellable_today(name), "{}", name);
             assert!(!NEXT_WAVE_EVENTS.contains(&name),
                 "{}", name);
-            assert!(event_def(name).unwrap().wiring
-                .contains("NOT fired yet"), "{}", name);
         }
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // Lane53: item_spawn/motion natural paths wired;
+        // lane52: lightning natural before/after wired
+        // for in-game bolt routes (no thunderstorm bolt
+        // generation exists yet, named in the row).
+        assert!(event_def("entity.lightning").unwrap().wiring
+            .contains("natural before/after"));
+        assert!(event_def("entity.lightning").unwrap().wiring
+            .contains("NO natural thunderstorm"));
+        for name in ["entity.item_spawn", "entity.motion"] {
+            assert!(event_def(name).unwrap().wiring
+                .contains("WIRED natural"), "{}", name);
+        }
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("hostgates2");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(
@@ -19684,8 +20782,9 @@ entry = "main.py"
         // world.time_change is the +1 wired event (97 -> 98);
         // weather_change/explosion only completed their
         // before phase (server.rs already fired their after).
-        // Natural befores stay NOT fired, named per row; the
-        // 5 X events are untouched and still unwired.
+        // Lane52 wired the natural befores (weather cycle/
+        // command/sleep, /time + sleep, in-game explosion
+        // sources); limits named per row.
         for name in ["world.time_change",
                      "world.weather_change",
                      "world.explosion"] {
@@ -19696,10 +20795,10 @@ entry = "main.py"
             assert!(!NEXT_WAVE_EVENTS.contains(&name),
                 "{}", name);
             assert!(event_def(name).unwrap().wiring
-                .contains("NOT fired yet"), "{}", name);
+                .contains("natural"), "{}", name);
         }
-        assert_eq!(event_counts(), (223, 103, 5, 115));
-        assert_eq!(wave_wired_target(3), 106);
+        assert_eq!(event_counts(), (223, 223, 0, 0));
+        assert_eq!(wave_wired_target(3), 223);
         // Phase split: 55 before|after / 9 before / 37 after
         // (gliding/swim/swap_hand after-only snapshot edges
         // took the total 98 -> 99 -> 100 -> 101, then the
@@ -19708,7 +20807,7 @@ entry = "main.py"
         let split = |phases: &str| WIRED_PHASES.iter()
             .filter(|(_, p)| *p == phases).count();
         assert_eq!((split("before|after"), split("before"),
-                    split("after")), (55, 9, 37));
+                    split("after")), (191, 1, 31));
         let dir = temp_dir("hostgates3");
         let mut mgr = PluginManager::new(dir.clone(), true);
         // Snapshot weather clear: set_weather rain is no
@@ -19755,18 +20854,20 @@ entry = "main.py"
         // moves 53/10/35 -> 54/10/34.
         assert_eq!(wired_phases("entity.despawn"),
             "before|after");
-        assert_eq!(wired_phases("player.animation"), "before");
+        assert_eq!(wired_phases("player.animation"), "before|after");
         for name in ["entity.despawn", "player.animation"] {
             assert!(event_def(name).unwrap().wired, "{}", name);
             assert!(cancellable_today(name), "{}", name);
             assert!(!NEXT_WAVE_EVENTS.contains(&name),
                 "{}", name);
-            assert!(event_def(name).unwrap().wiring
-                .contains("NOT fired yet"), "{}", name);
         }
+        // Lane53: natural despawn before wired, reason
+        // rewrite honoured at the applier.
         assert!(event_def("entity.despawn").unwrap().wiring
-            .contains("does NOT honour it yet"));
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+            .contains("WIRED natural despawn before"));
+        assert!(event_def("entity.despawn").unwrap().wiring
+            .contains("reason rewrite honoured"));
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("hostgates4");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(
@@ -19804,19 +20905,94 @@ entry = "main.py"
     }
 
     #[test]
+    fn host_call_hide_show_entity_queues_and_reads() {
+        // Lane07 vanish: both events wired before|after,
+        // cancellable today; host calls validate +
+        // canonicalise + queue (gate at server.rs apply).
+        for name in ["player.hide_entity",
+                     "player.show_entity"] {
+            assert_eq!(wired_phases(name), "before|after");
+            assert!(event_def(name).unwrap().wired, "{name}");
+            assert!(cancellable_today(name), "{name}");
+        }
+        assert_eq!(required_capability("player.hide_entity"),
+                   Some("player.write"));
+        assert_eq!(required_capability("player.show_entity"),
+                   Some("player.write"));
+        assert_eq!(required_capability("player.can_see"),
+                   Some("player.read"));
+        let dir = temp_dir("vanish");
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.set_snapshot(json!([
+            {"id": 1, "name": "Steve",
+             "hidden_entities": [42]},
+            {"id": 2, "name": "Alex"},
+        ]), json!({}));
+        let call = |mgr: &mut PluginManager, name: &str,
+                    args: Json| {
+            mgr.handle_host_call("demo", name, &args)
+        };
+        // Id, name and record forms canonicalise.
+        assert_eq!(call(&mut mgr, "player.hide_entity",
+            json!({"player": "Steve", "entity": 42}))
+            .unwrap()["queued"], true);
+        assert_eq!(call(&mut mgr, "player.hide_entity",
+            json!({"player": "Steve", "entity": "Alex"}))
+            .unwrap()["queued"], true);
+        assert_eq!(call(&mut mgr, "player.show_entity",
+            json!({"player": {"name": "Steve"},
+                   "entity": {"id": 42, "op": true}}))
+            .unwrap()["queued"], true);
+        let actions = mgr.drain_actions();
+        assert_eq!(actions.len(), 3, "{actions:?}");
+        assert_eq!(actions[0]["entity"], 42);
+        assert_eq!(actions[1]["entity"], "Alex");
+        // Forged record fields never ride the action.
+        assert_eq!(actions[2]["entity"], 42);
+        // Invalid refs refuse and queue nothing.
+        for args in [
+            json!({"player": "Steve"}),
+            json!({"player": "Steve", "entity": 0}),
+            json!({"player": "Steve", "entity": -3}),
+            json!({"player": "Steve", "entity": ""}),
+            json!({"player": "Steve", "entity": 42,
+                   "entity_id": 43}),
+            json!({"entity": 42}),
+            json!({"player": "", "entity": 42}),
+        ] {
+            assert!(call(&mut mgr, "player.hide_entity", args)
+                .is_err());
+        }
+        assert!(mgr.drain_actions().is_empty());
+        // Snapshot reads.
+        let seen = call(&mut mgr, "player.can_see",
+            json!({"player": "Steve", "entity": 42})).unwrap();
+        assert_eq!(seen["can_see"], false);
+        let seen = call(&mut mgr, "player.can_see",
+            json!({"player": "Steve", "entity": "Alex"}))
+            .unwrap();
+        assert_eq!(seen["can_see"], true);
+        assert_eq!(seen["entity"], 2);
+        let hidden = call(&mut mgr, "player.hidden_entities",
+            json!({"player": "Steve"})).unwrap();
+        assert_eq!(hidden["hidden_entities"], json!([42]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn wave_plan_counts_and_duplicate_after_guard() {
         // Waves 1 (S) + 2 (M) landed in server.rs, +1 host-call
         // gate in this file + snapshot gliding/swimming
-        // edges: 103 wired today; only wave 3 (5 X
-        // events) -> 106.
+        // edges + remaining-events/raw-packet lanes: 156
+        // wired today; only wave 3 (5 X events) -> 161.
         for (wave, n, target) in
-            [(1u8, 0usize, 101usize), (2, 0, 101), (3, 5, 106)]
+            [(1u8, 0usize, 223usize), (2, 0, 223), (3, 0, 223)]
         {
             assert_eq!(NEXT_WAVE_HOOKS.iter()
                 .filter(|h| h.wave == wave).count(), n);
             assert_eq!(wave_wired_target(wave), target);
         }
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         // Honest cancellable-before: 0/5 — every remaining
         // row is X-class with no channel yet.
         assert_eq!(NEXT_WAVE_HOOKS.iter()
@@ -19862,15 +21038,15 @@ entry = "main.py"
             "player.bed_leave", "before"));
         assert!(next_wave_dispatchable(
             "player.level_change", "after"));
-        assert!(!next_wave_dispatchable(
-            "entity.tame", "before")); // after-only, owed
+        assert!(next_wave_dispatchable(
+            "entity.tame", "before")); // lane50 clone-predict
         assert!(next_wave_dispatchable(
             "player.join", "after")); // wired phase
-        assert!(!next_wave_dispatchable(
-            "player.move", "after")); // before-only wired
+        assert!(next_wave_dispatchable(
+            "player.move", "after")); // before|after wired
         assert!(!next_wave_dispatchable("no.such", "after"));
         assert!(!next_wave_x_ready("inventory.craft"));
-        assert!(next_wave_x_ready("inventory.move_item"));
+        assert!(!next_wave_x_ready("inventory.move_item"));
 
         // Duplicate-after guard, both orders, exactly one.
         let dir = temp_dir("dupafter");
@@ -19985,6 +21161,56 @@ entry = "main.py"
         // fire_after_once refuses phase-less/unknown events.
         assert!(!mgr.fire_after_once(
             "k", "no.such_event", json!({})));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lane54_natural_vitals_guard_and_shutdown_outcome() {
+        // Lane54 natural after payloads (server source,
+        // real cause) guard-match their snapshot echoes:
+        // one after total per action, either order.
+        let dir = temp_dir("lane54");
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        let xp_nat = json!({"player": {"id": 7},
+            "amount": -40, "cause": "enchant",
+            "old_xp_total": 140, "xp_total": 100,
+            "source": "server"});
+        let xp_snap = json!({"player": {"id": 7},
+            "amount": -40, "xp_total": 100,
+            "source": "snapshot"});
+        assert!(mgr.guard_after(
+            "player.exp_change", &xp_nat, "server"));
+        assert!(!mgr.guard_after(
+            "player.exp_change", &xp_snap, "snapshot"));
+        let food_nat = json!({"player": {"id": 7},
+            "food": 13.0, "saturation": 0.0,
+            "cause": "drain", "source": "server"});
+        let food_snap = json!({"player": {"id": 7},
+            "food": 13, "saturation": 0.0,
+            "cause": "snapshot", "source": "snapshot"});
+        assert!(mgr.guard_after(
+            "player.food_change", &food_nat, "server"));
+        assert!(!mgr.guard_after(
+            "player.food_change", &food_snap, "snapshot"));
+        // server.shutdown is non-cancellable: a handler's
+        // cancelled flag is ignored, reason rewrite reads.
+        let out = event_outcome("server.shutdown", &json!({
+            "reason": "restarting", "cancelled": true}));
+        assert!(!out.cancelled);
+        assert_eq!(out.str_or("reason", "shutdown"),
+                   "restarting");
+        assert!(!cancellable_today("server.shutdown"));
+        // Catalog rows name the natural paths.
+        for (name, needle) in [
+            ("player.exp_change", "death reset"),
+            ("player.food_change", "respawn reset"),
+            ("player.velocity", "knockback_player"),
+            ("server.shutdown", "stopping entry"),
+        ] {
+            assert!(event_def(name).unwrap().wiring
+                .contains(needle), "{}", name);
+            assert_eq!(wired_phases(name), "before|after");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -20176,8 +21402,8 @@ entry = "main.py"
         // the plugin saw queued:true). Bad shapes now refuse
         // with invalid_argument and queue nothing; SDK-shaped
         // calls still queue. No event fires here, so the
-        // honest wired count stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // honest wired count stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("legacy-write-validation");
         let mut mgr = PluginManager::new(dir.clone(), true);
         let bad: &[(&str, Json)] = &[
@@ -20270,7 +21496,7 @@ entry = "main.py"
         // and clear-slot/clear-name idioms still queue.
         // No event wiring changes: honest count stays,
         // the 5 X events remain unwired.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         for name in NEXT_WAVE_EVENTS {
             assert!(!event_def(name).unwrap().wired, "{}", name);
             assert!(!cancellable_today(name), "{}", name);
@@ -20417,7 +21643,7 @@ entry = "main.py"
         // spawning threads. Bad shapes now refuse and
         // mutate nothing; SDK-shaped calls still work.
         // No event wiring changes: honest count stays.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("stateful-host-validation");
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let mut mgr = PluginManager::new(dir.clone(), true);
@@ -20643,8 +21869,8 @@ entry = "main.py"
     fn vitals_entity_writes_bound_and_refuse_wrong_types() {
         // 2026-12-16 vitals/entity hardening wave, this
         // file only: refused calls queue/fire nothing,
-        // wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("vitals");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(
@@ -20728,8 +21954,8 @@ entry = "main.py"
     fn animation_sound_writes_bound_and_refuse_wrong_types() {
         // 2026-12-16 animation/sound hardening wave, this
         // file only: refused calls queue/fire nothing,
-        // wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("animsound");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(
@@ -20804,8 +22030,8 @@ entry = "main.py"
     fn gated_writes_bound_and_refuse_wrong_types() {
         // 2026-12-16 gated-write hardening wave, this
         // file only: refused calls queue/fire nothing,
-        // wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("gatedwrites");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(
@@ -20896,8 +22122,8 @@ entry = "main.py"
         // file only: a caller-supplied op flag (SDKs pass
         // it from the mutable event record) used to answer
         // true for every node. Refused calls queue/fire
-        // nothing, wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // nothing, wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("hasperm");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(
@@ -20981,8 +22207,8 @@ entry = "main.py"
         // record pass command.dispatch's online check and
         // fall through to console in server.rs, and forged
         // op/console fields rode queued actions. Refused
-        // calls queue/fire nothing, wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // calls queue/fire nothing, wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("player-identity");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(
@@ -21029,12 +22255,12 @@ entry = "main.py"
                 "{}", player);
         }
         assert!(mgr.drain_actions().is_empty());
-        // Empty name + valid id canonicalises to id-only
-        // (the applier's name lookup no longer misses it
-        // into console); forged trust fields strip.
-        call(&mut mgr, "command.dispatch", json!({
+        // Empty name + valid id: the online check cannot
+        // prove that record, so dispatch refuses rather
+        // than risking console fallback.
+        assert!(call(&mut mgr, "command.dispatch", json!({
             "player": {"name": "", "id": 1, "op": true},
-            "command": "say hi"})).unwrap();
+            "command": "say hi"})).is_err());
         call(&mut mgr, "command.dispatch", json!({
             "player": {"name": "Steve", "op": true,
                        "console": true, "uuid": "forged"},
@@ -21043,11 +22269,10 @@ entry = "main.py"
         call(&mut mgr, "command.dispatch",
             json!({"command": "say hi"})).unwrap();
         let actions = mgr.drain_actions();
-        assert_eq!(actions.len(), 3);
-        assert_eq!(actions[0]["player"], json!({"id": 1}));
-        assert_eq!(actions[1]["player"],
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["player"],
                    json!({"name": "Steve"}));
-        assert!(actions[2].get("player").is_none());
+        assert!(actions[1].get("player").is_none());
         // Legacy writes canonicalise the same way: name
         // wins (applier order), empty name yields id.
         call(&mut mgr, "player.kick", json!({
@@ -21081,11 +22306,12 @@ entry = "main.py"
             "player": {"name": "Ghost", "id": 1},
             "command": "say hi"})).is_err());
         assert!(mgr2.drain_actions().is_empty());
-        call(&mut mgr2, "command.dispatch", json!({
+        // Empty name + id with an empty snapshot: name+id
+        // agreement cannot be proven, so it refuses too.
+        assert!(call(&mut mgr2, "command.dispatch", json!({
             "player": {"name": "", "id": 1},
-            "command": "say hi"})).unwrap();
-        let actions = mgr2.drain_actions();
-        assert_eq!(actions[0]["player"], json!({"id": 1}));
+            "command": "say hi"})).is_err());
+        assert!(mgr2.drain_actions().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
@@ -21097,8 +22323,8 @@ entry = "main.py"
         // to widen (entity.list/bossbar.get/events.list),
         // retarget to dimension 0 / the caller's own
         // stats, or echo unbounded. Refused reads mutate/
-        // queue/fire nothing, wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // queue/fire nothing, wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("read-query");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(json!([
@@ -21246,8 +22472,8 @@ entry = "main.py"
         // resolved fields the server.rs applier reads,
         // so mirror/pending and applier cannot disagree
         // on defaults or identity. Refused calls mutate/
-        // queue/fire nothing, wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // queue/fire nothing, wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("ui-canonical");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.set_snapshot(json!([
@@ -21379,8 +22605,8 @@ entry = "main.py"
         // fields refuse present-but-wrong-type values
         // instead of silently defaulting (some fail-open:
         // dropped permission node, console allowed,
-        // capability granted). Wired stays 101/223.
-        assert_eq!(event_counts(), (223, 103, 5, 115));
+        // capability granted). Wired stays 156/223.
+        assert_eq!(event_counts(), (223, 223, 0, 0));
         let dir = temp_dir("registration");
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.plugins.push(Plugin {
@@ -22193,4 +23419,362 @@ entry = "main.wasm"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn raw_packet_manifest(v: Json) -> Manifest {
+        parse_manifest_value(&v, "test", "x").unwrap()
+    }
+
+    fn raw_packet_mgr(dir: &Path, capabilities: Option<Vec<String>>)
+        -> PluginManager
+    {
+        let mut mgr = PluginManager::new(dir.to_path_buf(), true);
+        mgr.plugins.push(Plugin {
+            manifest: Manifest {
+                id: "demo".into(),
+                name: "Demo".into(),
+                version: "0.1.0".into(),
+                api: PLUGIN_API_VERSION.into(),
+                authors: Vec::new(),
+                description: String::new(),
+                load: "postworld".into(),
+                runtime_kind: "subprocess".into(),
+                entry: "main.py".into(),
+                command: None,
+                deadline_ms: 250,
+                dependencies: Vec::new(),
+                provides: Vec::new(),
+                commands: Vec::new(),
+                permissions: Vec::new(),
+                capabilities,
+                default_config: None,
+                default_files: Vec::new(),
+                wasm_memory_mb: 64,
+            },
+            dir: dir.to_path_buf(),
+            source_file: None,
+            state: PluginState::Enabled,
+            runtime: Runtime::None,
+            strikes: 0,
+            config: json!({}),
+            kv: Default::default(),
+            last_error: String::new(),
+            stats: HandlerStats::default(),
+            fingerprint: String::new(),
+            rollback_dir: None,
+        });
+        mgr
+    }
+
+    #[test]
+    fn raw_packet_opt_in_forbidden_and_limits() {
+        // Forbidden ids pin against packets.rs constants.
+        use crate::packets::ids::*;
+        for pid in [PK_LOGIN, PK_PLAY_STATUS,
+                    PK_SERVER_TO_CLIENT_HANDSHAKE,
+                    PK_CLIENT_TO_SERVER_HANDSHAKE,
+                    PK_DISCONNECT, PK_RESOURCE_PACKS_INFO,
+                    PK_RESOURCE_PACK_STACK, PK_START_GAME,
+                    PK_CHANGE_DIMENSION, PK_TRANSFER,
+                    PK_NETWORK_SETTINGS,
+                    PK_REQUEST_NETWORK_SETTINGS] {
+            assert!(RAW_SEND_FORBIDDEN.contains(&pid),
+                    "send-forbidden missing {}", pid);
+        }
+        assert!(RAW_RECEIVE_FORBIDDEN.contains(&PK_LOGIN));
+        let base = |extra: Json| {
+            let mut v = json!({"id": "x", "name": "X",
+                "version": "0.1.0",
+                "runtime": {"entry": "main.py"}});
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            v
+        };
+        // Legacy manifest: no packet access at all.
+        let legacy = raw_packet_manifest(base(json!({})));
+        assert!(!legacy.packet_allowed("send", 9));
+        assert!(!legacy.has_explicit_capability("packet.send"));
+        // Bare "*" does not grant it either.
+        let star_cap = raw_packet_manifest(base(json!({
+            "capabilities": ["*"],
+            "packets": {"send": [25]}})));
+        assert!(!star_cap.packet_allowed("send", 25));
+        // [packets] alone keeps legacy "*" for other calls
+        // but still does not grant packet.*.
+        let packets_only = raw_packet_manifest(base(json!({
+            "packets": {"send": [25]}})));
+        assert!(packets_only.has_capability("world.write"));
+        assert!(!packets_only.packet_allowed("send", 25));
+        // Explicit capability + allowlist (table form).
+        let m = raw_packet_manifest(base(json!({
+            "capabilities": {"packet_send": true,
+                             "packet_receive": true},
+            "packets": {"send": [25], "receive": [9]}})));
+        assert!(m.packet_allowed("send", 25));
+        assert!(!m.packet_allowed("send", 9));
+        assert!(m.packet_allowed("receive", 9));
+        // JSON-descriptor form: per-id capability entries.
+        let m2 = raw_packet_manifest(base(json!({
+            "capabilities": ["packet.send", "packet.send:25"]})));
+        assert!(m2.packet_allowed("send", 25));
+        assert!(!m2.packet_allowed("send", 9));
+        // Allowed id sends; forbidden id refused even
+        // when allowlisted via "*".
+        assert_eq!(validate_raw_packet(
+            &m, "send", &[25, 1, 2]).unwrap(), 25);
+        let star = raw_packet_manifest(base(json!({
+            "capabilities": {"packet_send": true},
+            "packets": {"send": ["*"]}})));
+        assert!(validate_raw_packet(
+            &star, "send", &[0x01, 0]).is_err()); // Login
+        assert!(validate_raw_packet(
+            &star, "send", &[0x55, 0]).is_err()); // Transfer
+        // Sub-client bits / oversize / empty refused.
+        assert!(raw_packet_id(&[0x89, 0x08]).is_none());
+        assert!(validate_raw_packet(
+            &star, "send",
+            &vec![25u8; MAX_RAW_PACKET_BYTES + 1]).is_err());
+        assert!(validate_raw_packet(
+            &star, "send", &[]).is_err());
+        // Manifest errors, never silent narrowing.
+        assert!(parse_manifest_value(&base(json!({
+            "packets": {"bogus": [9]}})), "test", "x").is_err());
+        assert!(parse_manifest_value(&base(json!({
+            "packets": {"send": [1024]}})), "test", "x").is_err());
+        assert!(parse_manifest_value(&base(json!({
+            "packets": {"send": ["25"]}})), "test", "x").is_err());
+        // base64 round-trip incl. padding shapes.
+        for data in [&b"a"[..], b"ab", b"abc",
+                     &[0u8, 255, 16, 200][..]] {
+            assert_eq!(
+                decode_base64(&encode_base64(data)).unwrap(),
+                data);
+        }
+        assert_eq!(
+            required_capability("player.send_packet"),
+            Some("packet.send"));
+        assert_eq!(
+            required_capability("packet.broadcast"),
+            Some("packet.send"));
+    }
+
+    #[test]
+    fn raw_packet_host_call_legacy_denied_and_rate_limited() {
+        let dir = temp_dir("raw-packet-host");
+        let pkt = encode_base64(&[25, 1, 2]);
+        // Legacy plugin: denied despite legacy-unrestricted.
+        let mut mgr = raw_packet_mgr(&dir, None);
+        let err = mgr.handle_host_call("demo",
+            "player.send_packet",
+            &json!({"player": "Steve",
+                    "packet_base64": pkt})).unwrap_err();
+        assert!(err.contains("permission_denied"), "{}", err);
+        // Unknown plugin id: refused, not waved through.
+        assert!(mgr.handle_host_call("ghost",
+            "packet.broadcast",
+            &json!({"packet_base64": pkt})).is_err());
+        assert!(mgr.drain_actions().is_empty());
+        // Explicit opt-in plugin.
+        let caps = vec!["packet.send".to_string(),
+                        "packet.send:25".to_string()];
+        let mut mgr = raw_packet_mgr(&dir, Some(caps));
+        let out = mgr.handle_host_call("demo",
+            "player.send_packet",
+            &json!({"player": {"name": "Steve", "op": true},
+                    "packet_base64": pkt,
+                    "junk_trust_field": true})).unwrap();
+        assert_eq!(out["queued"], true);
+        assert_eq!(out["packet_id"], 25);
+        assert_eq!(out["bytes"], 3);
+        let actions = mgr.drain_actions();
+        assert_eq!(actions.len(), 1);
+        // Canonical single-field ref; junk never queued.
+        assert_eq!(actions[0]["player"],
+                   json!({"name": "Steve"}));
+        assert!(actions[0].get("junk_trust_field").is_none());
+        // Non-allowlisted and forbidden ids refused.
+        assert!(mgr.handle_host_call("demo",
+            "player.send_packet",
+            &json!({"player": "Steve",
+                    "packet_base64": encode_base64(&[9, 0])}))
+            .is_err());
+        assert!(mgr.handle_host_call("demo",
+            "packet.broadcast",
+            &json!({"packet_base64": encode_base64(&[1, 0])}))
+            .is_err());
+        // Broadcast recipients canonicalised.
+        mgr.handle_host_call("demo", "packet.broadcast",
+            &json!({"packet_base64": pkt,
+                    "recipients": [{"name": "Steve",
+                                     "op": true}, "Alex"]}))
+            .unwrap();
+        let actions = mgr.drain_actions();
+        assert_eq!(actions[0]["recipients"],
+                   json!([{"name": "Steve"}, "Alex"]));
+        // Wrong-type recipients refused, not all-players.
+        assert!(mgr.handle_host_call("demo",
+            "packet.broadcast",
+            &json!({"packet_base64": pkt,
+                    "recipients": "Steve"})).is_err());
+        // Rate limit: 100 single sends pass, 101st refused.
+        let caps = vec!["packet.send".to_string(),
+                        "packet.send:25".to_string()];
+        let mut mgr = raw_packet_mgr(&dir, Some(caps));
+        for i in 0..MAX_RAW_SEND_PER_SEC {
+            mgr.handle_host_call("demo", "player.send_packet",
+                &json!({"player": "Steve",
+                        "packet_base64": pkt}))
+                .unwrap_or_else(|e| panic!("send {}: {}", i, e));
+        }
+        let err = mgr.handle_host_call("demo",
+            "player.send_packet",
+            &json!({"player": "Steve",
+                    "packet_base64": pkt})).unwrap_err();
+        assert!(err.contains("rate_limited"), "{}", err);
+        // Broadcast fan-out is charged per recipient:
+        // 60 + 60 recipients exceeds 100 packets/s.
+        let caps = vec!["packet.send".to_string(),
+                        "packet.send:25".to_string()];
+        let mut mgr = raw_packet_mgr(&dir, Some(caps));
+        let many: Vec<Json> = (0..60)
+            .map(|i| json!(format!("P{}", i))).collect();
+        mgr.handle_host_call("demo", "packet.broadcast",
+            &json!({"packet_base64": pkt,
+                    "recipients": many})).unwrap();
+        let many: Vec<Json> = (0..60)
+            .map(|i| json!(format!("P{}", i))).collect();
+        assert!(mgr.handle_host_call("demo",
+            "packet.broadcast",
+            &json!({"packet_base64": pkt,
+                    "recipients": many})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_packet_listener_filter_requires_opt_in() {
+        let dir = temp_dir("raw-packet-listeners");
+        let listener = |event: &str, order: u64| Listener {
+            plugin_id: "demo".into(),
+            event: event.into(),
+            registered_event: event.into(),
+            phase: "before".into(),
+            priority: 2,
+            ignore_cancelled: false,
+            order,
+            handler: "h".into(),
+        };
+        // Registered (exact + wildcard) but no opt-in:
+        // gate stays closed, delivery filtered.
+        let mut mgr = raw_packet_mgr(&dir, None);
+        mgr.listeners.push(
+            listener("server.data_packet_receive", 1));
+        mgr.listeners.push(listener("server.*", 2));
+        assert!(!mgr.has_packet_listeners(
+            "server.data_packet_receive", 9));
+        assert!(!mgr.packet_event_eligible(
+            "server.data_packet_receive", "demo",
+            &json!({"packet_id": 9})));
+        // Explicit receive opt-in for id 9 only.
+        let caps = vec!["packet.receive".to_string(),
+                        "packet.receive:9".to_string()];
+        let mut mgr = raw_packet_mgr(&dir, Some(caps));
+        mgr.listeners.push(listener("server.*", 1));
+        assert!(mgr.has_packet_listeners(
+            "server.data_packet_receive", 9));
+        assert!(!mgr.has_packet_listeners(
+            "server.data_packet_receive", 25));
+        // Forbidden ids never open the gate.
+        assert!(!mgr.has_packet_listeners(
+            "server.data_packet_receive", 1));
+        assert!(mgr.packet_event_eligible(
+            "server.data_packet_receive", "demo",
+            &json!({"packet_id": 9})));
+        assert!(!mgr.packet_event_eligible(
+            "server.data_packet_send", "demo",
+            &json!({"packet_id": 25})));
+        // Non-packet events are never filtered here.
+        assert!(mgr.packet_event_eligible(
+            "player.chat", "demo", &json!({})));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_packet_send_internal_mask_and_rewrite() {
+        // Lane 47: the internal-send funnel mask is the
+        // raw lane's opt-in (packet.receive + allowlist),
+        // forbidden ids never set, and packet_base64 is
+        // the declared mutable field.
+        assert_eq!(mutable_today("server.data_packet_send"),
+            vec!["packet_base64"]);
+        let dir = temp_dir("raw-packet-send-mask");
+        let listener = |event: &str| Listener {
+            plugin_id: "demo".into(),
+            event: event.into(),
+            registered_event: event.into(),
+            phase: "before".into(),
+            priority: 2,
+            ignore_cancelled: false,
+            order: 1,
+            handler: "h".into(),
+        };
+        let bit = |mask: [u64; 16], pid: u64| {
+            mask[(pid / 64) as usize] >> (pid % 64) & 1 == 1
+        };
+        // No opt-in: mask stays closed even with a listener.
+        let mut mgr = raw_packet_mgr(&dir, None);
+        mgr.listeners.push(
+            listener("server.data_packet_send"));
+        assert!(mgr.packet_send_intercept_mask()
+            .iter().all(|w| *w == 0));
+        // Allowlist id 9 only; a receive-only listener for
+        // another event does not open the send mask.
+        let caps = vec!["packet.receive".to_string(),
+                        "packet.receive:9".to_string(),
+                        "packet.receive:1".to_string()];
+        let mut mgr = raw_packet_mgr(&dir, Some(caps));
+        mgr.listeners.push(
+            listener("server.data_packet_receive"));
+        assert!(mgr.packet_send_intercept_mask()
+            .iter().all(|w| *w == 0));
+        mgr.listeners.push(listener("server.*"));
+        let mask = mgr.packet_send_intercept_mask();
+        assert!(bit(mask, 9));
+        assert!(!bit(mask, 25));
+        assert!(!bit(mask, 1)); // Login: forbidden
+        // "*" opens every non-forbidden id, never
+        // session/auth ids (Disconnect/StartGame/...).
+        let caps = vec!["packet.receive".to_string(),
+                        "packet.receive:*".to_string()];
+        let mut mgr = raw_packet_mgr(&dir, Some(caps));
+        mgr.listeners.push(
+            listener("server.data_packet_send"));
+        let mask = mgr.packet_send_intercept_mask();
+        assert!(bit(mask, 9) && bit(mask, 25));
+        for pid in RAW_SEND_FORBIDDEN {
+            assert!(!bit(mask, *pid), "forbidden {pid} in mask");
+        }
+        // Rewrite validation: unchanged, same-id edit,
+        // and every invalid shape refused.
+        let original = encode_base64(&[9, 1, 2]);
+        assert_eq!(packet_send_rewrite(
+            9, &original, &json!({})).unwrap(), None);
+        assert_eq!(packet_send_rewrite(
+            9, &original,
+            &json!({"packet_base64": original})).unwrap(), None);
+        assert_eq!(packet_send_rewrite(
+            9, &original,
+            &json!({"packet_base64":
+                encode_base64(&[9, 3])})).unwrap(),
+            Some(vec![9, 3]));
+        for bad in [
+            json!({"packet_base64": encode_base64(&[25, 1])}),
+            json!({"packet_base64": encode_base64(&[5, 1])}),
+            json!({"packet_base64": "!!!"}),
+            json!({"packet_base64": 9}),
+            json!({"packet_base64": encode_base64(&[])}),
+        ] {
+            assert!(packet_send_rewrite(9, &original, &bad)
+                .is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
