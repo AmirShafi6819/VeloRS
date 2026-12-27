@@ -61987,6 +61987,13 @@ impl Game {
                     id, event: 27, data: 0,
                 });
             }
+            EntityEvent::FishingHookCue { trigger, runtime, pos, dim } => {
+                // BUGFIX #10: fish-approaching-bobber state
+                // (bubble/tease/bite, ActorEvent 11/14/13) --
+                // entities forwards the edge here since it
+                // cannot reach send_cues directly.
+                self.send_cues(trigger, runtime, pos, dim, None);
+            }
             EntityEvent::SlimeSplit {
                 id,
                 kind,

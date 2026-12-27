@@ -2154,6 +2154,14 @@ pub enum EntityEvent {
     /// it to until the server assigns one, so this dedicated
     /// variant spawns + emits together.
     SilverfishBlockExit { position: DVec3, dimension: i32 },
+    /// BUGFIX #10: forward a fishing-hook bubble/tease/bite
+    /// approach-state cue (ActorEvent 11/14/13) to server
+    /// `send_cues`; entities cannot reach `send_cues`
+    /// directly, and the hook runtime is never in
+    /// `seen_mobs` so a raw ActorEvent push would reach
+    /// nobody.
+    FishingHookCue { trigger: crate::animations::CueTrigger,
+                      runtime: i64, pos: (f32, f32, f32), dim: i32 },
     SpawnItem { name: String, count: i32, position: DVec3, velocity: DVec3,
                 pickup_delay: i32, dimension: i32 },
     /// Lane29 `entity.drop_item`: a mob-origin drop with its
@@ -21290,6 +21298,30 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
             e.catch_tick = Some(ctx.tick + crate::inventory::gameplay::fishing_bite_delay_ticks(roll, e.fishing_lure));
         }
         drag = 0.92;
+        // BUGFIX #10: fish-approaching-bobber state was never
+        // sent (bubble/tease/bite, ActorEvent 11/14/13) --
+        // forward each phase's per-tick edge to server
+        // send_cues via the new FishingHookCue variant.
+        let prev_tick = ctx.tick.saturating_sub(1);
+        let hook_pos = (pos[0] as f32, pos[1] as f32, pos[2] as f32);
+        for call in [
+            crate::animations::emit::fishing_bubble_edge(
+                prev_tick, ctx.tick, e.catch_tick, in_water,
+                e.runtime_id, hook_pos, e.dimension),
+            crate::animations::emit::fishing_tease_edge(
+                prev_tick, ctx.tick, e.catch_tick, in_water,
+                e.runtime_id, hook_pos, e.dimension),
+            crate::animations::emit::fishing_bite_edge(
+                prev_tick, ctx.tick, e.catch_tick, in_water,
+                e.runtime_id, hook_pos, e.dimension),
+        ] {
+            if let Some(call) = call {
+                let (trigger, runtime, p, dim, _addr) = call.args();
+                events.push(EntityEvent::FishingHookCue {
+                    trigger, runtime, pos: p, dim,
+                });
+            }
+        }
     }
     if e.kind == "minecraft:shulker_bullet" {
         if let Some(tp) = e.homing_target {
