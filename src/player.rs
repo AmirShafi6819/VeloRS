@@ -554,6 +554,13 @@ pub struct Player {
     pub spawnpoint_dimension: i32,
     /// 0 = command/none, 1 = bed, 2 = respawn anchor.
     pub spawnpoint_kind: i32,
+    /// Respawn target chosen for the pending death-screen
+    /// handshake (Respawn state 1 -> state 2). Caching the
+    /// target keeps `spawnradius` scatter identical between
+    /// the ready-to-spawn reply and the final respawn; cleared
+    /// on death and once the respawn completes. Transient only
+    /// (never persisted).
+    pub pending_respawn: Option<(Vec3, i32)>,
     /// effect name -> (amplifier, ticks left)
     pub effects: HashMap<String, (i32, i64)>,
     pub tags: HashSet<String>,
@@ -874,6 +881,7 @@ impl Player {
             spawnpoint: None,
             spawnpoint_dimension: 0,
             spawnpoint_kind: 0,
+            pending_respawn: None,
             effects: HashMap::new(),
             tags: HashSet::new(),
             team: None,

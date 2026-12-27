@@ -894,6 +894,57 @@ fn dim_idx(dim: i32) -> usize {
     dim.clamp(0, 2) as usize
 }
 
+/// Candidate columns tried per `spawnradius` scatter before
+/// falling back to the exact lifted world spawn. Bounds the
+/// chunk-generation cost of a large radius in ocean/void
+/// terrain instead of scanning the whole square.
+const SPAWN_SCATTER_ATTEMPTS: u32 = 8;
+
+/// One `spawnradius` scatter draw: integer block offsets in
+/// `[-radius, radius]` on X and Z. Radius 0 returns `(0, 0)`
+/// without touching the RNG stream, preserving the exact
+/// world-spawn path bit for bit.
+fn scatter_offset(
+    rng: &mut crate::entities::Rng, radius: i32,
+) -> (i32, i32) {
+    if radius <= 0 {
+        return (0, 0);
+    }
+    (rng.randint(-radius, radius), rng.randint(-radius, radius))
+}
+
+/// Spawn-radius selection split from the chunk lookups so
+/// bounds, attempt cap and the radius-0 no-draw contract are
+/// unit-testable: draw up to `SPAWN_SCATTER_ATTEMPTS` columns
+/// in `base`'s block square, return the first candidate
+/// with ground as a block centre, else `fallback()`.
+fn scatter_spawn_with<G, F>(
+    base: Vec3, radius: i32, rng: &mut crate::entities::Rng,
+    mut ground: G, fallback: F,
+) -> Vec3
+where
+    G: FnMut(i32, i32) -> Option<i32>,
+    F: FnOnce() -> Vec3,
+{
+    let radius = radius.clamp(0, 128);
+    if radius > 0 {
+        let (bx, bz) = (
+            base.0.floor() as i32,
+            base.2.floor() as i32,
+        );
+        for _ in 0..SPAWN_SCATTER_ATTEMPTS {
+            let (dx, dz) = scatter_offset(rng, radius);
+            let cx = bx.saturating_add(dx);
+            let cz = bz.saturating_add(dz);
+            if let Some(feet) = ground(cx, cz) {
+                return (cx as f32 + 0.5, feet as f32,
+                        cz as f32 + 0.5);
+            }
+        }
+    }
+    fallback()
+}
+
 /// Spawn-egg item name for a mob short name, or None for a
 /// short name that cannot be a vanilla identifier (empty,
 /// namespaced, uppercase, punctuation) -- actor pick must
@@ -1376,13 +1427,10 @@ impl World {
         // face -- a bottom slab/stair top no longer counts
         // as spawn ground. Leaves/log/wood stay excluded
         // (072-wave2-D canopy guard), so a tree column
-        // falls through to the nearby-column search.
-        use velors_core::geometry::{
-            Aabb, ShapeOp, Vec3 as HVec3, VoxelShape,
-        };
-        use velors_gameplay::initial_spawn::{
-            fixup_height, full_support,
-        };
+        // falls through to the nearby-column search. The
+        // same rule is shared with `spawnradius` scatter
+        // through `spawn_ground_feet` below.
+        use velors_gameplay::initial_spawn::fixup_height;
         let clear = |p: [i32; 3]| {
             !crate::entities::is_solid_block_name(
                 &self.block_name(p[0], p[1], p[2], 0))
@@ -1390,41 +1438,8 @@ impl World {
                     &self.block_name(p[0], p[1] + 1, p[2], 0))
         };
         let ground_in = |cx: i32, cz: i32| -> Option<i32> {
-            let top = (y as i32 + 17).min(321);
-            let feet = fixup_height(
-                [cx, top - 1, cz], 0, top, clear)[1];
-            if feet <= 0 || !clear([cx, feet, cz]) {
-                return None;
-            }
-            let ground = self.block_name(cx, feet - 1, cz, 0);
-            if ground.contains("leaves")
-                || ground.ends_with("_log")
-                || ground.ends_with("_wood")
-            {
-                return None;
-            }
-            let shape = match crate::player::block_collision_boxes(
-                &ground)
-            {
-                Some(boxes) => boxes.iter().fold(
-                    VoxelShape::empty(), |acc, b| {
-                        let part = VoxelShape::from_box(
-                            Aabb::new(
-                                HVec3::new(b[0], b[1], b[2]),
-                                HVec3::new(b[3], b[4], b[5]),
-                            ))
-                        .unwrap_or_else(|_| VoxelShape::empty());
-                        acc.join(&part, ShapeOp::OR)
-                            .unwrap_or(acc)
-                    }),
-                None if crate::entities::is_solid_block_name(
-                    &ground) =>
-                {
-                    VoxelShape::block()
-                }
-                None => VoxelShape::empty(),
-            };
-            full_support(&shape).then_some(feet)
+            self.spawn_ground_feet(
+                cx, cz, 0, 0, (y as i32 + 17).min(321))
         };
         if let Some(gy) = ground_in(bx, bz) {
             return (x as f32, gy as f32, z as f32);
@@ -1456,6 +1471,129 @@ impl World {
             [bx, y as i32, bz], 0, 321, clear)[1];
         let safe_y = if safe_y <= 0 { y as i32 } else { safe_y };
         (x as f32, safe_y as f32, z as f32)
+    }
+
+    /// Feet cell on full-support ground in one column.
+    /// Shared ground rule for the initial spawn search
+    /// (`World::spawn_point`) and `spawnradius` scatter:
+    /// descends from `top` via `initial_spawn::fixup_height`,
+    /// requires two clear cells, rejects leaves/logs/wood
+    /// (canopy guard) and requires the ground block's real
+    /// collision shape to cover its full upward face
+    /// (`full_support`). `None` when the column has no
+    /// acceptable ground in `(bottom, top)`.
+    fn spawn_ground_feet(
+        &self, cx: i32, cz: i32, dim: i32,
+        bottom: i32, top: i32,
+    ) -> Option<i32> {
+        use velors_core::geometry::{
+            Aabb, ShapeOp, Vec3 as HVec3, VoxelShape,
+        };
+        use velors_gameplay::initial_spawn::{
+            fixup_height, full_support,
+        };
+        let clear = |p: [i32; 3]| {
+            !crate::entities::is_solid_block_name(
+                &self.block_name(p[0], p[1], p[2], dim))
+                && !crate::entities::is_solid_block_name(
+                    &self.block_name(p[0], p[1] + 1, p[2], dim))
+        };
+        let feet = fixup_height(
+            [cx, top - 1, cz], bottom, top, clear)[1];
+        if feet <= bottom || !clear([cx, feet, cz]) {
+            return None;
+        }
+        let ground = self.block_name(cx, feet - 1, cz, dim);
+        if ground.contains("leaves")
+            || ground.ends_with("_log")
+            || ground.ends_with("_wood")
+        {
+            return None;
+        }
+        let shape = match crate::player::block_collision_boxes(
+            &ground)
+        {
+            Some(boxes) => boxes.iter().fold(
+                VoxelShape::empty(), |acc, b| {
+                    let part = VoxelShape::from_box(
+                        Aabb::new(
+                            HVec3::new(b[0], b[1], b[2]),
+                            HVec3::new(b[3], b[4], b[5]),
+                        ))
+                    .unwrap_or_else(|_| VoxelShape::empty());
+                    acc.join(&part, ShapeOp::OR)
+                        .unwrap_or(acc)
+                }),
+            None if crate::entities::is_solid_block_name(
+                &ground) =>
+            {
+                VoxelShape::block()
+            }
+            None => VoxelShape::empty(),
+        };
+        full_support(&shape).then_some(feet)
+    }
+
+    /// Surface-height driven `spawnradius` scatter candidate
+    /// column: resolve the column's terrain height and run the
+    /// same full-support ground rule as `World::spawn_point`.
+    fn scatter_ground_feet(
+        &self, cx: i32, cz: i32, dim: i32,
+    ) -> Option<i32> {
+        let (min_y, max_y) =
+            dimensions::dimension_y_range(dim);
+        let top = self.surface_height(cx, cz, dim)
+            .saturating_add(17)
+            .min(max_y.saturating_add(1));
+        self.spawn_ground_feet(cx, cz, dim, min_y, top)
+    }
+
+    /// Lift a fixed spawn point (bed/anchor/world spawn) out
+    /// of blocks placed over it, preserving its exact column
+    /// and horizontal coordinates. `None` when the column
+    /// stays obstructed to the dimension cap so the caller
+    /// can fall back.
+    fn lift_spawn_point(&self, pos: Vec3, dim: i32) -> Option<Vec3> {
+        let (min_y, max_y) =
+            dimensions::dimension_y_range(dim);
+        let feet = [
+            pos.0.floor() as i32,
+            pos.1.floor() as i32,
+            pos.2.floor() as i32,
+        ];
+        let clear = |p: [i32; 3]| {
+            !crate::entities::is_solid_block_name(
+                &self.block_name(p[0], p[1], p[2], dim))
+                && !crate::entities::is_solid_block_name(
+                    &self.block_name(p[0], p[1] + 1, p[2], dim))
+        };
+        velors_gameplay::initial_spawn::respawn_feet(
+            feet, min_y, max_y + 1, clear)
+            .map(|cell| {
+                if cell[1] == feet[1] {
+                    pos
+                } else {
+                    (pos.0, cell[1] as f32, pos.2)
+                }
+            })
+    }
+
+    /// `spawnradius` scatter around a world spawn: with a
+    /// positive radius draw bounded random column offsets
+    /// around the base column and return the block centre of
+    /// the first full-support ground column; radius 0 keeps
+    /// the exact lifted spawn with no RNG draw. Falls back to
+    /// the exact lifted spawn after `SPAWN_SCATTER_ATTEMPTS`
+    /// candidate columns without acceptable ground.
+    fn scatter_spawn_point(
+        &self, base: Vec3, dim: i32, radius: i32,
+        rng: &mut crate::entities::Rng,
+    ) -> Vec3 {
+        scatter_spawn_with(
+            base, radius, rng,
+            |cx, cz| self.scatter_ground_feet(cx, cz, dim),
+            || self.lift_spawn_point(base, dim).unwrap_or(base),
+        )
     }
 
     /// Apply reloaded generation toggles and drop cached chunks so
@@ -13338,6 +13476,7 @@ impl Game {
             .persists_connected_players()
             || !cfg.player_data_saving
         {
+            self.apply_initial_spawn(addr);
             return true;
         }
         // Paired load: both copies are probed regardless
@@ -13445,7 +13584,10 @@ impl Game {
                 }
             }
         }
-        let Some(record) = record else { return true };
+        let Some(record) = record else {
+            self.apply_initial_spawn(addr);
+            return true;
+        };
         let extra = record.extra.clone();
         // Split borrow: the item side maps are Game
         // fields, player is in self.players.
@@ -13456,6 +13598,12 @@ impl Game {
             std::mem::take(&mut self.stew_flowers);
         let mut shulker_contents =
             std::mem::take(&mut self.shulker_contents);
+        // A dead save resets to the initial spawn: scatter once
+        // before the player borrow (it needs `self.rng` and the
+        // world chunks).
+        let dead_reset_spawn = (record.health <= 0.0)
+            .then(|| self.initial_spawn_target());
+        let world_spawn = self.world_spawn;
         if let Some(player) = self.players.get_mut(&addr) {
             player.dimension = record.dimension.clamp(0, 2);
             player.state.position = (
@@ -13482,7 +13630,8 @@ impl Game {
                 player.state.health = 20.0;
                 player.state.hunger = 20.0;
                 player.state.saturation = 5.0;
-                player.state.position = self.world_spawn;
+                player.state.position =
+                    dead_reset_spawn.unwrap_or(world_spawn);
                 player.dimension = 0;
             } else {
                 player.state.health = record.health as f32;
@@ -31261,6 +31410,7 @@ impl Game {
                                 pos.2 as f32 + 0.5));
                             player.spawnpoint_dimension = dim;
                             player.spawnpoint_kind = 1;
+                            player.pending_respawn = None;
                         }
                         if is_night
                             && crate::player::can_sleep_at_time(
@@ -31732,6 +31882,7 @@ impl Game {
                             pos.2 as f32 + 0.5));
                         player.spawnpoint_dimension = dim;
                         player.spawnpoint_kind = 2;
+                        player.pending_respawn = None;
                     }
                     self.send_text(addr, "Respawn point set");
                 } else if dim != 1
@@ -37096,6 +37247,7 @@ impl Game {
                         player.state.health = 1.0;
                     }
                     player.dead = false;
+                    player.pending_respawn = None;
                     player.sync_state();
                     let pkt = set_health_packet(
                         player.state.health.ceil());
@@ -37138,6 +37290,7 @@ impl Game {
             player.on_death();
             player.state.health = 0.0;
             player.dead = true;
+            player.pending_respawn = None;
             player.sync_state();
             let packets = vec![
                 set_health_packet(0.0),
@@ -37196,59 +37349,76 @@ impl Game {
         self.broadcast(text_packet(&death_message, None), None, None);
     }
 
-    /// Respawn target: bed/anchor spawnpoint, else world spawn.
-    /// Velors `initial_spawn::respawn_feet` owns the column
-    /// geometry (single owner): a clear point stays exact, blocks
+    /// Live `spawnradius` gamerule (seeded from config, updated
+    /// at runtime by `/gamerule`), clamped to 0..128.
+    fn spawn_radius(&self) -> i32 {
+        self.gamerule_int(
+            "spawnradius", self.config().spawn_radius)
+            .clamp(0, 128) as i32
+    }
+
+    /// Fresh-join / dead-save initial spawn at the main world
+    /// spawn, applying the live `spawnradius` scatter.
+    fn initial_spawn_target(&mut self) -> Vec3 {
+        let radius = self.spawn_radius();
+        let world = self.world.clone();
+        world.scatter_spawn_point(
+            self.world_spawn, 0, radius, &mut self.rng)
+    }
+
+    fn apply_initial_spawn(&mut self, addr: SocketAddr) {
+        let target = self.initial_spawn_target();
+        if let Some(player) = self.players.get_mut(&addr) {
+            player.state.position = target;
+        }
+    }
+
+    /// Respawn target: bed/anchor spawnpoint, else scattered
+    /// world spawn (`spawnradius`). Velors
+    /// `initial_spawn::respawn_feet` owns the column geometry
+    /// (single owner): a clear fixed point stays exact, blocks
     /// placed over it lift respawn to the first clear feet cell
     /// instead of landing inside a solid block (BH136); a column
     /// obstructed to the dimension cap falls back bed/anchor ->
-    /// world spawn -> exact world spawn as last resort. Both
-    /// respawn handshake steps call this one selection, so the
-    /// state-1 position and the final position cannot diverge.
-    fn respawn_target(&self, player: &Player) -> (Vec3, i32) {
+    /// world spawn -> exact world spawn as last resort. Bed and
+    /// anchor spawns stay exact apart from that lift; world-spawn
+    /// respawns scatter within the live `spawnradius` square (0
+    /// preserves the exact lifted point and draws no RNG). The
+    /// chosen target is cached on the player so the state-1
+    /// position and the final state-2 position cannot diverge.
+    fn respawn_target(
+        &mut self, addr: SocketAddr,
+    ) -> Option<(Vec3, i32)> {
         // Respawn stays in the player's world: its spawn
         // (or bed/anchor there), validated against that
         // world's blocks.
-        let world_arc = self.world_arc_for_name(&player.world);
+        let (world_name, spawnpoint, spawnpoint_dimension,
+             spawnpoint_kind) = {
+            let player = self.players.get(&addr)?;
+            if let Some(cached) = player.pending_respawn {
+                return Some(cached);
+            }
+            (player.world.clone(), player.spawnpoint,
+             player.spawnpoint_dimension,
+             player.spawnpoint_kind)
+        };
+        let world_arc = self.world_arc_for_name(&world_name);
         let (world_spawn, world_dim) =
-            self.world_entry_settings(&player.world)
+            self.world_entry_settings(&world_name)
                 .map(|(_, _, _, spawn, dim)| {
                     ((spawn[0] as f32, spawn[1] as f32,
                       spawn[2] as f32), dim)
                 })
                 .unwrap_or((self.world_spawn, 0));
-        let lift = |pos: Vec3, dim: i32| -> Option<Vec3> {
-            let (min_y, max_y) =
-                dimensions::dimension_y_range(dim);
-            let feet = [
-                pos.0.floor() as i32,
-                pos.1.floor() as i32,
-                pos.2.floor() as i32,
-            ];
-            let clear = |p: [i32; 3]| {
-                !crate::entities::is_solid_block_name(
-                    &world_arc.block_name(p[0], p[1], p[2], dim))
-                    && !crate::entities::is_solid_block_name(
-                        &world_arc.block_name(
-                            p[0], p[1] + 1, p[2], dim))
-            };
-            velors_gameplay::initial_spawn::respawn_feet(
-                feet, min_y, max_y + 1, clear)
-                .map(|cell| {
-                    if cell[1] == feet[1] {
-                        pos
-                    } else {
-                        (pos.0, cell[1] as f32, pos.2)
-                    }
-                })
+        let radius = self.spawn_radius();
+        let world = |rng: &mut crate::entities::Rng| {
+            (world_arc.scatter_spawn_point(
+                world_spawn, world_dim, radius, rng),
+             world_dim)
         };
-        let world = || {
-            (lift(world_spawn, world_dim)
-                .unwrap_or(world_spawn), world_dim)
-        };
-        match player.spawnpoint {
+        let target = match spawnpoint {
             Some(pos) => {
-                let dim = player.spawnpoint_dimension;
+                let dim = spawnpoint_dimension;
                 // Vanilla validation: a bed/anchor spawnpoint
                 // whose block is gone (or anchor charge spent)
                 // falls back to world spawn instead of
@@ -37260,7 +37430,7 @@ impl Game {
                 );
                 let below_name = world_arc.block_name(
                     below.0, below.1, below.2, dim);
-                let valid = match player.spawnpoint_kind {
+                let valid = match spawnpoint_kind {
                     1 => below_name.ends_with("_bed")
                         || below_name == "minecraft:bed",
                     2 => below_name
@@ -37271,15 +37441,20 @@ impl Game {
                     _ => true,
                 };
                 if !valid {
-                    return world();
-                }
-                match lift(pos, dim) {
-                    Some(lifted) => (lifted, dim),
-                    None => world(),
+                    world(&mut self.rng)
+                } else {
+                    match world_arc.lift_spawn_point(pos, dim) {
+                        Some(lifted) => (lifted, dim),
+                        None => world(&mut self.rng),
+                    }
                 }
             }
-            None => world(),
+            None => world(&mut self.rng),
+        };
+        if let Some(player) = self.players.get_mut(&addr) {
+            player.pending_respawn = Some(target);
         }
+        Some(target)
     }
 
     /// Death-screen Respawn button (072-respawn root-cause fix).
@@ -37303,9 +37478,14 @@ impl Game {
         if !player.dead {
             return;
         }
-        let (spawn, _spawn_dim) = self.respawn_target(player);
-        let runtime = player.runtime_id();
-        player.send_packet(respawn_raw(spawn, 1, runtime));
+        let Some((spawn, _spawn_dim)) = self.respawn_target(addr)
+        else {
+            return;
+        };
+        if let Some(player) = self.players.get(&addr) {
+            let runtime = player.runtime_id();
+            player.send_packet(respawn_raw(spawn, 1, runtime));
+        }
     }
 
     fn handle_respawn(&mut self, addr: SocketAddr, payload: &[u8]) {
@@ -37326,7 +37506,10 @@ impl Game {
             if !player.dead {
                 return;
             }
-            self.respawn_target(player)
+            match self.respawn_target(addr) {
+                Some(target) => target,
+                None => return,
+            }
         };
         // Respawn anchor spends one charge per respawn.
         {
@@ -37364,6 +37547,7 @@ impl Game {
                 return;
             }
             player.dead = false;
+            player.pending_respawn = None;
             // Survival reset (0.7.0): effects/air/fire/sleep/fall.
             // Clears effects first, then refills health to
             // `max_health()` (attribute override, no stale
@@ -50153,6 +50337,7 @@ impl Game {
                         player.spawnpoint = Some(position);
                         player.spawnpoint_dimension = dimension;
                         player.spawnpoint_kind = 0;
+                        player.pending_respawn = None;
                     }
                 }
             }
@@ -56911,5 +57096,105 @@ mod movement_coalescer_tests {
         assert_eq!(batches.len(), 2);
         assert!(Arc::ptr_eq(&batches[0].1[0], &batches[1].1[0]));
         assert!(Arc::ptr_eq(&batches[0].1[0], &actors[0].3));
+    }
+}
+
+#[cfg(test)]
+mod spawn_radius_tests {
+    use super::{scatter_spawn_with, SPAWN_SCATTER_ATTEMPTS};
+    use crate::entities::Rng;
+
+    #[test]
+    fn zero_radius_keeps_exact_position_without_rng_draw() {
+        let base = (8.0, 64.0, -3.0);
+        let mut rng = Rng::new(12345);
+        let mut probe = rng.clone();
+        let mut ground_calls = 0usize;
+        let out = scatter_spawn_with(
+            base, 0, &mut rng,
+            |_, _| {
+                ground_calls += 1;
+                Some(10)
+            },
+            || base,
+        );
+        assert_eq!(out, base);
+        assert_eq!(ground_calls, 0, "radius 0 must not query ground");
+        assert_eq!(rng.next_u64(), probe.next_u64(),
+                   "radius 0 must not consume RNG");
+    }
+
+    #[test]
+    fn positive_radius_draws_bounded_block_centres() {
+        let base = (8.5, 64.0, -3.5);
+        let mut rng = Rng::new(0x5eed);
+        let mut moved = false;
+        for _ in 0..200 {
+            let out = scatter_spawn_with(
+                base, 5, &mut rng,
+                |_, _| Some(70),
+                || panic!("ground always present"),
+            );
+            let cx = out.0.floor() as i32;
+            let cz = out.2.floor() as i32;
+            assert!((3..=13).contains(&cx), "x out of bounds: {cx}");
+            assert!((-9..=1).contains(&cz), "z out of bounds: {cz}");
+            assert_eq!(out.0, cx as f32 + 0.5, "block-centre x");
+            assert_eq!(out.2, cz as f32 + 0.5, "block-centre z");
+            assert_eq!(out.1, 70.0);
+            if (cx, cz) != (8, -4) {
+                moved = true;
+            }
+        }
+        assert!(moved, "scatter must move off the base column");
+    }
+
+    #[test]
+    fn radius_clamped_to_128() {
+        let mut rng = Rng::new(99);
+        for _ in 0..100 {
+            let out = scatter_spawn_with(
+                (0.5, 64.0, 0.5), 999, &mut rng,
+                |_, _| Some(64),
+                || panic!("ground always present"),
+            );
+            let cx = out.0.floor() as i32;
+            let cz = out.2.floor() as i32;
+            assert!((-128..=128).contains(&cx));
+            assert!((-128..=128).contains(&cz));
+        }
+    }
+
+    #[test]
+    fn failed_columns_fall_back_after_bounded_attempts() {
+        let base = (8.5, 64.0, 8.5);
+        let mut rng = Rng::new(7);
+        let mut calls = 0usize;
+        let out = scatter_spawn_with(
+            base, 5, &mut rng,
+            |_, _| {
+                calls += 1;
+                None
+            },
+            || (8.5, 70.0, 8.5),
+        );
+        assert_eq!(calls, SPAWN_SCATTER_ATTEMPTS as usize);
+        assert_eq!(out, (8.5, 70.0, 8.5));
+    }
+
+    #[test]
+    fn first_ground_candidate_wins() {
+        let mut rng = Rng::new(42);
+        let mut calls = 0usize;
+        let out = scatter_spawn_with(
+            (0.5, 64.0, 0.5), 4, &mut rng,
+            |_, _| {
+                calls += 1;
+                (calls == 3).then_some(80)
+            },
+            || panic!("third candidate has ground"),
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(out.1, 80.0);
     }
 }
