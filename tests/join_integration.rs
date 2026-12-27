@@ -25,6 +25,14 @@ const PK_AVAILABLE_COMMANDS: u64 = 0x4C;
 const PK_CREATIVE_CONTENT: u64 = 0x91;
 const PK_PLAYER_LIST: u64 = 0x3F;
 const PK_CRAFTING_DATA: u64 = 0x34;
+const PK_TEXT: u64 = 0x09;
+const PK_SET_TIME: u64 = 0x0A;
+const PK_MOVE_PLAYER: u64 = 0x13;
+const PK_SET_SPAWN_POSITION: u64 = 0x2B;
+const PK_RESPAWN: u64 = 0x2D;
+const PK_GAME_RULES_CHANGED: u64 = 0x48;
+const PK_COMMAND_REQUEST: u64 = 0x4D;
+const PK_COMMAND_OUTPUT: u64 = 0x4F;
 const HEAVY_JOIN: [u64; 3] = [
     PK_AVAILABLE_COMMANDS,
     PK_CREATIVE_CONTENT,
@@ -364,6 +372,9 @@ fn simulated_client_joins_and_receives_chunks() {
     config.join_chunk_budget = 9;
     // Keep terrain and natural mobs out of the packet timing test.
     config.world_type = "flat".into();
+    // In-process mob AI: the default bedrock engine needs the
+    // external sidecar binary, which `cargo test` does not build.
+    config.mobai_engine = pocketrust::config::GenerationEngine::Java;
     config.mob_spawning_enabled = false;
     config.gamemode = 1;
     config.op_all_players = true;
@@ -538,6 +549,7 @@ fn simulated_client_joins_and_receives_chunks() {
         &ids[26..36]
     );
     assert_eq!(ids[35], PK_PLAY_STATUS, "PLAYER_SPAWN after chunks");
+    let world_spawn_block = read_world_spawn_block(&c);
     let spawn_at = c.packets[35].2;
     for heavy in HEAVY_JOIN {
         assert!(
@@ -635,7 +647,18 @@ fn simulated_client_joins_and_receives_chunks() {
     });
 
     check_item_use(&mut c);
+    check_command_feedback(&mut c);
+    check_spawn_radius(&mut c, world_spawn_block);
     handle.shutdown();
+}
+
+fn chat_command(line: &str) -> Vec<u8> {
+    let mut payload = vec![1, 0];
+    for field in ["TestPlayer", line, "", "", ""] {
+        varuint(field.len() as u64, &mut payload);
+        payload.extend_from_slice(field.as_bytes());
+    }
+    packet(PK_TEXT, &payload)
 }
 
 fn give(item: &str) -> Vec<u8> {
@@ -703,6 +726,221 @@ fn check_item_use(c: &mut Client) {
         ItemStack::new("minecraft:apple", 1, 0).numeric_id(), 1);
     c.wait_until("apple finished", |c| c.packets.iter().any(|(_, p, _)| p == &eaten));
     assert!(!c.has_packet(0x0d), "slot change fired a stale arrow");
+}
+
+fn read_string(data: &[u8], pos: &mut usize) -> Option<String> {
+    let len = read_varuint(data, pos)? as usize;
+    let end = pos.checked_add(len)?;
+    let text = std::str::from_utf8(data.get(*pos..end)?).ok()?.to_string();
+    *pos = end;
+    Some(text)
+}
+
+/// Decode the message of a server Text packet (system type 6 or
+/// chat type 1; source is present only for 1/7/8).
+fn decode_text_message(pkt: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    if read_varuint(pkt, &mut pos)? != PK_TEXT {
+        return None;
+    }
+    let text_type = *pkt.get(pos)?;
+    pos += 1;
+    pos += 1; // needs_translation bool
+    if matches!(text_type, 1 | 7 | 8) {
+        let _source = read_string(pkt, &mut pos)?;
+    }
+    read_string(pkt, &mut pos)
+}
+
+fn decoded_texts(c: &Client) -> Vec<String> {
+    c.packets
+        .iter()
+        .filter(|(id, _, _)| *id == PK_TEXT)
+        .filter_map(|(_, pkt, _)| decode_text_message(pkt))
+        .collect()
+}
+
+fn command_request(line: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    varuint(line.len() as u64, &mut payload);
+    payload.extend_from_slice(line.as_bytes());
+    // CommandOrigin: Player (0), 16-byte uuid, request id.
+    varuint(0, &mut payload);
+    payload.extend_from_slice(&[0x11; 16]);
+    varuint(6, &mut payload);
+    payload.extend_from_slice(b"req-01");
+    payload.push(0); // internal bool
+    varuint(0, &mut payload); // version varint32
+    packet(PK_COMMAND_REQUEST, &payload)
+}
+
+#[derive(Debug)]
+struct ParsedCommandOutput {
+    success_count: u64,
+    messages: Vec<(bool, String)>,
+}
+
+fn parse_command_output(pkt: &[u8]) -> Option<ParsedCommandOutput> {
+    let mut pos = 0usize;
+    if read_varuint(pkt, &mut pos)? != PK_COMMAND_OUTPUT {
+        return None;
+    }
+    // Player CommandOrigin: kind 0, uuid, request id (our request).
+    let origin = read_varuint(pkt, &mut pos)?;
+    if origin != 0 {
+        return None;
+    }
+    pos = pos.checked_add(16)?;
+    if pos > pkt.len() {
+        return None;
+    }
+    let _request_id = read_string(pkt, &mut pos)?;
+    let output_type = *pkt.get(pos)?;
+    pos += 1;
+    if output_type != 3 {
+        return None;
+    }
+    let success_count = read_varuint(pkt, &mut pos)?;
+    let count = read_varuint(pkt, &mut pos)? as usize;
+    let mut messages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let ok = *pkt.get(pos)? != 0;
+        pos += 1;
+        let text = read_string(pkt, &mut pos)?;
+        let params = read_varuint(pkt, &mut pos)?;
+        for _ in 0..params {
+            let _param = read_string(pkt, &mut pos)?;
+        }
+        messages.push((ok, text));
+    }
+    Some(ParsedCommandOutput { success_count, messages })
+}
+
+fn last_command_output(c: &Client) -> Option<ParsedCommandOutput> {
+    c.packets
+        .iter()
+        .rev()
+        .filter(|(id, _, _)| *id == PK_COMMAND_OUTPUT)
+        .find_map(|(_, pkt, _)| parse_command_output(pkt))
+}
+
+/// Keep pumping the socket for a short grace period so a negative
+/// assertion sees any trailing packet sent just after the positive
+/// packet it waited for.
+fn drain_for(c: &mut Client, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if let Some(d) = c.recv_raw() {
+            c.process_datagram(&d);
+        }
+    }
+}
+
+fn check_command_feedback(c: &mut Client) {
+    // Baseline with sendcommandfeedback=true: chat command
+    // success feedback reaches the sender.
+    c.packets.clear();
+    c.send_batch(&[chat_command("/time set noon")]);
+    c.wait_until("time feedback with feedback enabled", |c| {
+        decoded_texts(c)
+            .iter()
+            .any(|m| m.contains("Set the time to"))
+    });
+
+    // Turning the rule off updates the gamerule (GameRulesChanged
+    // broadcast still goes out) but suppresses the sender's own
+    // success feedback because the new value is already false.
+    c.packets.clear();
+    c.send_batch(&[chat_command("/gamerule sendcommandfeedback false")]);
+    c.wait_until("gamerule changed packet for feedback off", |c| {
+        c.has_packet(PK_GAME_RULES_CHANGED)
+    });
+    drain_for(c, Duration::from_millis(300));
+    let texts = decoded_texts(c);
+    assert!(
+        !texts.iter().any(|m| m.contains("Game rule")),
+        "gamerule-off confirmation leaked while feedback disabled: {texts:?}"
+    );
+
+    // A successful chat command still applies its effect (SetTime
+    // broadcast) but sends no success feedback Text.
+    c.packets.clear();
+    c.send_batch(&[chat_command("/time set day")]);
+    c.wait_until("effect still applies with feedback off", |c| {
+        c.has_packet(PK_SET_TIME)
+    });
+    drain_for(c, Duration::from_millis(300));
+    let texts = decoded_texts(c);
+    assert!(
+        !texts.iter().any(|m| m.contains("Set the time to")),
+        "success feedback leaked while sendcommandfeedback=false: {texts:?}"
+    );
+
+    // /say stays a broadcast effect, not gated by the rule.
+    c.packets.clear();
+    c.send_batch(&[chat_command("/say still-broadcasts")]);
+    c.wait_until("say broadcast while feedback off", |c| {
+        decoded_texts(c)
+            .iter()
+            .any(|m| m.contains("still-broadcasts"))
+    });
+
+    // Command errors stay visible so failures never go silent.
+    c.packets.clear();
+    c.send_batch(&[chat_command("/gamerule sendcommandfeedback banana")]);
+    c.wait_until("error feedback while feedback off", |c| {
+        decoded_texts(c)
+            .iter()
+            .any(|m| m.contains("Invalid value for sendcommandfeedback"))
+    });
+
+    // CommandRequest path: the CommandOutput packet must still be
+    // sent to complete the request, with success_count=1 and zero
+    // filtered messages, while the SetTime effect still applies.
+    c.packets.clear();
+    c.send_batch(&[command_request("/time set noon")]);
+    c.wait_until("filtered CommandOutput and time effect", |c| {
+        c.has_packet(PK_SET_TIME) && c.has_packet(PK_COMMAND_OUTPUT)
+    });
+    let out = last_command_output(c).expect("CommandOutput decodes");
+    assert_eq!(out.success_count, 1, "filtered output: {out:?}");
+    assert!(
+        out.messages.is_empty(),
+        "filtered CommandOutput still carries feedback: {out:?}"
+    );
+
+    // Re-enable: the new value is true before feedback is filtered,
+    // so the confirmation shows again and normal feedback returns.
+    c.packets.clear();
+    c.send_batch(&[chat_command("/gamerule sendcommandfeedback true")]);
+    c.wait_until("gamerules changed true and confirmation", |c| {
+        c.has_packet(PK_GAME_RULES_CHANGED)
+            && decoded_texts(c)
+                .iter()
+                .any(|m| m.contains("Game rule sendcommandfeedback has been updated to true"))
+    });
+
+    c.packets.clear();
+    c.send_batch(&[chat_command("/time set day")]);
+    c.wait_until("time feedback restored", |c| {
+        decoded_texts(c)
+            .iter()
+            .any(|m| m.contains("Set the time to"))
+    });
+
+    // CommandRequest path with feedback enabled carries the success
+    // message in CommandOutput again.
+    c.packets.clear();
+    c.send_batch(&[command_request("/time set noon")]);
+    c.wait_until("unfiltered CommandOutput", |c| c.has_packet(PK_COMMAND_OUTPUT));
+    let out = last_command_output(c).expect("CommandOutput decodes");
+    assert_eq!(out.success_count, 1, "unfiltered output: {out:?}");
+    assert_eq!(out.messages.len(), 1, "unfiltered output: {out:?}");
+    assert!(out.messages[0].0, "unfiltered output: {out:?}");
+    assert!(
+        out.messages[0].1.contains("Set the time to"),
+        "unfiltered output text: {out:?}"
+    );
 }
 
 const PACK_ID: &str = "78a12982-b330-47da-9675-7bf59132d24a";
@@ -788,4 +1026,208 @@ fn download_test_pack(c: &mut Client, expected: &[u8]) {
     }
     assert_eq!(bytes, expected);
     c.send_batch(&[request(PACK_ID, 1)]); // duplicate
+}
+
+fn read_world_spawn_block(c: &Client) -> (i32, i32, i32) {
+    use pocketrust::codec::Reader;
+    let idx = c
+        .first_packet(PK_SET_SPAWN_POSITION)
+        .expect("SetSpawnPosition during join")
+        .0;
+    let pkt = &c.packets[idx].1;
+    let mut r = Reader::new(&pkt[1..]);
+    assert_eq!(r.varint(), Some(1), "spawn position type");
+    r.block_pos().expect("spawn block pos")
+}
+
+fn le_f32_at(data: &[u8], pos: &mut usize) -> Option<f32> {
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = data.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(f32::from_le_bytes(bytes))
+}
+
+/// Parse server Respawn packet: vec3 + state byte + runtime varuint.
+fn respawn_state_pos(pkt: &[u8])
+    -> Option<(u8, (f32, f32, f32))>
+{
+    let mut pos = 0usize;
+    if read_varuint(pkt, &mut pos)? != PK_RESPAWN {
+        return None;
+    }
+    let x = le_f32_at(pkt, &mut pos)?;
+    let y = le_f32_at(pkt, &mut pos)?;
+    let z = le_f32_at(pkt, &mut pos)?;
+    let state = *pkt.get(pos)?;
+    Some((state, (x, y, z)))
+}
+
+/// Parse server MovePlayer packet and return feet position (the
+/// wire camera position is feet + EYE_HEIGHT).
+fn move_player_feet(pkt: &[u8]) -> Option<(f32, f32, f32)> {
+    let mut pos = 0usize;
+    if read_varuint(pkt, &mut pos)? != PK_MOVE_PLAYER {
+        return None;
+    }
+    let _runtime = read_varuint(pkt, &mut pos)?;
+    let x = le_f32_at(pkt, &mut pos)?;
+    let y = le_f32_at(pkt, &mut pos)?;
+    let z = le_f32_at(pkt, &mut pos)?;
+    Some((x, y - pocketrust::packets::EYE_HEIGHT, z))
+}
+
+fn server_texts(c: &Client) -> Vec<String> {
+    c.packets
+        .iter()
+        .filter(|(id, _, _)| *id == PK_TEXT)
+        .filter_map(|(_, pkt, _)| {
+            pocketrust::packets::parse_text(&pkt[1..])
+                .ok()
+                .map(|text| text.message)
+        })
+        .collect()
+}
+
+/// Kill the player, answer the real death-screen handshake
+/// (PlayerAction respawn -> state 1 -> Respawn state 2) and
+/// return the respawn target sent in state 1 after asserting
+/// the final teleport matches it (state1/state2 consistency).
+fn respawn_once(c: &mut Client) -> (f32, f32, f32) {
+    use pocketrust::packets::{
+        player_action_packet, respawn_raw,
+    };
+    c.packets.clear();
+    c.send_batch(&[chat_command("/kill TestPlayer")]);
+    c.wait_until("death Respawn state 0", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            matches!(respawn_state_pos(pkt), Some((0, _)))
+        })
+    });
+
+    c.packets.clear();
+    c.send_batch(&[player_action_packet(0, 7, (0, 0, 0), 0)]);
+    c.wait_until("Respawn state 1 target", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            matches!(respawn_state_pos(pkt), Some((1, _)))
+        })
+    });
+    let state1 = c
+        .packets
+        .iter()
+        .find_map(|(_, pkt, _)| match respawn_state_pos(pkt) {
+            Some((1, pos)) => Some(pos),
+            _ => None,
+        })
+        .expect("state 1 position");
+
+    c.packets.clear();
+    c.send_batch(&[respawn_raw(state1, 2, 0)]);
+    c.wait_until("respawn teleport MovePlayer", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            move_player_feet(pkt).is_some()
+        })
+    });
+    let teleported = c
+        .packets
+        .iter()
+        .find_map(|(_, pkt, _)| move_player_feet(pkt))
+        .expect("teleport MovePlayer position");
+    assert!(
+        (teleported.0 - state1.0).abs() < 1e-3
+            && (teleported.1 - state1.1).abs() < 1e-3
+            && (teleported.2 - state1.2).abs() < 1e-3,
+        "state 1 target {state1:?} must equal final respawn \
+         teleport {teleported:?}"
+    );
+    state1
+}
+
+fn set_spawnradius(c: &mut Client, value: i32) {
+    c.packets.clear();
+    c.send_batch(&[chat_command(&format!(
+        "/gamerule spawnradius {value}"
+    ))]);
+    let expected = format!(
+        "Game rule spawnradius has been updated to {value}");
+    c.wait_until("gamerule spawnradius feedback", |c| {
+        server_texts(c)
+            .iter()
+            .any(|msg| msg.contains(&expected))
+    });
+}
+
+fn check_spawn_radius(
+    c: &mut Client, spawn: (i32, i32, i32),
+) {
+    let (wx, wy, wz) = spawn;
+
+    // Radius 0: respawn stays on the exact lifted world spawn
+    // column, never scattered.
+    set_spawnradius(c, 0);
+    let exact = respawn_once(c);
+    assert_eq!(
+        exact.0.floor() as i32, wx,
+        "spawnradius 0 must keep world spawn x: {exact:?}"
+    );
+    assert_eq!(
+        exact.1.floor() as i32, wy,
+        "spawnradius 0 must keep world spawn y: {exact:?}"
+    );
+    assert_eq!(
+        exact.2.floor() as i32, wz,
+        "spawnradius 0 must keep world spawn z: {exact:?}"
+    );
+
+    // Live gamerule update to 5: every respawn lands on a
+    // block centre inside the floor(world spawn) +/- 5 square,
+    // and repeated deaths actually scatter off the centre.
+    set_spawnradius(c, 5);
+    let mut seen = Vec::new();
+    let mut moved = false;
+    for _ in 0..6 {
+        let pos = respawn_once(c);
+        let bx = pos.0.floor() as i32;
+        let by = pos.1.floor() as i32;
+        let bz = pos.2.floor() as i32;
+        assert!(
+            (bx - wx).abs() <= 5 && (bz - wz).abs() <= 5,
+            "scatter {pos:?} outside world spawn {spawn:?} +/- 5"
+        );
+        assert_eq!(by, wy, "flat-world scatter keeps surface y");
+        assert!(
+            (pos.0 - (bx as f32 + 0.5)).abs() < 1e-4
+                && (pos.2 - (bz as f32 + 0.5)).abs() < 1e-4,
+            "scatter must be a block centre: {pos:?}"
+        );
+        if (bx, bz) != (wx, wz) {
+            moved = true;
+        }
+        seen.push((bx, bz));
+    }
+    assert!(
+        moved,
+        "spawnradius 5 never scattered off the spawn column: \
+         {seen:?}"
+    );
+
+    // A player spawnpoint (/spawnpoint) stays exact under
+    // spawnradius 5: scatter applies only to world spawn.
+    let (sx, sy, sz) = (wx + 2, wy, wz - 3);
+    c.packets.clear();
+    c.send_batch(&[chat_command(&format!(
+        "/spawnpoint TestPlayer {sx} {sy} {sz}"
+    ))]);
+    c.wait_until("spawnpoint set feedback", |c| {
+        server_texts(c)
+            .iter()
+            .any(|msg| msg.contains("spawn point"))
+    });
+    let fixed = respawn_once(c);
+    assert!(
+        (fixed.0 - sx as f32).abs() < 1e-3
+            && (fixed.1 - sy as f32).abs() < 1e-3
+            && (fixed.2 - sz as f32).abs() < 1e-3,
+        "spawnpoint respawn must stay exact at \
+         ({sx}, {sy}, {sz}), got {fixed:?}"
+    );
 }
