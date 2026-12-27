@@ -43658,6 +43658,13 @@ impl Game {
                         }));
                     return (true, true);
                 }
+                // BUGFIX #2: charging/holding-trident pose,
+                // synced to other players (begin_use sets
+                // USING_ITEM + ArmPose::ThrowTrident and
+                // broadcasts on change); cleared right below
+                // once the throw itself fires.
+                self.begin_use(addr,
+                    crate::animations::UseKind::TridentCharge, false);
                 if mode != 1 {
                     self.consume_one_held(addr);
                 }
@@ -43686,8 +43693,7 @@ impl Game {
                         }
                     }
                 }
-                // BH-hooks: release cue (no held charge state
-                // exists server-side for trident yet).
+                // BH-hooks: release cue.
                 if let Some(player) = self.players.get(&addr) {
                     let (runtime, pos, dim) = (
                         player.runtime_id(),
@@ -43696,6 +43702,8 @@ impl Game {
                         crate::animations::CueTrigger::TridentThrow,
                         runtime, pos, dim, Some(addr));
                 }
+                // BUGFIX #2: charge state ends with the throw.
+                self.end_use(addr);
                 (true, true)
             }
             "minecraft:wind_charge" => {
