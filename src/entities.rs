@@ -1099,6 +1099,70 @@ fn is_wooden_door_block(name: &str) -> bool {
         && !matches!(door_base(name), Some("iron" | "copper"))
 }
 
+/// Lane 33 (entity.enter_block): blocks whose vanilla
+/// effect starts when a mob enters the cell -- powder snow
+/// (sink/freeze, skeleton->stray), cobweb (stuck), sweet
+/// berry bush (slow + contact damage) and the portal
+/// blocks. Bedrock names: cobweb is `web` in the registry,
+/// nether portal is `portal`; both spellings accepted.
+/// State suffixes (`[growth=3]`) are stripped.
+pub fn enter_block_effect(name: &str) -> bool {
+    let bare = name.split('[').next().unwrap_or(name);
+    let short = bare.strip_prefix("minecraft:").unwrap_or(bare);
+    matches!(short, "powder_snow" | "cobweb" | "web"
+        | "sweet_berry_bush" | "portal" | "end_portal"
+        | "end_gateway")
+}
+
+/// The enter-effect block a mob is inside now (feet cell,
+/// then the cell above), as (dimension, x, y, z, block).
+fn enter_block_at(e: &Mob, world: &dyn BlockAccess)
+    -> Option<(i32, i32, i32, i32, String)>
+{
+    let (bx, by, bz) = (e.position[0].floor() as i32,
+                        e.position[1].floor() as i32,
+                        e.position[2].floor() as i32);
+    for y in [by, by + 1] {
+        let name = world.block_name(bx, y, bz, e.dimension);
+        if enter_block_effect(&name) {
+            // Bare name only: state suffixes
+            // (`[growth=3]`) would defeat the effect-kind
+            // comparisons in `enter_effect_active` callers.
+            let bare = name.split('[').next().unwrap_or(&name);
+            return Some((e.dimension, bx, y, bz,
+                         bare.to_string()));
+        }
+    }
+    None
+}
+
+/// Lane 33: the enter effect currently allowed to act on
+/// this mob, if any. Entry is detected at the end of the
+/// tick that moves the mob in and gated by the server
+/// (entity.enter_block before) before the next tick, so
+/// an ungated entry (spawn/teleport inside, or the entry
+/// tick itself) applies no effect yet, and a cancelled
+/// entry (`enter_block_suppressed`) applies none while
+/// the mob stays in that cell. The stored block is the
+/// effect kind: a plugin `block` rewrite restamps it, so
+/// e.g. powder_snow rewritten to cobweb slows instead of
+/// freezing. Moving to a neighbouring enter-effect cell
+/// is a fresh entry and re-fires.
+fn enter_effect_active(e: &Mob, world: &dyn BlockAccess)
+    -> Option<String>
+{
+    if e.enter_block_suppressed {
+        return None;
+    }
+    let (dim, x, y, z, block) = e.enter_block.as_ref()?;
+    let (cdim, cx, cy, cz, _) = enter_block_at(e, world)?;
+    if (*dim, *x, *y, *z) == (cdim, cx, cy, cz) {
+        Some(block.clone())
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Mob definitions (exact port of MOB_DEFS)
 // ---------------------------------------------------------------------------
@@ -1788,6 +1852,25 @@ pub struct TickContext {
     /// always 40). The server fills it from config; the
     /// default is the shipped `server.properties` value.
     pub simulation_distance: i32,
+    /// Lane32 entity.air_change: server sets this when a
+    /// plugin listens (before|after). Air changes then defer
+    /// as EntityEvent::AirChange for the server gate
+    /// (cancel/mutate) instead of applying in this tick;
+    /// false = exact vanilla apply here, zero plugin cost.
+    pub air_gate: bool,
+    /// Lane53 natural entity-event gates: server sets
+    /// each when a plugin listens (before|after) to
+    /// entity.despawn / entity.teleport /
+    /// entity.regain_health / entity.potion_effect.
+    /// Armed, the natural path defers as an intent
+    /// (DespawnMob / MobTeleport / MobHeal) or, for
+    /// MobEffect, is skipped in the cross-mob
+    /// post-phase so server.rs gates before applying;
+    /// false = exact vanilla apply here, zero cost.
+    pub despawn_gate: bool,
+    pub teleport_gate: bool,
+    pub heal_gate: bool,
+    pub potion_gate: bool,
 }
 impl Default for TickContext {
     fn default() -> Self {
@@ -1803,6 +1886,11 @@ impl Default for TickContext {
             lighting: true,
             pvp: true,
             simulation_distance: 4,
+            air_gate: false,
+            despawn_gate: false,
+            teleport_gate: false,
+            heal_gate: false,
+            potion_gate: false,
         }
     }
 }
@@ -1954,9 +2042,47 @@ pub enum TargetRef {
     Mob(i64),
 }
 
+/// Lane 49 `entity.projectile_hit` intent: a collision
+/// `tick_projectiles_gated` detected but did NOT apply,
+/// so server.rs can fire the plugin before phase
+/// (cancel = no hit effect) and then commit through
+/// [`apply_projectile_hit`] + after. Exactly one of
+/// `hit_entity` / `hit_block` is set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectileHitIntent {
+    pub entity_id: i64,
+    pub kind: String,
+    pub shooter: Option<TargetRef>,
+    pub hit_entity: Option<TargetRef>,
+    pub hit_block: Option<(i32, i32, i32)>,
+    pub position: DVec3,
+    pub dimension: i32,
+}
+
 /// Side effects for the server to realise (packets, spawns, inventory).
 #[derive(Clone, Debug)]
 pub enum EntityEvent {
+    /// Lane 49: gated projectile collision awaiting the
+    /// server plugin gate (see [`ProjectileHitIntent`]).
+    ProjectileHitIntent(ProjectileHitIntent),
+    /// Lane 49 `entity.transform` intent: `convert_mob`
+    /// emits this instead of spawning/removing, so
+    /// server.rs can fire the plugin before phase
+    /// (cancel = mob stays, conversion timer reset)
+    /// and then commit through [`apply_convert_mob`]
+    /// + after. Every production conversion path
+    /// (tick timers, cure, lightning, shear interact,
+    /// dispenser shear) funnels through `convert_mob`
+    /// into `apply_entity_event`, so no path converts
+    /// ungated.
+    TransformIntent {
+        entity_id: i64,
+        from_type: String,
+        to_type: String,
+        cause: String,
+        position: DVec3,
+        dimension: i32,
+    },
     /// Apply vanilla armor/resistance reduction server-side
     /// (Velors `damage_reduction` via `gameplay::damage_after_armor`);
     /// knockback away from `from`.
@@ -1993,7 +2119,13 @@ pub enum EntityEvent {
     /// (`broadcast_to_seers` + `set_actor_motion_packet`);
     /// `apply_cross_mob_events` here has a `_ => {}` arm and
     /// needs none.
-    MobMotion { id: i64, velocity: DVec3 },
+    MobMotion { id: i64, velocity: DVec3,
+                /// Lane53 entity.motion: velocity before
+                /// the impulse + impulse cause
+                /// (knockback/explosion/wind_burst), so
+                /// the server gate can cancel (subtract
+                /// the impulse delta) or rewrite.
+                previous: DVec3, cause: &'static str },
     /// Death started: health is 0, ActorEvent 3 + drops/XP were
     /// already emitted, and the corpse stays in the mob list
     /// for [`DEATH_TICKS`] ticks (fall-over animation) before
@@ -2014,7 +2146,30 @@ pub enum EntityEvent {
                velocity: DVec3, color: Option<i32> },
     SpawnItem { name: String, count: i32, position: DVec3, velocity: DVec3,
                 pickup_delay: i32, dimension: i32 },
+    /// Lane29 `entity.drop_item`: a mob-origin drop with its
+    /// source mob attached (death loot / guaranteed held /
+    /// pocket), so the server can gate the plugin event
+    /// (cancel = no spawn, item/count rewrite) before the
+    /// item entity exists. `SpawnItem` stays for sourceless
+    /// spawns (block/container/worldgen remainders, egg
+    /// laying, loot-pass remainders). Held drops from the
+    /// loot/tick passes (fox spit, allay deliver, dolphin
+    /// throw, piglin barter, equipment swap) still ride
+    /// `SpawnItem` and are attributed server-side by the
+    /// gated snapshot diff, because the bridge apply-back
+    /// that emits them has no source mob.
+    MobDropItem { mob_id: i64, kind: String, name: String,
+                  count: i32, position: DVec3, velocity: DVec3,
+                  pickup_delay: i32, dimension: i32,
+                  cause: String },
     SpawnXp { position: DVec3, total: i32, dimension: i32 },
+    /// Lane41: thrown-egg hit hatch decision (vanilla 1/8,
+    /// then 1/32 of hatches = 4). Server gates
+    /// player.egg_throw (cancel/mutate) before spawning;
+    /// non-player throwers hatch ungated.
+    EggThrow { player_id: Option<i64>, egg_id: i64,
+               position: DVec3, dimension: i32,
+               num_hatches: i32, hatching_type: String },
     SpawnProjectile { kind: String, position: DVec3, velocity: DVec3,
                       damage: f64, thrower: Option<TargetRef>,
                       dimension: i32, effect: Option<(String, i32, i64)> },
@@ -2057,7 +2212,31 @@ pub enum EntityEvent {
     MobRecolor { id: i64, color: i32 },
     XpPickup { player_id: i64, value: i32, orb_id: i64 },
     ItemPickup { item_id: i64, player_id: i64 },
+    /// Lane 36 (entity.pickup_arrow): a stuck arrow
+    /// (`in_ground`, shake expired, pickup status allows
+    /// this picker) is being touched by a player or a
+    /// can-pick-up-loot mob with an empty hand. The
+    /// server gates entity.pickup_arrow before
+    /// (cancelled = leave the arrow, item/pickup_status
+    /// rewrites honoured), then gives/equips the item
+    /// (creative-only arrows give nothing) and removes
+    /// the arrow, or leaves it when the inventory is
+    /// full. Emitted from the stuck-arrow tick, never
+    /// for a flying arrow.
+    ArrowPickup { arrow_id: i64, picker: TargetRef },
     RemoveItem { id: i64 },
+    /// Lane35 `entity.item_merge` proposal (gated tick only):
+    /// `source_id` would merge into `target_id`; nothing has
+    /// moved yet. Server gates before (cancel/count rewrite),
+    /// revalidates + applies via [`apply_item_merge`], then
+    /// fires after with the final moved count.
+    ItemMerge { source_id: i64, target_id: i64, dimension: i32 },
+    /// Lane35 `entity.item_despawn` proposal (gated tick
+    /// only): item age reached `despawn_ticks`; item is
+    /// still alive. Server gates before (cancel = age reset
+    /// to 0, age rewrite below the limit = keep at that age),
+    /// otherwise removes it and fires after.
+    ItemDespawn { id: i64, dimension: i32, despawn_ticks: u64 },
     RemoveProjectile { id: i64 },
     /// Firework rocket lifetime expiry (`velors_gameplay::fireworks`):
     /// pushed BEFORE the matching `RemoveProjectile`; the server
@@ -2077,12 +2256,551 @@ pub enum EntityEvent {
     /// preserving direction/hinge (server arm).
     SetDoorOpen { x: i32, y: i32, z: i32, open: bool,
                   dimension: i32 },
+    /// Lane 33 (entity.break_door): a door-breaker finished
+    /// pounding a wooden door (zombie family on hard,
+    /// raid vindicator; mobGriefing-gated in the goal).
+    /// The server gates entity.break_door before removing
+    /// BOTH halves (`y` is the lower half, `block` the door
+    /// name found); cancelled = door holds and the mob must
+    /// pound the full time again. Replaces the old pair of
+    /// ungated SetBlock(air) writes.
+    BreakDoor { id: i64, kind: String, x: i32, y: i32, z: i32,
+                block: String, dimension: i32 },
+    /// Lane 33 (entity.enter_block): a mob entered an
+    /// enter-effect cell (see [`enter_block_effect`]) during
+    /// this tick's physics. The server gates
+    /// entity.enter_block before the next tick's effect;
+    /// cancelled stamps `Mob::enter_block_suppressed`.
+    EnterBlock { id: i64, kind: String, x: i32, y: i32, z: i32,
+                 block: String, dimension: i32 },
     /// Bedrock find_mount: rider mob mounts vehicle mob
     /// (server arm sets rider_id + link packet).
     MobRide { rider_id: i64, vehicle_id: i64 },
     /// Bedrock skeleton_horse_trap trigger: lightning +
     /// trap riders at the horse (server arm).
     LightningTrap { id: i64, position: DVec3, dimension: i32 },
+    /// Lane32 entity.air_change deferred proposal (only
+    /// emitted when TickContext::air_gate): remaining-air
+    /// ticks from -> to (-20..=300, Bukkit amount = to);
+    /// damage>0 is the drowning/suffocation hit due when
+    /// to reaches -20. Server gates before applying either.
+    AirChange { id: i64, from: i32, to: i32, damage: f64,
+                cause: &'static str },
+    /// Lane 34 (entity.jump): a mob jump intent from the
+    /// single funnel [`request_jump`]. The velocity is NOT
+    /// applied in the entity tick; the server gates
+    /// entity.jump before (cancelled = no jump, velocity
+    /// rewrite honoured) and applies it before the next
+    /// tick's physics, then fires after with final values.
+    Jump { id: i64, kind: String, velocity: DVec3,
+           dimension: i32 },
+    /// Lane 37 (entity.slime_split): a size>1 slime/magma
+    /// cube died a split-allowed death. Children are NOT
+    /// spawned in the entity tick; the server gates
+    /// entity.slime_split before (cancelled = no children,
+    /// `count` rewrite honoured) and spawns `child_size`
+    /// cubes at the pre-rolled (position, velocity) pairs,
+    /// then fires after with the final spawned count/ids.
+    SlimeSplit { id: i64, kind: String, position: DVec3,
+                 dimension: i32, size: i32, child_size: i32,
+                 persistent: bool, natural: bool,
+                 custom_name: Option<String>,
+                 children: Vec<(DVec3, DVec3)> },
+    /// Lane 38 (entity.spell_cast): a vanilla spell cast
+    /// STARTED this tick (evoker vexes/fangs/wololo,
+    /// illusioner mirror+blindness, witch drink/throw).
+    /// Caster state (pending spell, cooldowns, drink
+    /// timer, held potion) is already applied so the
+    /// cast-start movement lock and timers behave
+    /// exactly as before; the cast's output events ride
+    /// bundled here instead of the main stream so the
+    /// server can gate the plugin before-phase first:
+    /// cancelled = undo the caster state
+    /// ([`SpellCastUndo`]) and drop the outputs, spell
+    /// rewrite = [`resolve_spell_cast`] adjusts state +
+    /// outputs, otherwise outputs are applied in order.
+    SpellCast(Box<SpellCast>),
+    /// Lane 40 (entity.sheep_regrow_wool): a sheared sheep
+    /// finished eating grass/tall grass. Wool is NOT
+    /// regrown in the entity tick (both sheared mirrors
+    /// stay true); the server gates the event before
+    /// (cancelled = stay sheared; the eaten block and any
+    /// baby age-up already stand, as in Bukkit) and only
+    /// then clears sheared + resends metadata, then fires
+    /// after.
+    SheepRegrowWool { id: i64, dimension: i32, color: i32,
+                      position: DVec3 },
+    /// Lane 40 (entity.uncollar): the owner used shears on
+    /// their unarmored tamed wolf (armored wolves keep the
+    /// vanilla armor-removal arm). Nothing is mutated in
+    /// the interact; the server gates the event before
+    /// (cancelled = keep collar/owner, shears undamaged;
+    /// `owner` rewrite to another online player transfers
+    /// instead of untaming) and applies via
+    /// [`apply_uncollar`], then fires after.
+    Uncollar { id: i64, dimension: i32, player_id: i64,
+               owner_id: i64, color: i32, position: DVec3 },
+    /// Lane53 entity.despawn natural proposal (only
+    /// when TickContext::despawn_gate): the mob would
+    /// despawn for `reason`; it is NOT dead yet.
+    /// Server gates before (cancelled = mob stays,
+    /// `despawn_gate_until` stamped +100t so the
+    /// proposal re-asks next cycle, not every tick;
+    /// reason rewrite honoured in the after payload),
+    /// then removes + fires after.
+    DespawnMob { id: i64, dimension: i32,
+                 reason: &'static str },
+    /// Lane53 entity.teleport natural mob teleport
+    /// (only when TickContext::teleport_gate):
+    /// enderman/shulker already moved `from` -> `to`
+    /// in this tick; server gates before (cancelled
+    /// = position restored to `from`, no sound/move
+    /// packet; to_position rewrite honoured), then
+    /// broadcasts the move (+ enderman sound) and
+    /// fires after. Portal travel does NOT emit
+    /// this (entity.portal/level_change own it).
+    MobTeleport { id: i64, kind: String, from: DVec3,
+                  to: DVec3, dimension: i32,
+                  cause: &'static str },
+    /// Lane53 entity.regain_health natural mob heal
+    /// (only when TickContext::heal_gate): heal is
+    /// NOT applied yet; server gates before
+    /// (cancelled = no heal, amount rewrite
+    /// clamped), applies, then fires after.
+    MobHeal { id: i64, amount: f64,
+              cause: &'static str },
+    /// Lane 31: villager profession change REQUEST (job-site
+    /// claim granting a profession, or job-site loss resetting
+    /// an unlocked/untraded profession to `none`). Entities
+    /// does NOT apply it: server.rs gates it through
+    /// `entity.villager_profession` before (cancelled = keep
+    /// `from`, profession rewrite honoured) and applies it the
+    /// same tick, so vanilla timing is unchanged with no
+    /// listeners. Same-profession workstation re-claim is not
+    /// a career change and never emits this.
+    VillagerProfession { id: i64, dimension: i32,
+        position: DVec3, from: &'static str, to: &'static str,
+        workstation: Option<[i32; 3]>, cause: &'static str },
+    /// Lane 31: trade-restock REQUEST (Work activity / Bedrock
+    /// work stamp, `VillagerState::restock_due`). Entities
+    /// does NOT restock: server.rs gates each used offer
+    /// through `entity.villager_replenish_trade` before
+    /// (cancelled = that offer stays used, result rewrite
+    /// honoured) and applies the restock the same tick.
+    VillagerRestock { id: i64, dimension: i32,
+        position: DVec3, day: i64 },
+}
+
+/// Lane 34 mob jump funnel: every voluntary mob jump
+/// (blocked-step jump, slime/magma/rabbit hop, breeze /
+/// spider / fox leap, passive-facade Jump, Bedrock-engine
+/// jump intent) routes here instead of writing velocity
+/// directly, so entity.jump can cancel/mutate it in
+/// server.rs. One pending jump per mob per tick: a second
+/// intent in the same tick is dropped (the first wins).
+/// Knockback, explosion/wind-burst launches, fish flop,
+/// levitation and swim/float rise are not jumps and do
+/// not funnel.
+pub fn request_jump(e: &mut Mob, velocity: DVec3,
+                    events: &mut Vec<EntityEvent>) {
+    if e.dead || e.pending_jump
+        || !velocity.iter().all(|v| v.is_finite())
+    {
+        return;
+    }
+    e.pending_jump = true;
+    events.push(EntityEvent::Jump {
+        id: e.runtime_id, kind: e.kind.clone(),
+        velocity, dimension: e.dimension,
+    });
+}
+
+/// Lane53 entity.despawn natural proposal funnel.
+/// Ungated: exact vanilla removal (dead + RemoveMob).
+/// Gated: emit DespawnMob for the server before gate
+/// and leave the mob alive; a plugin cancel stamps
+/// `despawn_gate_until` (+100t) so this returns false
+/// (mob ticks on, no re-proposal spam) until then.
+/// True = caller stops this mob's tick as before.
+pub fn propose_despawn(e: &mut Mob, ctx: &TickContext,
+                       events: &mut Vec<EntityEvent>,
+                       reason: &'static str) -> bool {
+    if ctx.despawn_gate {
+        if ctx.tick < e.despawn_gate_until {
+            return false;
+        }
+        events.push(EntityEvent::DespawnMob {
+            id: e.runtime_id, dimension: e.dimension,
+            reason,
+        });
+        return true;
+    }
+    e.dead = true;
+    e.death_ticks = DEATH_TICKS;
+    events.push(EntityEvent::RemoveMob { id: e.runtime_id });
+    true
+}
+
+/// Lane53 entity.regain_health natural mob heal
+/// funnel. Ungated: heal now (vanilla). Gated: emit
+/// MobHeal; server gates cancel/amount, then applies.
+pub fn mob_heal(e: &mut Mob, amount: f64,
+                cause: &'static str, ctx: &TickContext,
+                events: &mut Vec<EntityEvent>) {
+    if amount <= 0.0 || e.dead {
+        return;
+    }
+    if ctx.heal_gate {
+        events.push(EntityEvent::MobHeal {
+            id: e.runtime_id, amount, cause });
+    } else {
+        velors_world::attribute_health::bedrock_living_heal(
+            &mut e.health, &mut e.absorption,
+            e.max_health, e.dead, amount);
+    }
+}
+
+/// Horse-family mounts with a charged jump (vanilla
+/// AbstractHorse): horse, donkey, mule and the undead
+/// horses. Camel dash, pig/strider steering and llama
+/// have no charged jump.
+pub fn is_horse_family(short: &str) -> bool {
+    matches!(short, "horse" | "donkey" | "mule"
+             | "skeleton_horse" | "zombie_horse")
+}
+
+/// Vanilla horse jump charge: holding jump raises the
+/// charge 0.1 per tick to full (1.0) in 10 ticks; the
+/// released power is that charge (Paper HorseJumpEvent
+/// power 0..1).
+pub fn horse_jump_power(charge_ticks: u32) -> f64 {
+    (f64::from(charge_ticks) * 0.1).clamp(0.0, 1.0)
+}
+
+/// Vanilla pending-jump scale from released power
+/// (AbstractHorse.onPlayerJump, power as 0..1): at/above
+/// 0.9 the scale is 1.0, below it is 0.4 + 0.4*power/0.9.
+pub fn horse_jump_scale(power: f64) -> f64 {
+    let power = if power.is_finite() {
+        power.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if power >= 0.9 {
+        1.0
+    } else {
+        0.4 + 0.4 * power / 0.9
+    }
+}
+
+/// Vanilla horse jump velocity: vertical =
+/// jump_strength * scale; holding forward adds a
+/// 0.4*scale impulse along the mount yaw. Horizontal
+/// velocity otherwise carries over.
+pub fn horse_jump_velocity(
+    current: DVec3, jump_strength: f64, power: f64,
+    yaw_deg: f64, forward: bool,
+) -> DVec3 {
+    let scale = horse_jump_scale(power);
+    let strength = if jump_strength.is_finite() {
+        jump_strength.clamp(0.0, 2.0)
+    } else {
+        0.7
+    };
+    let mut v = [current[0], strength * scale, current[2]];
+    if forward {
+        let yaw = yaw_deg.to_radians();
+        v[0] += -yaw.sin() * 0.4 * scale;
+        v[2] += yaw.cos() * 0.4 * scale;
+    }
+    v
+}
+
+/// Vanilla cube child size: a cube of size > 1 splits into
+/// cubes of half its size (4 -> 2 -> 1); size 1 (the
+/// smallest, the only size that drops slime balls / magma
+/// cream) never splits.
+pub fn slime_child_size(size: i32) -> Option<i32> {
+    (size > 1).then(|| (size / 2).max(1))
+}
+
+/// Resize the pre-rolled split children to a plugin-rewritten
+/// `count`: fewer truncates, more cycles the rolled pairs
+/// with each extra cycle rotated 90 degrees around the
+/// parent position (position offset and velocity alike), so
+/// added children spread instead of stacking on the rolled
+/// spots. `count` is clamped by the caller (0..=64); 0 = no
+/// children. The rolled pairs are returned unchanged when
+/// `count` equals their length (the no-plugin path).
+pub fn slime_split_children(
+    rolled: &[(DVec3, DVec3)], count: usize, position: DVec3,
+) -> Vec<(DVec3, DVec3)> {
+    if rolled.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    (0..count).map(|i| {
+        let (pos, vel) = rolled[i % rolled.len()];
+        let cycle = i / rolled.len();
+        if cycle == 0 {
+            return (pos, vel);
+        }
+        let (dx, dz) = (pos[0] - position[0],
+                        pos[2] - position[2]);
+        let (dx, dz, vx, vz) = match cycle % 4 {
+            1 => (-dz, dx, -vel[2], vel[0]),
+            2 => (-dx, -dz, -vel[0], -vel[2]),
+            3 => (dz, -dx, vel[2], -vel[0]),
+            _ => (dx, dz, vel[0], vel[2]),
+        };
+        ([position[0] + dx, pos[1], position[2] + dz],
+         [vx, vel[1], vz])
+    }).collect()
+}
+
+/// One started spell cast awaiting the server-side
+/// plugin gate (see `EntityEvent::SpellCast`).
+#[derive(Clone, Debug)]
+pub struct SpellCast {
+    pub caster_id: i64,
+    /// Caster short kind (`evocation_illager`,
+    /// `illusioner`, `witch`).
+    pub kind: String,
+    /// Canonical spell name: evoker `vexes`/`fangs`/
+    /// `wololo`, illusioner `mirror_blindness`, witch
+    /// `throw_<potion>`/`drink_<potion>`.
+    pub spell: String,
+    /// Cast target (wololo: the stored sheep).
+    pub target: Option<TargetRef>,
+    pub position: DVec3,
+    pub dimension: i32,
+    /// Output events in original emission order
+    /// (prepare sound / clones+blindness / projectile
+    /// or drink actor event + metadata).
+    pub outputs: Vec<EntityEvent>,
+    pub undo: SpellCastUndo,
+}
+
+/// Caster state from before the cast started, restored
+/// verbatim when a plugin cancels the cast (so a
+/// cancelled cast consumes no cooldown and leaves no
+/// pending spell / drink timer / held potion).
+#[derive(Clone, Debug)]
+pub enum SpellCastUndo {
+    Evoker {
+        cooldowns: crate::mob_hostile::EvokerSpellCooldowns,
+    },
+    Illusioner { shoot_cooldown: i64 },
+    Witch {
+        shoot_cooldown: i64,
+        held_item: Option<String>,
+        target: Option<TargetRef>,
+        angry: bool,
+    },
+}
+
+/// Canonical form of a plugin-requested spell rewrite
+/// for this cast, or `None` when the rewrite is not a
+/// spell this caster can cast in this situation
+/// (unknown name, other family, witch drink<->throw
+/// swap, evoker wololo without a stored sheep, or a
+/// targeted evoker spell from targetless wololo) — the
+/// caller then keeps the original spell. Bare witch
+/// potion names keep the original throw/drink prefix.
+fn canonical_spell_rewrite(cast: &SpellCast,
+                           requested: &str) -> Option<String> {
+    let req = requested.trim().to_ascii_lowercase()
+        .replace(['-', ' '], "_");
+    let req = req.strip_prefix("minecraft:")
+        .unwrap_or(&req).to_string();
+    match cast.kind.as_str() {
+        "evocation_illager" => match req.as_str() {
+            "vexes" | "summon_vex" | "summon_vexes"
+                if cast.spell != "wololo" =>
+                Some("vexes".into()),
+            "fangs" if cast.spell != "wololo" =>
+                Some("fangs".into()),
+            "wololo" if cast.spell == "wololo" =>
+                Some("wololo".into()),
+            _ => None,
+        },
+        "illusioner" => match req.as_str() {
+            "mirror" | "blindness" | "mirror_blindness" =>
+                Some(req),
+            _ => None,
+        },
+        "witch" => {
+            let (prefix, potions): (&str, &[&str]) =
+                if cast.spell.starts_with("throw_") {
+                    ("throw", &["poison", "slowness",
+                        "weakness", "harming", "healing",
+                        "regeneration"])
+                } else {
+                    ("drink", &["water_breathing",
+                        "fire_resistance", "healing",
+                        "swiftness"])
+                };
+            let potion = req.strip_prefix(&format!("{prefix}_"))
+                .unwrap_or(&req);
+            potions.contains(&potion)
+                .then(|| format!("{prefix}_{potion}"))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a started cast against the plugin gate.
+/// `cancelled` restores the pre-cast caster state and
+/// returns `None` (no outputs, no after phase).
+/// Otherwise returns the final spell name (the rewrite
+/// when valid, else the original) and the outputs to
+/// apply in order, adjusting caster state for a
+/// rewrite: evoker pending spell + cooldown slot +
+/// prepare sound swap, illusioner outputs filtered to
+/// mirror-only / blindness-only, witch throw splash
+/// effect / drink timer potion swapped in place
+/// (drink expiry preserved). A caster that died or
+/// vanished before the gate resolves to `None`.
+pub fn resolve_spell_cast(mob: &mut Mob, cast: SpellCast,
+                          requested: Option<&str>,
+                          cancelled: bool, now: u64)
+    -> Option<(String, Vec<EntityEvent>)>
+{
+    if mob.runtime_id != cast.caster_id || mob.dead {
+        return None;
+    }
+    if cancelled {
+        match cast.undo {
+            SpellCastUndo::Evoker { cooldowns } => {
+                mob.evoker_pending = None;
+                mob.evoker_pending_target = None;
+                mob.evoker_cooldowns = cooldowns;
+            }
+            SpellCastUndo::Illusioner { shoot_cooldown } => {
+                mob.shoot_cooldown = shoot_cooldown;
+            }
+            SpellCastUndo::Witch { shoot_cooldown,
+                    held_item, target, angry } => {
+                mob.shoot_cooldown = shoot_cooldown;
+                mob.held_item = held_item;
+                mob.target = target;
+                mob.angry = angry;
+                mob.brain.erase("witch_drinking");
+            }
+        }
+        return None;
+    }
+    let spell = requested
+        .and_then(|r| canonical_spell_rewrite(&cast, r))
+        .unwrap_or_else(|| cast.spell.clone());
+    if spell == cast.spell {
+        return Some((spell, cast.outputs));
+    }
+    let outputs = match cast.kind.as_str() {
+        "evocation_illager" => {
+            let evoker_spell = match spell.as_str() {
+                "vexes" => crate::mob_hostile::EvokerSpell::Vexes,
+                _ => crate::mob_hostile::EvokerSpell::Fangs,
+            };
+            let (_, _, interval, sound) =
+                crate::mob_hostile::evoker_spell_timing(
+                    evoker_spell);
+            if let SpellCastUndo::Evoker { cooldowns } =
+                cast.undo
+            {
+                mob.evoker_cooldowns = cooldowns;
+            }
+            match evoker_spell {
+                crate::mob_hostile::EvokerSpell::Vexes =>
+                    mob.evoker_cooldowns.vexes = i64::from(interval),
+                crate::mob_hostile::EvokerSpell::Fangs =>
+                    mob.evoker_cooldowns.fangs = i64::from(interval),
+                crate::mob_hostile::EvokerSpell::Wololo => {}
+            }
+            mob.evoker_pending = Some(
+                crate::mob_hostile::EvokerPendingSpell::start(
+                    evoker_spell, None));
+            vec![EntityEvent::Sound {
+                name: sound.to_string(),
+                position: cast.position, volume: 1.0,
+                pitch: 1.0, dimension: cast.dimension,
+            }]
+        }
+        "illusioner" => cast.outputs.into_iter()
+            .filter(|out| match spell.as_str() {
+                "mirror" => matches!(out,
+                    EntityEvent::SpawnMob { .. }),
+                "blindness" => matches!(out,
+                    EntityEvent::PlayerEffect { .. }),
+                _ => true,
+            }).collect(),
+        "witch" if spell.starts_with("throw_") => {
+            let potion = format!("minecraft:{}",
+                &spell["throw_".len()..]);
+            cast.outputs.into_iter().map(|out| match out {
+                EntityEvent::SpawnProjectile {
+                    kind, position, velocity, damage,
+                    thrower, dimension, ..
+                } => EntityEvent::SpawnProjectile {
+                    kind, position, velocity, damage,
+                    thrower, dimension,
+                    effect: witch_splash_effect(&potion),
+                },
+                other => other,
+            }).collect()
+        }
+        "witch" => {
+            // Drink swap: same timer, new potion code.
+            let potion = format!("minecraft:{}",
+                &spell["drink_".len()..]);
+            match mob.brain.get("witch_drinking", now) {
+                Some(mem) => {
+                    mob.brain.set_value(
+                        "witch_drinking", None,
+                        Some(cast.position), now,
+                        mem.expires.saturating_sub(now),
+                        witch_drink_code(&potion));
+                    cast.outputs
+                }
+                // Timer already gone: keep the original
+                // spell rather than claim the swap.
+                None => return Some((cast.spell, cast.outputs)),
+            }
+        }
+        _ => cast.outputs,
+    };
+    Some((spell, outputs))
+}
+
+/// Apply an uncollar the server has gated: `new_owner`
+/// `Some` transfers the tamed wolf (collar, sitting and
+/// tamed health kept); `None` untames it -- owner and the
+/// tamed tag cleared (so the TAMED flag / collar stop
+/// rendering), sitting/target cleared, max health back to
+/// the wild wolf's 8 with health clamped. Persistence is
+/// kept, so a released wolf does not despawn on the spot.
+/// Collar colour value is kept in storage (invisible while
+/// wild); shears durability is the server's DamageHeld.
+pub fn apply_uncollar(e: &mut Mob, new_owner: Option<i64>) {
+    match new_owner {
+        Some(owner) => {
+            e.owner = Some(owner);
+            e.tags.insert("velors:tamed".into());
+            e.persistent = true;
+        }
+        None => {
+            e.owner = None;
+            e.tags.remove("velors:tamed");
+            e.sitting = false;
+            e.passive.animal.sitting = false;
+            e.passive.animal.ordered_to_sit = false;
+            e.target = None;
+            e.angry = false;
+            e.brain.anger = 0;
+            e.passive.animal.anger = 0;
+            e.max_health = 8.0;
+            e.health = e.health.min(e.max_health);
+        }
+    }
 }
 
 /// AddActor/RemoveActor visibility hysteresis (Python
@@ -3407,6 +4125,13 @@ pub struct Mob {
     /// in/out of this, it never persists its own copy).
     pub piglin: PiglinState,
     pub door_progress: i64,
+    /// Lane 33: enter-effect cell the mob is inside
+    /// (dimension, x, y, z, effect block), detected at tick
+    /// end; `enter_block_suppressed` = a plugin cancelled
+    /// entity.enter_block for this cell (no enter effect
+    /// while inside it). See `enter_effect_active`.
+    pub enter_block: Option<(i32, i32, i32, i32, String)>,
+    pub enter_block_suppressed: bool,
     pub home: DVec3,
     pub burst: i32,
     pub charge: i32,
@@ -3419,9 +4144,18 @@ pub struct Mob {
     pub hop_cooldown: i64,
     pub air_ticks: i64,
     pub despawn_idle: u64,
+    /// Lane53: tick until which a plugin-cancelled
+    /// natural despawn is not re-proposed (server
+    /// stamps +100 on cancel; 0 = propose freely).
+    pub despawn_gate_until: u64,
     /// Piglin: 1 = crossbow variant.
     pub variant: i32,
     pub jump_cooldown: i64,
+    /// Lane 34: a jump intent is queued for the server
+    /// entity.jump gate this tick (see [`request_jump`]);
+    /// cleared by the server on apply/cancel and at the
+    /// start of the next entity tick.
+    pub pending_jump: bool,
     pub los_until: u64,
     pub los_result: bool,
     pub los_goal: Option<(i64, i64)>,
@@ -3444,6 +4178,12 @@ pub struct Mob {
     /// rider, if any. Physics + seat sync live in server.rs
     /// (`tick_vehicles`); the generic gravity tick skips vehicles.
     pub rider_id: Option<i64>,
+    /// Lane 48 vehicle pickup: runtime id of the vehicle this
+    /// mob is riding as a passenger (minecart auto-pickup), if
+    /// any. The vehicle tick owns seat sync; the mob tick
+    /// freezes AI/physics while set. Session-only (not
+    /// persisted): a reload frees the mob beside the cart.
+    pub passenger_of: Option<i64>,
     /// Boat bubble-column countdown (`velors_gameplay::boats::BubbleColumn`,
     /// single owner): ticked in `server::tick_one_vehicle` while the
     /// hull is over a bubble column; default for every other actor.
@@ -3822,15 +4562,19 @@ impl Mob {
             stuck_ticks: 0, strafe_dir: 1, teleport_cooldown: 0,
             held_block: None, barter_loot: None,
             piglin: PiglinState::default(), door_progress: 0,
+            enter_block: None, enter_block_suppressed: false,
             home: position, burst: 0, charge: 0, xp_value,
             fall_distance: 0.0, in_love: false, climbing: false,
             admire_until: 0, look_target: None, hop_cooldown: 0,
-            air_ticks: 0, despawn_idle: 0, variant, jump_cooldown: 0,
+            air_ticks: 0, despawn_idle: 0, despawn_gate_until: 0,
+            variant, jump_cooldown: 0,
+            pending_jump: false,
             los_until: 0, los_result: false, los_goal: None,
             held_item: None, armor: [None, None, None, None],
             knockback_resistance: 0.0, can_pick_up_loot: false,
             target_last_seen: 0, target_last_known: None,
-            rider_id: None, boat_bubble: Default::default(),
+            rider_id: None, passenger_of: None,
+            boat_bubble: Default::default(),
             boat_hurt: Default::default(),
             boat_submersion: Default::default(),
             cart_hurt: Default::default(),
@@ -3987,8 +4731,14 @@ impl Mob {
             let stack = ItemStack::new(held.clone(), 1, 0);
             out.push(mob_equipment_raw(self.runtime_id, Some(&stack),
                                        0, 0, 0));
+        } else if self.short == "armor_stand" {
+            // Lane41: empty-hand packet so taking the held
+            // item off a stand clears it client-side.
+            out.push(mob_equipment_raw(self.runtime_id, None,
+                                       0, 0, 0));
         }
-        if self.armor.iter().any(|a| a.is_some()) {
+        if self.armor.iter().any(|a| a.is_some())
+            || self.short == "armor_stand" {
             let mut armor: [Option<ItemStack>; 4] =
                 std::array::from_fn(|i| self.armor[i].as_ref()
                     .map(|n| ItemStack::new(n.clone(), 1, 0)));
@@ -4442,6 +5192,196 @@ pub fn is_vehicle(short: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Lane 48: vanilla vehicle collision (vehicle.collide_entity /
+// vehicle.collide_block). Pure rules only; server.rs
+// `tick_one_vehicle` owns the production caller, the plugin
+// before/after gates and every output effect (push velocity,
+// mob pickup mount + link packet, block-hit velocity response).
+// ---------------------------------------------------------------------------
+
+/// Non-living actor shorts a vehicle never pushes or picks up
+/// (vanilla pushable selector: living entities plus other
+/// vehicles; items/projectiles/hanging objects are not pushed).
+pub fn vehicle_collidable_mob(short: &str, attached_face: i32)
+    -> bool
+{
+    if attached_face >= 0 {
+        return false;
+    }
+    !matches!(short,
+        "item" | "xp_orb" | "experience_orb" | "arrow"
+        | "thrown_trident" | "snowball" | "egg" | "ender_pearl"
+        | "splash_potion" | "lingering_potion" | "xp_bottle"
+        | "fishing_hook" | "llama_spit" | "small_fireball"
+        | "shulker_bullet" | "wither_skull"
+        | "wither_skull_dangerous" | "fireball"
+        | "dragon_fireball" | "tnt" | "falling_block"
+        | "painting" | "item_frame" | "glow_item_frame"
+        | "ender_crystal" | "end_crystal" | "lightning_bolt"
+        | "area_effect_cloud" | "fireworks_rocket"
+        | "leash_knot" | "eye_of_ender_signal")
+}
+
+/// Vehicle/entity contact test: AABB overlap with the vanilla
+/// 0.2 horizontal inflate (`pushAndPickupEntities` /
+/// boat `pushEntities` search box), vertical overlap strict.
+/// Corrupt (non-finite / non-positive size) inputs never collide.
+pub fn vehicle_collision_overlap(
+    vehicle_pos: DVec3, vehicle_width: f64, vehicle_height: f64,
+    other_pos: DVec3, other_width: f64, other_height: f64,
+) -> bool {
+    let finite = vehicle_pos.iter().chain(other_pos.iter())
+        .all(|v| v.is_finite())
+        && [vehicle_width, vehicle_height,
+            other_width, other_height]
+            .iter().all(|v| v.is_finite() && *v > 0.0);
+    if !finite {
+        return false;
+    }
+    let reach = (vehicle_width + other_width) / 2.0 + 0.2;
+    (other_pos[0] - vehicle_pos[0]).abs() < reach
+        && (other_pos[2] - vehicle_pos[2]).abs() < reach
+        && other_pos[1] < vehicle_pos[1] + vehicle_height
+        && vehicle_pos[1] < other_pos[1] + other_height
+}
+
+/// Vanilla minecart pickup instead of push
+/// (`AbstractMinecart.pushAndPickupEntities`): an empty cart
+/// offers a living non-player mob a ride; iron golems always
+/// push, warden/wither/ender dragon never ride, boats never
+/// auto-pick-up, players click to board, and an entity that is
+/// already a passenger is never re-picked-up.
+pub fn vehicle_pickup_eligible(
+    is_boat: bool, cart_empty: bool, hit_short: &str,
+    hit_is_player: bool, hit_is_passenger: bool,
+) -> bool {
+    !is_boat && cart_empty && !hit_is_player
+        && !hit_is_passenger && !is_vehicle(hit_short)
+        && vehicle_collidable_mob(hit_short, -1)
+        && !matches!(hit_short,
+            "iron_golem" | "warden" | "wither" | "ender_dragon")
+}
+
+/// Push exchange for one vehicle/entity contact: the vehicle
+/// loses `push` (`velors_gameplay::minecarts::cart_push_from`,
+/// the `AbstractMinecart.push` formula, also used for the boat
+/// hull shove) and the hit entity gains a quarter of it back
+/// (`push_quarter`). `None` at (near-)exact centre overlap:
+/// no direction to push in, though a pickup may still happen.
+pub fn vehicle_collision_push(
+    hit_pos: DVec3, vehicle_pos: DVec3,
+) -> Option<((f64, f64), (f64, f64))> {
+    let push = velors_gameplay::minecarts::cart_push_from(
+        velors_core::geometry::Vec3::new(
+            hit_pos[0], hit_pos[1], hit_pos[2]),
+        velors_core::geometry::Vec3::new(
+            vehicle_pos[0], vehicle_pos[1], vehicle_pos[2]))?;
+    Some((push, velors_gameplay::minecarts::push_quarter(push)))
+}
+
+/// Candidate block cells a vehicle hit, in probe order, for
+/// naming the real block in `vehicle.collide_block`: the cell
+/// just past the AABB face on each hit axis (direction from the
+/// pre-hit velocity sign; a zero-velocity hit axis probes both
+/// faces), across the AABB's span on the other axes. The caller
+/// picks the first solid candidate; an empty result means the
+/// hit flags named no axis.
+pub fn vehicle_block_hit_cells(
+    pos: DVec3, width: f64, height: f64, pre_vel: DVec3,
+    hit_x: bool, hit_z: bool, hit_down: bool, hit_up: bool,
+) -> Vec<[i32; 3]> {
+    if !pos.iter().chain(pre_vel.iter()).all(|v| v.is_finite())
+        || !width.is_finite() || width <= 0.0
+        || !height.is_finite() || height <= 0.0
+    {
+        return Vec::new();
+    }
+    let half = width / 2.0;
+    let span = |centre: f64, half: f64| {
+        (centre - half + 0.001).floor() as i32
+            ..=(centre + half - 0.001).floor() as i32
+    };
+    let y_span = pos[1].floor() as i32
+        ..=(pos[1] + height - 0.001).floor() as i32;
+    let mut cells = Vec::new();
+    let mut push_cell = |cell: [i32; 3]| {
+        if !cells.contains(&cell) {
+            cells.push(cell);
+        }
+    };
+    if hit_x {
+        let faces: &[f64] = if pre_vel[0] > 0.0 {
+            &[pos[0] + half + 0.01]
+        } else if pre_vel[0] < 0.0 {
+            &[pos[0] - half - 0.01]
+        } else {
+            &[pos[0] + half + 0.01, pos[0] - half - 0.01]
+        };
+        for face in faces {
+            for by in y_span.clone() {
+                for bz in span(pos[2], half) {
+                    push_cell([face.floor() as i32, by, bz]);
+                }
+            }
+        }
+    }
+    if hit_z {
+        let faces: &[f64] = if pre_vel[2] > 0.0 {
+            &[pos[2] + half + 0.01]
+        } else if pre_vel[2] < 0.0 {
+            &[pos[2] - half - 0.01]
+        } else {
+            &[pos[2] + half + 0.01, pos[2] - half - 0.01]
+        };
+        for face in faces {
+            for by in y_span.clone() {
+                for bx in span(pos[0], half) {
+                    push_cell([bx, by, face.floor() as i32]);
+                }
+            }
+        }
+    }
+    if hit_down {
+        let by = (pos[1] - 0.01).floor() as i32;
+        for bx in span(pos[0], half) {
+            for bz in span(pos[2], half) {
+                push_cell([bx, by, bz]);
+            }
+        }
+    }
+    if hit_up {
+        let by = (pos[1] + height + 0.01).floor() as i32;
+        for bx in span(pos[0], half) {
+            for bz in span(pos[2], half) {
+                push_cell([bx, by, bz]);
+            }
+        }
+    }
+    cells
+}
+
+/// Default post-hit velocity for `vehicle.collide_block`: the
+/// hit axes stop (down only while falling, up only while
+/// rising); untouched axes keep their velocity so the vehicle
+/// slides along the block.
+pub fn vehicle_block_hit_velocity(
+    pre_vel: DVec3, hit_x: bool, hit_z: bool,
+    hit_down: bool, hit_up: bool,
+) -> DVec3 {
+    let mut vel = pre_vel;
+    if hit_x {
+        vel[0] = 0.0;
+    }
+    if hit_z {
+        vel[2] = 0.0;
+    }
+    if (hit_down && vel[1] < 0.0) || (hit_up && vel[1] > 0.0) {
+        vel[1] = 0.0;
+    }
+    vel
+}
+
+// ---------------------------------------------------------------------------
 // Primed TNT (072): vanilla Bedrock 1.21.50 values. The actor is a
 // generic (non-MOB_DEFS) Mob with short == "tnt"; `fuse` counts down.
 // ---------------------------------------------------------------------------
@@ -4579,6 +5519,19 @@ pub fn is_attached_object(short: &str) -> bool {
 
 /// Entity metadata bytes (Python `mob_metadata_bytes`), incl. count
 /// varuint, ready for `ActorState::metadata` / SetActorData.
+/// Lane41 armor-stand pose index (0..13) from its tag.
+pub fn armor_stand_pose(e: &Mob) -> i64 {
+    e.tags.iter()
+        .find_map(|t| t.strip_prefix("velors:armor_stand_pose:"))
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0).rem_euclid(13)
+}
+pub fn set_armor_stand_pose(e: &mut Mob, pose: i64) {
+    e.tags.retain(|t| !t.starts_with("velors:armor_stand_pose:"));
+    e.tags.insert(format!(
+        "velors:armor_stand_pose:{}", pose.rem_euclid(13)));
+}
+
 pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     let d = e.def();
     // CAN_SHOW_NAMETAG=14, BREATHING=35, HAS_COLLISION=48,
@@ -4823,6 +5776,12 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
         enc(64, 2, &move |w| { w.varint(peek); });
         enc(65, 0, &|w| { w.u8(0); });
     }
+    if e.short == "armor_stand" {
+        // ARMOR_STAND_POSE (key 78, int): pose index cycled
+        // by sneak-interact, stored as a tag (lane41).
+        let pose = armor_stand_pose(e);
+        enc(78, 2, &move |w| { w.varint(pose); });
+    }
     if e.short == "xp_orb" || e.short == "experience_orb" {
         let v = e.xp_value as i64;
         enc(15, 2, &|w| { w.varint(v); }); // EXPERIENCE_VALUE
@@ -4861,12 +5820,16 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
             enc(2, 2, &move |w| { w.varint(rotation); });
         }
     }
-    if is_vehicle(&e.short) {
+    if is_vehicle(&e.short) || is_rideable(&e.short) {
         // SEAT_OFFSET (key 56, vec3): where the rider sits
         // relative to the vehicle origin. Boat driver sits
         // slightly forward, minecart rider centred; both raised
         // so the sitting pose clears the hull/cart rim.
-        let seat: [f32; 3] = if e.short.contains("boat") {
+        // Lane 34: rideable mobs seat at 3/4 height (horse
+        // saddle height), centred.
+        let seat: [f32; 3] = if is_rideable(&e.short) {
+            [0.0, (e.height() * 0.75) as f32, 0.0]
+        } else if e.short.contains("boat") {
             // Velors boats seat constants (single owner).
             [0.0,
              velors_gameplay::boats::SEAT_HEIGHT as f32,
@@ -4924,6 +5887,69 @@ impl ItemEntity {
     }
 }
 
+/// Vanilla AbstractArrow pickup status (lane 36).
+/// `Allowed`: any non-spectator player picks the stuck
+/// arrow up and gains the item (full inventory leaves
+/// it); a can-pick-up-loot mob with an empty hand may
+/// take it as held loot. `CreativeOnly`: only a
+/// creative player may touch it, and gains no item
+/// (creative-shot and Infinity arrows, so they cannot
+/// be duplicated). `Disallowed`: nobody picks it up
+/// (mob-shot arrows). Defaults by shooter in
+/// [`Projectile::new`]: mob = Disallowed, player or
+/// dispenser/summon (no thrower) = Allowed; the bow
+/// release site downgrades creative/Infinity shots to
+/// CreativeOnly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowPickup {
+    Disallowed,
+    Allowed,
+    CreativeOnly,
+}
+impl ArrowPickup {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ArrowPickup::Disallowed => "disallowed",
+            ArrowPickup::Allowed => "allowed",
+            ArrowPickup::CreativeOnly => "creative_only",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disallowed" | "none" | "never" => {
+                Some(ArrowPickup::Disallowed)
+            }
+            "allowed" | "allow" | "survival" => {
+                Some(ArrowPickup::Allowed)
+            }
+            "creative_only" | "creative" => {
+                Some(ArrowPickup::CreativeOnly)
+            }
+            _ => None,
+        }
+    }
+    /// May a player in `gamemode` (0 survival, 1
+    /// creative, 2 adventure, 3 spectator) touch it?
+    pub fn player_can(self, gamemode: i32) -> bool {
+        match self {
+            ArrowPickup::Allowed => gamemode != 3,
+            ArrowPickup::CreativeOnly => gamemode == 1,
+            ArrowPickup::Disallowed => false,
+        }
+    }
+    /// Mobs only ever take Allowed arrows (loot), never
+    /// creative-only or disallowed ones.
+    pub fn mob_can(self) -> bool {
+        self == ArrowPickup::Allowed
+    }
+    /// Does this pickup put the item in the player's
+    /// inventory? Allowed yes; creative-only removal
+    /// gives nothing (vanilla playerTouch).
+    pub fn gives_item(self) -> bool {
+        self == ArrowPickup::Allowed
+    }
+}
+
 /// Arrow / snowball / egg / ender pearl / fishing hook / fireball /
 /// splash potion / shulker bullet (Python `Projectile`).
 #[derive(Clone, Debug)]
@@ -4956,6 +5982,24 @@ pub struct Projectile {
     /// `Projectile::new`; loyalty raised by the player throw site);
     /// `None` for every other projectile.
     pub trident: Option<velors_gameplay::trident::BedrockTrident>,
+    /// Lane 36 arrow pickup status (see [`ArrowPickup`]);
+    /// only meaningful for `minecraft:arrow`.
+    pub pickup: ArrowPickup,
+    /// Item a pickup yields (plain/tipped/spectral
+    /// arrow as launched; plugin item rewrite may
+    /// replace it at the pickup gate).
+    pub arrow_item: String,
+    /// Vanilla shakeTime after sticking (7 ticks):
+    /// no pickup while > 0. The server also re-arms
+    /// it as a short retry delay after a cancelled /
+    /// inventory-full pickup attempt.
+    pub shake_ticks: i32,
+    /// Ticks spent stuck in a block (vanilla life):
+    /// despawn past 1200, reset when it falls loose.
+    pub in_ground_ticks: u64,
+    /// Solid cell the arrow stuck into; when that cell
+    /// stops being solid the arrow falls loose.
+    pub stuck_cell: Option<[i32; 3]>,
     pub dead: bool,
     pub rng: Rng,
 }
@@ -4968,12 +6012,20 @@ impl Projectile {
             velors_gameplay::trident::BedrockTrident::thrown(
                 0, !matches!(thrower, Some(TargetRef::Mob(_))))
         });
+        let pickup = if matches!(thrower, Some(TargetRef::Mob(_))) {
+            ArrowPickup::Disallowed
+        } else {
+            ArrowPickup::Allowed
+        };
         Projectile {
             runtime_id, kind,
             position, velocity,
             age: 0, thrower, damage, in_ground: false, on_ground: false,
             catch_tick: None, fishing_lure: 0, dimension, effect: None,
-            homing_target: None, firework: None, trident, dead: false,
+            homing_target: None, firework: None, trident,
+            pickup, arrow_item: "minecraft:arrow".into(),
+            shake_ticks: 0, in_ground_ticks: 0, stuck_cell: None,
+            dead: false,
             rng: Rng::new((runtime_id as u64).wrapping_mul(0xA24B_AED4_963E_E407)),
         }
     }
@@ -6647,6 +7699,7 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
         // Explosion keeps the blast shape: impulse added
         // without halving (direction already in kx/kz).
         let mag = (kx * kx + kz * kz).sqrt();
+        let previous = e.velocity;
         if cause == "explosion" {
             e.velocity[0] += kx * (1.0 - resist);
             e.velocity[1] += mag * 0.5 * (1.0 - resist);
@@ -6668,6 +7721,12 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
         // early returns above and knockback=None emit none.
         events.push(EntityEvent::MobMotion {
             id: e.runtime_id, velocity: e.velocity,
+            previous,
+            cause: if cause == "explosion" {
+                "explosion"
+            } else {
+                "knockback"
+            },
         });
     }
     // Villager gossip: hitting a villager is queued as
@@ -6783,7 +7842,7 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
                                 e.health, e.max_health))
                     {
                         if let Some(w) = world {
-                            shulker_teleport(e, w, &mut events);
+                            shulker_teleport(e, w, ctx, &mut events);
                         }
                     }
                     // Silverfish wake: a survived hit calls
@@ -6834,12 +7893,13 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
 /// Vanilla: `/kill` (cause `"command"` from the server kill
 /// path, `"kill"`/`"generic_kill"` aliases) and void deaths
 /// (`"void"`/`"out_of_world"`) remove the cube whole — no
-/// split. The peaceful purge never reaches [`kill_mob`] (it
+/// split, and neither does a despawn removal. The peaceful
+/// purge never reaches [`kill_mob`] (it
 /// marks dead + RemoveMob in `tick_mobs_impl`), so it stays
 /// no-split without a cause here.
 fn cube_split_allowed(cause: &str) -> bool {
     !matches!(cause, "void" | "out_of_world" | "kill"
-              | "generic_kill")
+              | "generic_kill" | "despawn")
         && !cause.starts_with("command")
 }
 
@@ -6920,22 +7980,32 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
     if let Some(s) = sound_event(e, "death", 1.0, None) {
         events.push(s);
     }
+    // Vanilla split: size > 1 slime/magma cube dies into
+    // 2..=4 children of half size (cube_split_count inside
+    // cube_tick_decision), inheriting persistence/natural
+    // and the custom name. The children ride one
+    // SlimeSplit intent so server.rs can gate
+    // entity.slime_split (cancel / count rewrite) before
+    // any child spawns; drops below stay smallest-only.
     if matches!(e.short.as_str(), "slime" | "magma_cube")
-        && e.size > 1 && cube_split_allowed(cause)
+        && cube_split_allowed(cause)
     {
-        let split = crate::mob_hostile::cube_tick_decision(
-            &e.short, e.size, 2, e.on_ground, false,
-            e.hop_cooldown, 10, e.rng.next_u64()).split_count;
-        for _ in 0..split {
-            events.push(EntityEvent::SpawnMob {
-                kind: e.kind.clone(),
-                position: [pos[0] + e.rng.uniform(-0.5, 0.5), pos[1],
-                           pos[2] + e.rng.uniform(-0.5, 0.5)],
-                dimension: dim, baby: false, size: Some(e.size / 2),
-                persistent: e.persistent, natural: e.natural,
-                velocity: [e.rng.uniform(-0.2, 0.2), 0.3,
-                           e.rng.uniform(-0.2, 0.2)],
-                color: None,
+        if let Some(child_size) = slime_child_size(e.size) {
+            let split = crate::mob_hostile::cube_tick_decision(
+                &e.short, e.size, 2, e.on_ground, false,
+                e.hop_cooldown, 10, e.rng.next_u64()).split_count;
+            let children = (0..split).map(|_| (
+                [pos[0] + e.rng.uniform(-0.5, 0.5), pos[1],
+                 pos[2] + e.rng.uniform(-0.5, 0.5)],
+                [e.rng.uniform(-0.2, 0.2), 0.3,
+                 e.rng.uniform(-0.2, 0.2)],
+            )).collect();
+            events.push(EntityEvent::SlimeSplit {
+                id: e.runtime_id, kind: e.kind.clone(),
+                position: pos, dimension: dim, size: e.size,
+                child_size, persistent: e.persistent,
+                natural: e.natural,
+                custom_name: e.custom_name.clone(), children,
             });
         }
     }
@@ -7003,17 +8073,61 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                     drops.push((head.into(), 1));
                 }
             }
+            // Lane41: armor stand drops ALL worn/held
+            // equipment on break (vanilla), never the 8.5%
+            // geared-mob roll below.
+            if e.short == "armor_stand" {
+                for name in e.held_item.iter().cloned()
+                    .chain(e.armor.iter().flatten().cloned())
+                {
+                    drops.push((name, 1));
+                }
+            }
             // Picked-up loot always drops (vanilla); spawn gear
             // only at 8.5% (below).
             if e.tags.contains("velors:picked_up_loot") {
                 if let Some(held) = e.held_item.take() {
-                    drops.push((held, 1));
+                    let count = if e.short == "dolphin" {
+                        e.passive.animal.held_count.max(1)
+                    } else { 1 };
+                    drops.push((held, count));
+                }
+            }
+            // Lane29: guaranteed held/pocket drops (vanilla
+            // drop chance 1.0 for these species; previously
+            // the held stack / allay pocket simply vanished
+            // on death). Fox/allay/panda hold one item, a
+            // dolphin holds the whole stack, an allay also
+            // drops its pocket stack, a piglin its off-hand.
+            if matches!(e.short.as_str(),
+                        "fox" | "allay" | "panda" | "dolphin") {
+                if let Some(held) = e.held_item.take() {
+                    let count = if e.short == "dolphin" {
+                        e.passive.animal.held_count.max(1)
+                    } else { 1 };
+                    drops.push((held, count));
+                }
+            }
+            if e.short == "allay" {
+                let ast = &mut e.passive.allay;
+                if ast.pocket_count > 0 {
+                    if let Some(item) = ast.pocket_item.take() {
+                        drops.push((item, ast.pocket_count));
+                    }
+                    ast.pocket_count = 0;
+                }
+            }
+            if e.short == "piglin" {
+                if let Some((name, count)) =
+                    e.piglin.offhand.take()
+                {
+                    drops.push((name, count as i32));
                 }
             }
             // Naturally spawned equipment drops at 8.5% +1%/
             // Looting level per piece on a player-credited kill
             // (vanilla geared-mob rule).
-            if player_credited {
+            if player_credited && e.short != "armor_stand" {
                 let gear: Vec<String> = e.held_item.iter().cloned()
                     .chain(e.armor.iter().flatten().cloned())
                     .collect();
@@ -7025,12 +8139,15 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                 }
             }
             for (name, count) in drops {
-                events.push(EntityEvent::SpawnItem {
+                events.push(EntityEvent::MobDropItem {
+                    mob_id: e.runtime_id,
+                    kind: e.kind.clone(),
                     name, count,
                     position: [pos[0], pos[1] + 0.5, pos[2]],
                     velocity: [e.rng.uniform(-0.1, 0.1), 0.2,
                                e.rng.uniform(-0.1, 0.1)],
                     pickup_delay: 10, dimension: dim,
+                    cause: "death".into(),
                 });
             }
         }
@@ -7053,11 +8170,12 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
     }
     // Wither rose: a mob killed by the wither effect/boss.
     if cause == "wither" && ctx.do_mob_loot && !e.baby {
-        events.push(EntityEvent::SpawnItem {
+        events.push(EntityEvent::MobDropItem {
+            mob_id: e.runtime_id, kind: e.kind.clone(),
             name: "minecraft:wither_rose".into(), count: 1,
             position: [pos[0], pos[1] + 0.5, pos[2]],
             velocity: [0.0, 0.2, 0.0], pickup_delay: 10,
-            dimension: dim,
+            dimension: dim, cause: "death".into(),
         });
     }
     if e.short == "ender_dragon" && ctx.do_mob_loot {
@@ -7068,10 +8186,12 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
             total: crate::mob_hostile::dragon_xp(true),
             dimension: dim,
         });
-        events.push(EntityEvent::SpawnItem {
+        events.push(EntityEvent::MobDropItem {
+            mob_id: e.runtime_id, kind: e.kind.clone(),
             name: "minecraft:dragon_egg".into(), count: 1,
             position: [0.5, 68.0, 0.5], velocity: [0.0; 3],
             pickup_delay: 10, dimension: dim,
+            cause: "death".into(),
         });
     }
     e.dead = true;
@@ -7175,22 +8295,37 @@ fn enderman_teleport(e: &mut Mob, world: &dyn BlockAccess,
             if mob_walkable(world, e.dimension, &e.short,
                             e.height().ceil() as i32, false,
                             x.floor() as i32, gy, z.floor() as i32) {
+                let from = e.position;
                 e.position = [x, gy as f64, z];
                 e.velocity = [0.0; 3];
                 e.path = None;
                 e.nav.stop();
                 e.sink.reset();
                 e.look.clear();
-                events.push(EntityEvent::Sound {
-                    name: "mob.endermen.portal".into(),
-                    position: e.position, volume: 1.0, pitch: 1.0,
-                    dimension: e.dimension,
-                });
-                events.push(EntityEvent::MobMoved {
-                    id: e.runtime_id, position: e.position, yaw: e.yaw,
-                    head_yaw: e.head_yaw, pitch: e.pitch,
-                    on_ground: e.on_ground,
-                });
+                if ctx.teleport_gate {
+                    // Lane53: server gates entity.teleport
+                    // (cancel restores `from`); it emits
+                    // the sound + move on commit.
+                    events.push(EntityEvent::MobTeleport {
+                        id: e.runtime_id,
+                        kind: e.kind.clone(),
+                        from, to: e.position,
+                        dimension: e.dimension,
+                        cause: "enderman",
+                    });
+                } else {
+                    events.push(EntityEvent::Sound {
+                        name: "mob.endermen.portal".into(),
+                        position: e.position, volume: 1.0,
+                        pitch: 1.0, dimension: e.dimension,
+                    });
+                    events.push(EntityEvent::MobMoved {
+                        id: e.runtime_id, position: e.position,
+                        yaw: e.yaw, head_yaw: e.head_yaw,
+                        pitch: e.pitch,
+                        on_ground: e.on_ground,
+                    });
+                }
                 return true;
             }
         }
@@ -7199,6 +8334,7 @@ fn enderman_teleport(e: &mut Mob, world: &dyn BlockAccess,
 }
 
 fn shulker_teleport(e: &mut Mob, world: &dyn BlockAccess,
+                    ctx: &TickContext,
                     events: &mut Vec<EntityEvent>) -> bool {
     for _ in 0..16 {
         let x = e.home[0] as i32 + e.rng.randint(-8, 8);
@@ -7207,15 +8343,25 @@ fn shulker_teleport(e: &mut Mob, world: &dyn BlockAccess,
         if world.is_solid(x, y - 1, z, e.dimension)
             && !world.is_solid(x, y, z, e.dimension)
         {
+            let from = e.position;
             e.position = [x as f64 + 0.5, y as f64, z as f64 + 0.5];
             e.home = e.position;
             e.sink.reset();
             e.look.clear();
-            events.push(EntityEvent::MobMoved {
-                id: e.runtime_id, position: e.position, yaw: e.yaw,
-                head_yaw: e.head_yaw, pitch: e.pitch,
-                on_ground: e.on_ground,
-            });
+            if ctx.teleport_gate {
+                events.push(EntityEvent::MobTeleport {
+                    id: e.runtime_id, kind: e.kind.clone(),
+                    from, to: e.position,
+                    dimension: e.dimension,
+                    cause: "shulker",
+                });
+            } else {
+                events.push(EntityEvent::MobMoved {
+                    id: e.runtime_id, position: e.position,
+                    yaw: e.yaw, head_yaw: e.head_yaw,
+                    pitch: e.pitch, on_ground: e.on_ground,
+                });
+            }
             return true;
         }
     }
@@ -7384,6 +8530,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
             let norm = (dx * dx + dz * dz).sqrt().max(1e-9);
             let strength =
                 (1.0 - d / radius) * knock_mult * 0.8;
+            let previous = e.velocity;
             e.velocity[0] += dx / norm * strength;
             e.velocity[1] = e.velocity[1]
                 .max(strength * 0.7);
@@ -7394,6 +8541,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
             // SetActorMotion to seers; MobMoved kept.
             events.push(EntityEvent::MobMotion {
                 id: e.runtime_id, velocity: e.velocity,
+                previous, cause: "wind_burst",
             });
             events.push(EntityEvent::MobMoved {
                 id: e.runtime_id, position: e.position,
@@ -7550,6 +8698,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
             // Blasted primed TNT flies, fuse unchanged (vanilla).
             let seen = exposure(e.position, 0.49, 0.98);
             let impact = (1.0 - d / radius) * seen;
+            let previous = e.velocity;
             e.velocity[0] += dx / norm * impact;
             e.velocity[1] += dy / norm * impact;
             e.velocity[2] += dz / norm * impact;
@@ -7558,6 +8707,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
             // SetActorMotion to seers; MobMoved kept.
             events.push(EntityEvent::MobMotion {
                 id: e.runtime_id, velocity: e.velocity,
+                previous, cause: "explosion",
             });
             events.push(EntityEvent::MobMoved {
                 id: e.runtime_id, position: e.position, yaw: e.yaw,
@@ -7975,9 +9125,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
             .unwrap_or(false);
         if is_food && e.health < e.max_health {
             // Feeding a hurt tamed mob heals it (wolf meat).
-            velors_world::attribute_health::bedrock_living_heal(
-                &mut e.health, &mut e.absorption,
-                e.max_health, e.dead, 4.0);
+            mob_heal(e, 4.0, "food", ctx, &mut events);
             events.push(EntityEvent::ConsumeHeld {
                 player_id: player.runtime_id });
             events.push(EntityEvent::ActorEvent {
@@ -8250,7 +9398,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
             });
         }
         e.passive.animal.stew_flower = None;
-        events.extend(convert_mob(e, "cow"));
+        events.extend(convert_mob_cause(e, "cow", "shear"));
         return (true, events);
     }
     // --- villager food gift (breeding willingness) ---
@@ -8460,6 +9608,28 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
             id: e.runtime_id });
         return (true, events);
     }
+    // Uncollar (lane 40): owner + shears on an unarmored
+    // tamed wolf. The armored case above keeps vanilla
+    // armor removal; a non-owner's shears do nothing.
+    // Intent only -- server.rs gates entity.uncollar
+    // (cancel / owner transfer) before apply_uncollar and
+    // the shears durability, so a cancelled uncollar
+    // changes and costs nothing.
+    if e.short == "wolf" && !e.armored
+        && e.owner == Some(player.runtime_id)
+        && held.is_some_and(|h| crate::inventory::items::
+            item_can_perform(h, "shears_harvest"))
+    {
+        events.push(EntityEvent::Uncollar {
+            id: e.runtime_id,
+            dimension: e.dimension,
+            player_id: player.runtime_id,
+            owner_id: player.runtime_id,
+            color: e.color,
+            position: pos,
+        });
+        return (true, events);
+    }
     // Wolf armor equip (tamed wolf).
     if e.short == "wolf" && e.owner.is_some() && !e.armored
         && held == Some("minecraft:wolf_armor")
@@ -8646,9 +9816,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
     if e.short == "iron_golem" && held == Some("minecraft:iron_ingot")
         && e.health < e.max_health
     {
-        velors_world::attribute_health::bedrock_living_heal(
-            &mut e.health, &mut e.absorption,
-            e.max_health, e.dead, 25.0);
+        mob_heal(e, 25.0, "iron_ingot", ctx, &mut events);
         events.push(EntityEvent::ConsumeHeld {
             player_id: player.runtime_id });
         events.push(EntityEvent::ActorEvent {
@@ -8783,6 +9951,55 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
         }
     }
     (false, events)
+}
+
+/// Lane 30 (entity.interact): did a vanilla mob
+/// interaction actually COMPLETE, as opposed to merely
+/// being accepted by `interact_mob`? The `ok` bool alone
+/// is acceptance: refusal arms return `true` with only a
+/// plain chat `Message` and/or a `Sound` (villager
+/// baby/nitwit/unemployed, zombie villager without
+/// weakness, unsaddled horse-family "saddle first") and
+/// change no state, consume nothing and open nothing.
+/// A completed interaction leaves a substantive effect
+/// event (held item consumed/damaged, item/mob spawned,
+/// mob removed, actor/particle cue from a state change),
+/// a `MobMetadataDirty` state sync (sit toggle, saddle,
+/// leash, dye, ...), or a `velors:` server marker
+/// (mount/trade/replace-held). The server additionally
+/// verifies trade/mount markers actually landed when it
+/// applied them, and counts a horse-breaking buck
+/// (temper rise, sound-only events) via its pre/post
+/// temper diff.
+pub fn interact_completed(ok: bool, events: &[EntityEvent])
+    -> bool
+{
+    ok && (interact_effect_completed(events)
+        || events.iter().any(|e| matches!(e,
+            EntityEvent::MobMetadataDirty { .. }))
+        || events.iter().any(|e| match e {
+            EntityEvent::Message { text, .. } =>
+                text.starts_with("velors:"),
+            _ => false,
+        }))
+}
+
+/// Substantive effect events only (no metadata sync, no
+/// message/marker, no sound): the server falls back to
+/// this when a trade/mount marker failed to land, so a
+/// same-click tame/feed that did complete still counts
+/// while a bare failed mount/trade does not.
+pub fn interact_effect_completed(events: &[EntityEvent])
+    -> bool
+{
+    events.iter().any(|e| matches!(e,
+        EntityEvent::ConsumeHeld { .. }
+        | EntityEvent::DamageHeld { .. }
+        | EntityEvent::SpawnItem { .. }
+        | EntityEvent::SpawnMob { .. }
+        | EntityEvent::RemoveMob { .. }
+        | EntityEvent::ActorEvent { .. }
+        | EntityEvent::Particle { .. }))
 }
 
 // ---------------------------------------------------------------------------
@@ -9200,25 +10417,24 @@ fn swim_wander(e: &mut Mob, world: &dyn BlockAccess, ctx: &TickContext,
         // mob_passive `fish_air_tick` owns the air countdown
         // (air_ticks here is ticks-out-of-water, air = 300 - it;
         // damage every 20 ticks past empty, then air resets).
-        let mut air = 300 - e.air_ticks as i32;
+        // Lane32: applied/deferred via mob_air_change so
+        // entity.air_change can cancel/mutate it.
+        let mut air = mob_remaining_air(e);
         let suffocating =
             crate::mob_passive::fish_air_tick(&mut air, false);
-        e.air_ticks = i64::from(300 - air);
-        if suffocating {
-            e.air_ticks = 300;
-            let (_, ev) = damage_mob(e, 1.0, None, "suffocation", None,
-                                     ctx, Some(world));
-            events.extend(ev);
-        }
+        mob_air_change(e, air,
+                       if suffocating { 1.0 } else { 0.0 },
+                       "suffocation", world, ctx, events);
         if e.on_ground && e.rng.chance(0.1) {
             e.velocity = [e.rng.uniform(-0.2, 0.2), 0.35,
                           e.rng.uniform(-0.2, 0.2)];
         }
         return Desired::stop();
     }
-    let mut air = 300 - e.air_ticks as i32;
+    let mut air = mob_remaining_air(e);
     crate::mob_passive::fish_air_tick(&mut air, true);
-    e.air_ticks = i64::from(300 - air);
+    mob_air_change(e, air, 0.0, "suffocation",
+                   world, ctx, events);
     if e.wander_target.is_none() || now >= e.idle_until {
         let angle = e.rng.uniform(0.0, std::f64::consts::TAU);
         let d = e.rng.uniform(4.0, 10.0);
@@ -9414,13 +10630,43 @@ pub fn sheep_color_mix(a: i32, b: i32, rng: &mut Rng) -> i32 {
     }
 }
 
-/// Convert a mob into another kind (zombify/drown/cure/…).
-/// The client cannot change an actor's type in place, so this
-/// spawns the new kind at the same spot and removes the old
-/// actor instantly (no corpse). Baby/persistent/colour carry
-/// over via SpawnMob; name/equipment/trades do not (server
-/// hook could preserve them by intercepting the pair).
+/// Convert a mob into another kind (zombify/drown/cure/…):
+/// lane-49 gate channel — emits a
+/// [`EntityEvent::TransformIntent`] and mutates
+/// nothing, so server.rs fires `entity.transform`
+/// before (cancel = stay unconverted, timer reset
+/// there) and commits via [`apply_convert_mob`].
 pub fn convert_mob(e: &mut Mob, new_short: &str) -> Vec<EntityEvent> {
+    convert_mob_cause(e, new_short, "convert")
+}
+
+/// [`convert_mob`] with the vanilla cause
+/// (`cure`/`zombify`/`drown`/`water`/`freeze`/
+/// `lightning`/`shear`) for the plugin payload.
+pub fn convert_mob_cause(
+    e: &mut Mob, new_short: &str, cause: &str,
+) -> Vec<EntityEvent> {
+    if e.dead || e.short == new_short {
+        return Vec::new();
+    }
+    vec![EntityEvent::TransformIntent {
+        entity_id: e.runtime_id,
+        from_type: format!("minecraft:{}", e.short),
+        to_type: format!("minecraft:{new_short}"),
+        cause: cause.to_string(),
+        position: e.position,
+        dimension: e.dimension,
+    }]
+}
+
+/// Commit a gated transform (server.rs, after the
+/// `entity.transform` before phase proceeds): the
+/// client cannot change an actor's type in place, so
+/// this spawns the new kind at the same spot and
+/// removes the old actor instantly (no corpse).
+/// Baby/persistent/colour carry over via SpawnMob;
+/// name/equipment/trades do not.
+pub fn apply_convert_mob(e: &mut Mob, new_short: &str) -> Vec<EntityEvent> {
     let mut events = Vec::new();
     if e.dead || e.short == new_short {
         return events;
@@ -9443,17 +10689,36 @@ pub fn convert_mob(e: &mut Mob, new_short: &str) -> Vec<EntityEvent> {
     events
 }
 
+/// Vanilla lightning transform reach: a bolt transforms
+/// pigs/creepers within 4 blocks of the strike point
+/// (Bedrock wiki: zombified piglin / charged creeper spawn
+/// when lightning strikes within 4 blocks). Measured
+/// bolt position -> mob feet, inclusive.
+pub const LIGHTNING_TRANSFORM_RADIUS: f64 = 4.0;
+
+/// Does a bolt at `bolt` reach a mob at `mob` for the
+/// pig/creeper transform? Single owner of the radius so
+/// server.rs never re-literals it.
+pub fn lightning_transform_reaches(
+    bolt: DVec3, mob: DVec3,
+) -> bool {
+    dist_within(bolt, mob, LIGHTNING_TRANSFORM_RADIUS)
+}
+
 /// Lightning strike on a mob (server hook on lightning bolt):
 /// pig -> zombified piglin, villager -> witch, mooshroom
 /// red<->brown, creeper -> charged. Returns events.
+/// Production caller: server.rs `apply_lightning_transforms`
+/// (lane 39, pig/creeper only, plugin-gated); villager/
+/// mooshroom arms stay uncalled until their own lane.
 pub fn lightning_strike_mob(e: &mut Mob) -> Vec<EntityEvent> {
     let mut events = Vec::new();
     if e.dead {
         return events;
     }
     match e.short.as_str() {
-        "pig" => events.extend(convert_mob(e, "zombified_piglin")),
-        "villager" => events.extend(convert_mob(e, "witch")),
+        "pig" => events.extend(convert_mob_cause(e, "zombified_piglin", "lightning")),
+        "villager" => events.extend(convert_mob_cause(e, "witch", "lightning")),
         "mooshroom" => {
             e.variant = if e.variant == 1 { 0 } else { 1 };
             events.push(EntityEvent::MobMetadataDirty {
@@ -9537,7 +10802,7 @@ fn conversion_tick(e: &mut Mob, world: &dyn BlockAccess,
         if e.brain.get("curing", now).is_none() {
             // Cured: major-positive gossip is the server's to
             // grant the curer; here the villager returns.
-            let ev = convert_mob(e, "villager");
+            let ev = convert_mob_cause(e, "villager", "cure");
             events.extend(ev);
             return true;
         }
@@ -9547,28 +10812,31 @@ fn conversion_tick(e: &mut Mob, world: &dyn BlockAccess,
         }
         return false;
     }
-    let (target, needed): (Option<&str>, i64) = match e.short.as_str() {
+    let (target, needed, cause): (Option<&str>, i64, &str) =
+        match e.short.as_str() {
         "piglin" | "piglin_brute" if e.dimension == DIM_OVERWORLD =>
-            (Some("zombified_piglin"), 300),
+            (Some("zombified_piglin"), 300, "zombify"),
         "hoglin" if e.dimension == DIM_OVERWORLD =>
-            (Some("zoglin"), 300),
+            (Some("zoglin"), 300, "zombify"),
         "zombie" if in_water(e, world) => (Some("drowned"),
-            i64::from(crate::mob_hostile::ZOMBIE_TO_DROWNED_TICKS)),
-        "husk" if in_water(e, world) => (Some("zombie"), 600),
-        "skeleton" if matches!(
-            &*world.block_name(e.position[0].floor() as i32,
-                e.position[1].floor() as i32,
-                e.position[2].floor() as i32, e.dimension),
-            "minecraft:powder_snow") => (Some("stray"),
+            i64::from(crate::mob_hostile::ZOMBIE_TO_DROWNED_TICKS),
+            "drown"),
+        "husk" if in_water(e, world) =>
+            (Some("zombie"), 600, "water"),
+        // Lane 33: powder-snow conversion is an enter
+        // effect; a cancelled entry does not convert.
+        "skeleton" if enter_effect_active(e, world).as_deref()
+            == Some("minecraft:powder_snow") => (Some("stray"),
             i64::from(crate::mob_hostile::SKELETON_FREEZE_START_TICKS
-                + crate::mob_hostile::SKELETON_TO_STRAY_TICKS)),
-        _ => (None, 0),
+                + crate::mob_hostile::SKELETON_TO_STRAY_TICKS),
+            "freeze"),
+        _ => (None, 0, "convert"),
     };
     match target {
         Some(new_kind) => {
             e.conversion_ticks += 1;
             if e.conversion_ticks >= needed {
-                let ev = convert_mob(e, new_kind);
+                let ev = convert_mob_cause(e, new_kind, cause);
                 events.extend(ev);
                 return true;
             }
@@ -9693,15 +10961,35 @@ fn villager_poi_scan(e: &mut Mob, world: &dyn BlockAccess,
             if profession_for_workstation(&name)
                 .map(|d| d.id) != Some(state.profession)
             {
-                state.workstation = None;
-                if !state.locked && state.profession != "nitwit" {
-                    state.profession = "none";
-                    state.offers.clear();
-                    state.xp = 0;
-                    state.level = 1;
-                    events.push(EntityEvent::MobMetadataDirty {
-                        id: e.runtime_id });
+                // Lane 31: losing the job site resets an
+                // unlocked, untraded profession to none
+                // (vanilla) -- but only through the server
+                // gate (`entity.villager_profession`), so the
+                // reset is requested, not applied here. The
+                // workstation link stays until the server
+                // resolves it the same tick (cancelled keeps
+                // the profession, link cleared there). A
+                // locked villager keeps its profession and
+                // only loses the link, as before.
+                if !state.locked && state.xp == 0
+                    && state.level <= 1
+                    && !matches!(state.profession,
+                        "none" | "nitwit" | "wandering_trader")
+                {
+                    events.push(EntityEvent::VillagerProfession {
+                        id: e.runtime_id, dimension: e.dimension,
+                        position: e.position,
+                        from: state.profession, to: "none",
+                        workstation: Some(w),
+                        cause: "job_site_loss",
+                    });
+                    // The request is pending resolution; do
+                    // not plan a fresh claim on top of it this
+                    // pass (the server applies/cancels it the
+                    // same tick, the next scan re-plans).
+                    return;
                 }
+                state.workstation = None;
             }
         }
         if let Some(b) = state.bed {
@@ -9815,9 +11103,24 @@ fn villager_poi_scan(e: &mut Mob, world: &dyn BlockAccess,
                 // and a re-claim must keep level/offers/xp —
                 // only the workstation link is restored.
                 state.workstation = Some(cell);
-            } else if state.set_profession(prof.id(), Some(cell)) {
-                events.push(EntityEvent::MobMetadataDirty {
-                    id: e.runtime_id });
+            } else if !state.locked
+                && state.profession != "nitwit"
+            {
+                // Lane 31: profession acquisition is gated
+                // server-side (`entity.villager_profession`
+                // before: cancelled = stay unemployed and the
+                // workstation stays unclaimed, profession
+                // rewrite honoured). Request it; the server
+                // applies `set_profession` + metadata resend
+                // the same tick. Bed/bell claims below still
+                // apply directly (not career changes).
+                events.push(EntityEvent::VillagerProfession {
+                    id: e.runtime_id, dimension: e.dimension,
+                    position: e.position,
+                    from: state.profession, to: prof.id(),
+                    workstation: Some(cell),
+                    cause: "job_site_claim",
+                });
             }
         }
         if let Some(cell) = plan.bed {
@@ -10515,6 +11818,7 @@ fn passive_facade_tick(
             || mp::is_flower(&block_below)
             || mp::is_flower(&block_above));
     let pre_eat_timer = e.passive.animal.eat_block_timer;
+    let pre_sheared = e.passive.animal.sheared;
     let held_filter = if species == mp::Species::Allay {
         e.held_item.clone()
     } else {
@@ -10607,32 +11911,53 @@ fn passive_facade_tick(
     }
     passive_sync_out(e, species, now, events);
     // Sheep eat-block completion: grass -> dirt / tall grass
-    // cleared, wool already regrown in facade state.
+    // cleared (block change only under mobGriefing; the eat
+    // itself, baby age-up and wool regrow still happen with
+    // it off, vanilla). An eat whose edible block vanished
+    // mid-eat finishes nothing here either (the facade
+    // already withheld regrow/age-up). Wool regrowth is
+    // reverted to sheared and rides a SheepRegrowWool
+    // intent so server.rs can gate entity.sheep_regrow_wool
+    // before it applies; a sheep that was not sheared eats
+    // with no event (Bukkit fires only on regrow).
     if species == mp::Species::Sheep
         && pre_eat_timer == 1 && e.passive.animal.eat_block_timer == 0
-        && ctx.mob_griefing
     {
-        if block_below == "minecraft:grass_block" {
-            events.push(EntityEvent::SetBlock {
-                x: bx, y: by - 1, z: bz,
-                name: "minecraft:dirt".into(),
-                dimension: e.dimension,
-            });
-        } else if matches!(block_at_feet.as_str(),
-                           "minecraft:tall_grass"
-                           | "minecraft:short_grass"
-                           | "minecraft:fern")
-        {
-            events.push(EntityEvent::SetBlock {
-                x: bx, y: by, z: bz,
-                name: "minecraft:air".into(),
-                dimension: e.dimension,
-            });
+        let edible_below = block_below == "minecraft:grass_block";
+        let edible_feet = matches!(block_at_feet.as_str(),
+            "minecraft:tall_grass" | "minecraft:short_grass"
+            | "minecraft:fern" | "minecraft:large_fern");
+        if edible_below || edible_feet {
+            if ctx.mob_griefing {
+                if edible_below {
+                    events.push(EntityEvent::SetBlock {
+                        x: bx, y: by - 1, z: bz,
+                        name: "minecraft:dirt".into(),
+                        dimension: e.dimension,
+                    });
+                } else {
+                    events.push(EntityEvent::SetBlock {
+                        x: bx, y: by, z: bz,
+                        name: "minecraft:air".into(),
+                        dimension: e.dimension,
+                    });
+                }
+            }
+            events.push(EntityEvent::ActorEvent {
+                id: e.runtime_id, event: 10, data: 0 });
+            if pre_sheared && !e.sheared {
+                e.sheared = true;
+                e.passive.animal.sheared = true;
+                events.push(EntityEvent::SheepRegrowWool {
+                    id: e.runtime_id,
+                    dimension: e.dimension,
+                    color: e.color,
+                    position: e.position,
+                });
+            }
+            events.push(EntityEvent::MobMetadataDirty {
+                id: e.runtime_id });
         }
-        events.push(EntityEvent::ActorEvent {
-            id: e.runtime_id, event: 10, data: 0 });
-        events.push(EntityEvent::MobMetadataDirty {
-            id: e.runtime_id });
     }
     // Dolphin's Grace recipients (spectator/creative excluded
     // here even if the facade listed them as swimming).
@@ -10652,16 +11977,29 @@ fn passive_facade_tick(
         && e.custom_name.is_none() && e.owner.is_none()
         && e.leashed_by.is_none()
     {
-        e.dead = true;
-        e.death_ticks = DEATH_TICKS;
-        events.push(EntityEvent::RemoveMob { id: e.runtime_id });
-        return Some(PassiveOutcome {
-            handled: true, goal: "despawn",
-            move_to: None, look_at: None,
-        });
+        if propose_despawn(e, ctx, events,
+                           "far_from_players") {
+            return Some(PassiveOutcome {
+                    handled: true, goal: "despawn",
+                move_to: None, look_at: None,
+            });
+        }
     }
     apply_passive_events(e, world, players, snapshots, ctx,
                          &out.decision.events, events);
+    // EatBlockGoal holds the sheep still, head down, for
+    // the 40-tick eat (panic already aborted the timer in
+    // the facade, so a fleeing sheep never reaches this).
+    if species == mp::Species::Sheep
+        && e.passive.animal.eat_block_timer > 0
+        && !e.passive.animal.panicking
+    {
+        e.pitch = 45.0;
+        return Some(PassiveOutcome {
+            handled: true, goal: "eat_block",
+            move_to: None, look_at: None,
+        });
+    }
     Some(PassiveOutcome {
         handled: out.decision.handled,
         goal: out.decision.goal,
@@ -10718,8 +12056,10 @@ fn apply_passive_events(
             | PE::StopMoving => {}
             PE::Jump => {
                 if e.on_ground {
-                    e.velocity[1] = JUMP_VELOCITY;
-                    e.on_ground = false;
+                    // Lane 34 funnel: server gates/applies.
+                    let v = [e.velocity[0], JUMP_VELOCITY,
+                             e.velocity[2]];
+                    request_jump(e, v, events);
                 }
             }
             PE::Sound { id, volume, pitch } => {
@@ -11059,12 +12399,10 @@ fn apply_passive_events(
             PE::Heal { amount } => {
                 if *amount > 0.0 && e.health > 0.0 {
                     let before = e.health;
-                    velors_world::attribute_health::
-                        bedrock_living_heal(
-                            &mut e.health, &mut e.absorption,
-                            e.max_health, e.dead,
-                            f64::from(*amount));
-                    if e.health.floor() > before.floor()
+                    mob_heal(e, f64::from(*amount),
+                             "natural", ctx, events);
+                    if ctx.heal_gate
+                        || e.health.floor() > before.floor()
                         || e.health >= e.max_health
                     {
                         events.push(EntityEvent::MobMetadataDirty {
@@ -11506,14 +12844,23 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                         let (effect, heal) = crate::mob_hostile::
                             witch_drink_effect(potion);
                         if let Some((name, amp, ticks)) = effect {
-                            apply_mob_effect_with_amplifier(
-                                e, name, amp,
-                                i64::from(ticks), ctx);
+                            if ctx.potion_gate {
+                                events.push(
+                                    EntityEvent::MobEffect {
+                                        id: e.runtime_id,
+                                        name: name.to_string(),
+                                        amplifier: amp,
+                                        ticks: i64::from(ticks),
+                                    });
+                            } else {
+                                apply_mob_effect_with_amplifier(
+                                    e, name, amp,
+                                    i64::from(ticks), ctx);
+                            }
                         }
                         if heal > 0.0 {
-                            velors_world::attribute_health::bedrock_living_heal(
-                                &mut e.health, &mut e.absorption,
-                                e.max_health, e.dead, heal);
+                            mob_heal(e, heal, "witch_drink",
+                                     ctx, events);
                         }
                     }
                     e.held_item = None;
@@ -12451,17 +13798,33 @@ fn start_evoker_wololo(e: &mut Mob, snapshots: &[MobSnapshot],
             e.position.into(), e.dimension, false, false,
             e.evoker_cooldowns, mob_griefing, &rows,
             e.rng.next_u64());
+    let cooldowns_before = e.evoker_cooldowns;
     e.evoker_cooldowns = next_cooldowns;
     if let Some(pending) = crate::mob_hostile::
         EvokerPendingSpell::from_wololo(&decision)
     {
-        if let Some(snd) = decision.prepare_sound {
-            events.push(EntityEvent::Sound {
+        // Lane 38: bundled into the spell_cast funnel;
+        // the prepare sound only plays if the plugin
+        // gate lets the cast stand.
+        let outputs = decision.prepare_sound.map(|snd|
+            EntityEvent::Sound {
                 name: snd.to_string(), position: e.position,
                 volume: 1.0, pitch: 1.0,
                 dimension: e.dimension,
-            });
-        }
+            }).into_iter().collect();
+        events.push(EntityEvent::SpellCast(Box::new(
+            SpellCast {
+                caster_id: e.runtime_id,
+                kind: e.short.clone(),
+                spell: "wololo".into(),
+                target: pending.sheep_id
+                    .map(TargetRef::Mob),
+                position: e.position,
+                dimension: e.dimension,
+                outputs,
+                undo: SpellCastUndo::Evoker {
+                    cooldowns: cooldowns_before },
+            })));
         e.evoker_pending = Some(pending);
         e.evoker_pending_target = None;
     }
@@ -12781,9 +14144,7 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
         .is_some_and(|iv| now % iv == phase % iv)
         && e.health < e.max_health
     {
-        velors_world::attribute_health::bedrock_living_heal(
-            &mut e.health, &mut e.absorption,
-            e.max_health, e.dead, 1.0);
+        mob_heal(e, 1.0, "regeneration", ctx, events);
         events.push(EntityEvent::MobMetadataDirty {
             id: e.runtime_id });
     }
@@ -12823,10 +14184,18 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
             &e.short, e.age, e.custom_name.as_deref(),
             false, false).expired
     {
-        e.dead = true;
-        e.death_ticks = DEATH_TICKS;
-        events.push(EntityEvent::RemoveMob { id: e.runtime_id });
-        return Desired::stop();
+        let reason = if e.tags.contains("velors:illusion") {
+            "illusion_expired"
+        } else if matches!(e.short.as_str(),
+                           "wandering_trader"
+                           | "trader_llama") {
+            "trader_expired"
+        } else {
+            "expired"
+        };
+        if propose_despawn(e, ctx, events, reason) {
+            return Desired::stop();
+        }
     }
     // Creaking: heart-linked ones despawn at dawn / when
     // forced past their 32-block leash, and freeze while any
@@ -12864,11 +14233,9 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
             if crate::mob_hostile::creaking_despawn(
                 true, awake, dist_to_heart, false)
             {
-                e.dead = true;
-                e.death_ticks = DEATH_TICKS;
-                events.push(EntityEvent::RemoveMob {
-                    id: e.runtime_id });
-                return Desired::stop();
+                if propose_despawn(e, ctx, events, "heart") {
+                    return Desired::stop();
+                }
             }
         }
         // One player pass: nearest survival/adventure
@@ -13315,9 +14682,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
     if e.short == "axolotl" && e.brain.has("play_dead", now) {
         e.goal = Goal::Idle;
         if now % 20 == 0 && e.health < e.max_health {
-            velors_world::attribute_health::bedrock_living_heal(
-                &mut e.health, &mut e.absorption,
-                e.max_health, e.dead, 1.0);
+            mob_heal(e, 1.0, "axolotl_play_dead",
+                     ctx, events);
             events.push(EntityEvent::MobMetadataDirty {
                 id: e.runtime_id });
         }
@@ -13491,8 +14857,17 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                 }
                 state.last_gossip_decay_day = day;
             }
-            if activity == VillagerActivity::Work {
-                state.restock(day);
+            if activity == VillagerActivity::Work
+                && state.restock_due(day)
+            {
+                // Lane 31: restock is gated server-side per
+                // used offer (`entity.villager_replenish_trade`
+                // before: cancelled = offer stays used, result
+                // rewrite honoured); request, do not apply.
+                events.push(EntityEvent::VillagerRestock {
+                    id: e.runtime_id, dimension: e.dimension,
+                    position: e.position, day,
+                });
             }
             if activity != VillagerActivity::Rest {
                 state.sleeping = false;
@@ -14495,9 +15870,13 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                 && e.rng.chance(0.01)
             {
                 // Mirror clones + blindness (vanilla illusioner).
+                // Lane 38: outputs bundle into the
+                // spell_cast funnel for the plugin gate.
+                let cooldown_before = e.shoot_cooldown;
                 e.shoot_cooldown = 200;
+                let mut outputs = Vec::new();
                 for _ in 0..2 {
-                    events.push(EntityEvent::SpawnMob {
+                    outputs.push(EntityEvent::SpawnMob {
                         kind: "minecraft:illusioner".into(),
                         position: [pos[0] + e.rng.uniform(-3.0, 3.0),
                                    pos[1],
@@ -14510,11 +15889,23 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                     });
                 }
                 if let TargetRef::Player(pid) = target.target_ref {
-                    events.push(EntityEvent::PlayerEffect {
+                    outputs.push(EntityEvent::PlayerEffect {
                         player_id: pid, name: "blindness".into(),
                         amplifier: 0, ticks: 100,
                     });
                 }
+                events.push(EntityEvent::SpellCast(Box::new(
+                    SpellCast {
+                        caster_id: e.runtime_id,
+                        kind: e.short.clone(),
+                        spell: "mirror_blindness".into(),
+                        target: Some(target.target_ref),
+                        position: pos,
+                        dimension: e.dimension,
+                        outputs,
+                        undo: SpellCastUndo::Illusioner {
+                            shoot_cooldown: cooldown_before },
+                    })));
             }
             if behavior == Behavior::Ranged
                 && e.short == "evocation_illager"
@@ -14567,18 +15958,44 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                         e.evoker_cooldowns, ctx.difficulty,
                         vexes_nearby, roll01,
                         e.rng.next_u64());
+                let cooldowns_before = e.evoker_cooldowns;
                 e.evoker_cooldowns =
                     decision.next_cooldowns;
                 if let Some(pending) = crate::mob_hostile::
                     EvokerPendingSpell::from_adoption(&decision)
                 {
-                    if let Some(snd) = decision.prepare_sound {
-                        events.push(EntityEvent::Sound {
-                            name: snd.to_string(), position: pos,
-                            volume: 1.0, pitch: 1.0,
+                    // Lane 38: spell_cast funnel (see
+                    // wololo site); pending/cooldowns are
+                    // already applied, the gate can undo.
+                    let outputs = decision.prepare_sound
+                        .map(|snd| EntityEvent::Sound {
+                            name: snd.to_string(),
+                            position: pos, volume: 1.0,
+                            pitch: 1.0,
                             dimension: e.dimension,
-                        });
-                    }
+                        }).into_iter().collect();
+                    events.push(EntityEvent::SpellCast(
+                        Box::new(SpellCast {
+                            caster_id: e.runtime_id,
+                            kind: e.short.clone(),
+                            spell: match pending.spell {
+                                crate::mob_hostile::
+                                    EvokerSpell::Vexes =>
+                                    "vexes".into(),
+                                crate::mob_hostile::
+                                    EvokerSpell::Fangs =>
+                                    "fangs".into(),
+                                crate::mob_hostile::
+                                    EvokerSpell::Wololo =>
+                                    "wololo".into(),
+                            },
+                            target: Some(target.target_ref),
+                            position: pos,
+                            dimension: e.dimension,
+                            outputs,
+                            undo: SpellCastUndo::Evoker {
+                                cooldowns: cooldowns_before },
+                        })));
                     e.evoker_pending = Some(pending);
                     e.evoker_pending_target =
                         Some(target.target_ref);
@@ -14874,9 +16291,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                 };
                 if let Some(decision) = &wither_decision {
                     if decision.regen_due {
-                        velors_world::attribute_health::bedrock_living_heal(
-                            &mut e.health, &mut e.absorption,
-                            e.max_health, e.dead, 1.0);
+                        mob_heal(e, 1.0, "wither_regen",
+                                 ctx, events);
                     }
                 }
                 // Pillager crossbow draw via mob_hostile
@@ -15327,6 +16743,15 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                             drinking,
                             roll_seed: e.rng.next_u64(),
                         });
+                // Lane 38: pre-cast state for the
+                // spell_cast funnel undo (drink/throw are
+                // mutually exclusive in the decision).
+                let witch_undo = SpellCastUndo::Witch {
+                    shoot_cooldown: e.shoot_cooldown,
+                    held_item: e.held_item.clone(),
+                    target: e.target,
+                    angry: e.angry,
+                };
                 e.shoot_cooldown = decision.next_shoot_cooldown;
                 if let Some((potion, _cd)) = decision.drink {
                     // Start the 32t drink: timer + held drink
@@ -15338,11 +16763,27 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                         witch_drink_code(potion));
                     e.held_item =
                         Some("minecraft:potion".into());
-                    events.push(EntityEvent::ActorEvent {
-                        id: e.runtime_id, event: 29, data: 0,
-                    });
-                    events.push(EntityEvent::MobMetadataDirty {
-                        id: e.runtime_id });
+                    events.push(EntityEvent::SpellCast(
+                        Box::new(SpellCast {
+                            caster_id: e.runtime_id,
+                            kind: e.short.clone(),
+                            spell: format!("drink_{}",
+                                potion.strip_prefix(
+                                    "minecraft:")
+                                    .unwrap_or(potion)),
+                            target: Some(target.target_ref),
+                            position: pos,
+                            dimension: e.dimension,
+                            outputs: vec![
+                                EntityEvent::ActorEvent {
+                                    id: e.runtime_id,
+                                    event: 29, data: 0,
+                                },
+                                EntityEvent::MobMetadataDirty {
+                                    id: e.runtime_id },
+                            ],
+                            undo: witch_undo.clone(),
+                        })));
                 }
                 if decision.throw_potion {
                     // Core aim/start/speed realised directly
@@ -15363,7 +16804,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                         aim[2] / norm * decision.throw_speed
                             + e.rng.uniform(-spread, spread),
                     ];
-                    events.push(EntityEvent::SpawnProjectile {
+                    let projectile =
+                        EntityEvent::SpawnProjectile {
                         kind: "minecraft:splash_potion".into(),
                         position: decision.throw_start.components(),
                         velocity,
@@ -15373,14 +16815,34 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                         dimension: e.dimension,
                         effect: decision.potion
                             .and_then(witch_splash_effect),
-                    });
+                    };
                     e.held_item =
                         Some("minecraft:splash_potion".into());
-                    events.push(EntityEvent::ActorEvent {
-                        id: e.runtime_id, event: 30, data: 0,
-                    }); // throw potion
-                    events.push(EntityEvent::MobMetadataDirty {
-                        id: e.runtime_id });
+                    events.push(EntityEvent::SpellCast(
+                        Box::new(SpellCast {
+                            caster_id: e.runtime_id,
+                            kind: e.short.clone(),
+                            spell: format!("throw_{}",
+                                decision.potion
+                                    .and_then(|p| p
+                                        .strip_prefix(
+                                            "minecraft:"))
+                                    .unwrap_or("potion")),
+                            target: Some(target.target_ref),
+                            position: pos,
+                            dimension: e.dimension,
+                            outputs: vec![
+                                projectile,
+                                // throw potion
+                                EntityEvent::ActorEvent {
+                                    id: e.runtime_id,
+                                    event: 30, data: 0,
+                                },
+                                EntityEvent::MobMetadataDirty {
+                                    id: e.runtime_id },
+                            ],
+                            undo: witch_undo,
+                        })));
                     if decision.drop_target {
                         // Raider-heal throw: Velors clears
                         // the target after healing a raider.
@@ -16014,7 +17476,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                         target.position.into(), tdist,
                         e.on_ground, roll);
                 if let Some(v) = decision.leap_velocity {
-                    e.velocity = v.components();
+                    // Lane 34 funnel.
+                    request_jump(e, v.components(), events);
                 }
             } else if e.short == "fox"
                 && tdist > 2.0 && tdist < 5.0
@@ -16023,7 +17486,9 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                 let dx = target.position[0] - pos[0];
                 let dz = target.position[2] - pos[2];
                 let norm = (dx * dx + dz * dz).sqrt().max(1e-9);
-                e.velocity = [dx / norm * 0.5, 0.4, dz / norm * 0.5];
+                // Lane 34 funnel.
+                request_jump(e, [dx / norm * 0.5, 0.4,
+                                 dz / norm * 0.5], events);
             }
             let mut mv = move_toward(e, world, target.position,
                                      1.0, ctx);
@@ -16283,6 +17748,31 @@ fn mob_physics(e: &mut Mob, desired: Desired, world: &dyn BlockAccess,
         want_vx *= 0.6;
         want_vz *= 0.6;
     }
+    // Lane 33 vanilla enter effects (mob side was missing):
+    // cobweb stuck, sweet-berry and powder-snow drag. Only
+    // a gated entry acts (see enter_effect_active): a
+    // cancelled entity.enter_block means no slowing either.
+    // Cobweb additionally damps velocity before the move
+    // below (vanilla stuck multiplier 0.25/0.05/0.25, the
+    // same values the player path uses).
+    let enter_effect = enter_effect_active(e, world);
+    match enter_effect.as_deref() {
+        Some("minecraft:cobweb" | "minecraft:web"
+             | "cobweb" | "web") => {
+            want_vx *= 0.25;
+            want_vz *= 0.25;
+        }
+        Some("minecraft:sweet_berry_bush"
+             | "sweet_berry_bush") => {
+            want_vx *= 0.8;
+            want_vz *= 0.8;
+        }
+        Some("minecraft:powder_snow" | "powder_snow") => {
+            want_vx *= 0.9;
+            want_vz *= 0.9;
+        }
+        _ => {}
+    }
     // Entity separation (vanilla push): mobs do not stack into
     // one point; nearby mobs push each other apart gently.
     for i in grid.query(e.dimension, start, 2.0) {
@@ -16326,14 +17816,9 @@ fn mob_physics(e: &mut Mob, desired: Desired, world: &dyn BlockAccess,
             want_vx, want_vz);
         e.hop_cooldown = decision.next_hop_cooldown;
         if let Some(v) = decision.leap_velocity {
-            vx = v[0];
-            vy = v[1];
-            vz = v[2];
-            events.push(EntityEvent::Sound {
-                name: "mob.breeze.jump".into(),
-                position: start, volume: 1.0, pitch: 1.0,
-                dimension: e.dimension,
-            });
+            // Lane 34 funnel: cancelled = no leap and no
+            // sound (server plays mob.breeze.jump on apply).
+            request_jump(e, [v.x, v.y, v.z], events);
         } else if decision.damp_velorstal {
             vx *= 0.4;
             vz *= 0.4;
@@ -16350,9 +17835,9 @@ fn mob_physics(e: &mut Mob, desired: Desired, world: &dyn BlockAccess,
             e.hop_cooldown, e.rng.randint(10, 20) as i64, 1);
         e.hop_cooldown = decision.next_hop_cooldown;
         if decision.hop {
-            vy = JUMP_VELOCITY;
-            vx = want_vx * 2.2;
-            vz = want_vz * 2.2;
+            // Lane 34 funnel.
+            request_jump(e, [want_vx * 2.2, JUMP_VELOCITY,
+                             want_vz * 2.2], events);
         } else {
             vx *= 0.6;
             vz *= 0.6;
@@ -16363,9 +17848,9 @@ fn mob_physics(e: &mut Mob, desired: Desired, world: &dyn BlockAccess,
         e.hop_cooldown -= 1;
         if e.hop_cooldown <= 0 {
             e.hop_cooldown = e.rng.randint(6, 14) as i64;
-            vy = JUMP_VELOCITY;
-            vx = want_vx * 2.2;
-            vz = want_vz * 2.2;
+            // Lane 34 funnel.
+            request_jump(e, [want_vx * 2.2, JUMP_VELOCITY,
+                             want_vz * 2.2], events);
         } else {
             vx *= 0.6;
             vz *= 0.6;
@@ -16423,6 +17908,15 @@ fn mob_physics(e: &mut Mob, desired: Desired, world: &dyn BlockAccess,
     }
     if e.on_ground && vy < 0.0 {
         vy = 0.0;
+    }
+    if matches!(enter_effect.as_deref(),
+                Some("minecraft:cobweb" | "minecraft:web"
+                     | "cobweb" | "web"))
+    {
+        vx *= 0.25;
+        vy *= 0.05;
+        vz *= 0.25;
+        e.fall_distance = 0.0;
     }
     let passable_doors = e.short == "villager";
     // Vanilla step height 0.6: full blocks need a jump (below),
@@ -16623,18 +18117,22 @@ fn mob_physics(e: &mut Mob, desired: Desired, world: &dyn BlockAccess,
             pos[1] += 0.2;
             e.on_ground = false;
         } else if e.on_ground && e.jump_cooldown <= 0 {
-            vy = JUMP_VELOCITY;
+            // Lane 34 funnel: cooldown is consumed even if
+            // a plugin cancels (no per-tick re-fire spam).
             e.jump_cooldown = 10;
-            e.on_ground = false;
+            request_jump(e, [vx, JUMP_VELOCITY, vz], events);
         }
-        // Door breaking: zombie family (hard only, mob_hostile
-        // can_break_doors), vindicator and ravager (any
-        // difficulty, faster) — vanilla.
+        // Door breaking (vanilla): zombie variants except
+        // drowned on hard, raid vindicators on normal+;
+        // ravagers do not break doors. The old
+        // `local && can || vindicator|ravager` precedence
+        // let any vindicator/ravager break in any engine.
         let door_breaker = local_ai
+            && e.short != "drowned"
+            && !(e.short == "vindicator" && ctx.difficulty < 2)
             && crate::mob_hostile::can_break_doors(
                 &e.short, ctx.difficulty,
-                e.tags.contains(RAID_TAG))
-            || matches!(e.short.as_str(), "vindicator" | "ravager");
+                e.tags.contains(RAID_TAG));
         if door_breaker && ctx.mob_griefing {
             let bx = (pos[0] + desired.dx).floor() as i32;
             let bz = (pos[2] + desired.dz).floor() as i32;
@@ -16648,9 +18146,7 @@ fn mob_physics(e: &mut Mob, desired: Desired, world: &dyn BlockAccess,
                             dimension: e.dimension,
                         });
                     }
-                    let needed = if e.short == "ravager" {
-                        60
-                    } else if e.short == "vindicator" {
+                    let needed = if e.short == "vindicator" {
                         120
                     } else {
                         i64::from(crate::mob_hostile::
@@ -16658,13 +18154,34 @@ fn mob_physics(e: &mut Mob, desired: Desired, world: &dyn BlockAccess,
                     };
                     if e.door_progress >= needed {
                         e.door_progress = 0;
-                        for dy in [0, 1] {
-                            events.push(EntityEvent::SetBlock {
-                                x: bx, y: pos[1].floor() as i32 + dy, z: bz,
-                                name: "minecraft:air".into(),
-                                dimension: e.dimension,
-                            });
-                        }
+                        // Lane 33: one gated BreakDoor intent
+                        // for both halves instead of two
+                        // ungated SetBlock(air) writes; the
+                        // server fires entity.break_door
+                        // before removing anything, so a
+                        // cancelled break leaves the door
+                        // standing (progress already reset:
+                        // the mob pounds the full time again).
+                        // Lower half: the found cell, or the
+                        // cell below it when the mob's feet
+                        // aligned with the upper half.
+                        let base_y = if is_wooden_door_block(
+                            &world.block_name(
+                                bx, by - 1, bz, e.dimension))
+                        {
+                            by - 1
+                        } else {
+                            by
+                        };
+                        events.push(EntityEvent::BreakDoor {
+                            id: e.runtime_id,
+                            kind: e.kind.clone(),
+                            x: bx, y: base_y, z: bz,
+                            block: world.block_name(
+                                bx, by, bz, e.dimension)
+                                .into_owned(),
+                            dimension: e.dimension,
+                        });
                     }
                     break;
                 }
@@ -16797,6 +18314,51 @@ pub fn can_breathe_underwater(short: &str) -> bool {
         | "zombie_horse" | "allay" | "vex" | "enderman")
 }
 
+
+/// Lane32: remaining-air view of Mob::air_ticks (stored as
+/// elapsed ticks without air: 0 = full 300, 300 = empty,
+/// 320 = drowning hit due). Bounded vanilla model, same
+/// -20..=300 range as the player: legacy/restored elapsed
+/// past 320 reads as -20, never unbounded.
+pub fn mob_remaining_air(e: &Mob) -> i32 {
+    (300i64 - e.air_ticks).clamp(-20, 300) as i32
+}
+
+/// Lane32: one proposed mob air change. No listeners
+/// (ctx.air_gate false): apply now, and at -20 land the
+/// damage and reset remaining air to 0 (vanilla cadence:
+/// next hit 20 ticks later; the old unbounded elapsed
+/// counter hit at 320/340/... with the same cadence but
+/// grew forever). Listeners: defer as
+/// EntityEvent::AirChange -- server gates cancel/mutate
+/// before the air or the damage applies. Returns true
+/// when the mob died from the applied hit.
+fn mob_air_change(e: &mut Mob, to: i32, damage: f64,
+                  cause: &'static str, world: &dyn BlockAccess,
+                  ctx: &TickContext,
+                  events: &mut Vec<EntityEvent>) -> bool {
+    let from = mob_remaining_air(e);
+    let to = to.clamp(-20, 300);
+    if to == from && damage <= 0.0 {
+        return false;
+    }
+    if ctx.air_gate {
+        events.push(EntityEvent::AirChange {
+            id: e.runtime_id, from, to, damage, cause,
+        });
+        return false;
+    }
+    if to <= -20 && damage > 0.0 {
+        e.air_ticks = 300; // remaining 0 after the hit
+        let (_, ev) = damage_mob(e, damage, None, cause, None,
+                                 ctx, Some(world));
+        events.extend(ev);
+        return e.dead;
+    }
+    e.air_ticks = i64::from(300 - to);
+    false
+}
+
 /// 072: environmental damage tick (vanilla block-contact /
 /// suffocation / drowning / freezing / void). Previously mobs
 /// took none of these: a zombie pushed into cactus, a cow in a
@@ -16875,6 +18437,18 @@ fn environmental_tick(e: &mut Mob, world: &dyn BlockAccess,
             }
         }
     }
+    // Lane 33: berry contact damage is an enter effect --
+    // a cancelled/rewritten/ungated entry takes none while
+    // the bush is the feet/head cell (standing on top of a
+    // bush, below-cell only, keeps the old behaviour).
+    if matches!(contact, Some((_, "sweet_berry_bush", _)))
+        && (feet == "minecraft:sweet_berry_bush"
+            || head == "minecraft:sweet_berry_bush")
+        && enter_effect_active(e, world).as_deref()
+            != Some("minecraft:sweet_berry_bush")
+    {
+        contact = None;
+    }
     if let Some((amount, cause, interval)) = contact {
         let exempt = fire_immune
             && matches!(cause, "magma" | "campfire");
@@ -16900,8 +18474,10 @@ fn environmental_tick(e: &mut Mob, world: &dyn BlockAccess,
     // mobs wearing leather pieces are exempt too).
     let leather = e.armor.iter().flatten()
         .any(|a| a.contains("leather_"));
-    if (feet == "minecraft:powder_snow"
-        || head == "minecraft:powder_snow")
+    // Lane 33: freezing is the powder-snow enter effect;
+    // only a gated, uncancelled entry freezes.
+    if enter_effect_active(e, world).as_deref()
+            == Some("minecraft:powder_snow")
         && !leather && e.fire_ticks <= 0 && !fire_immune
         && !matches!(e.short.as_str(),
                      "stray" | "polar_bear" | "snow_golem" | "wither"
@@ -16938,25 +18514,28 @@ fn environmental_tick(e: &mut Mob, world: &dyn BlockAccess,
     }
     // Drowning: head underwater, air 300t (15s), then 2 damage
     // every 20t (vanilla). Water-breathing/conduit exempt.
+    // Lane32: remaining-air model via mob_air_change
+    // (entity.air_change gate when listened to).
     let head_in_water = matches!(head.as_str(),
         "minecraft:water" | "minecraft:flowing_water");
     if head_in_water && !can_breathe_underwater(&e.short)
         && !e.brain.has("effect_water_breathing", now)
         && !e.brain.has("effect_conduit_power", now)
     {
-        e.air_ticks += 1;
-        if e.air_ticks > 300 && e.air_ticks % 20 == 0 {
-            let (_, ev) = damage_mob(e, 2.0, None, "drowning",
-                                     None, ctx, Some(world));
-            events.extend(ev);
-            if e.dead { return; }
+        let to = mob_remaining_air(e) - 1;
+        let damage = if to <= -20 { 2.0 } else { 0.0 };
+        if mob_air_change(e, to, damage, "drowning",
+                          world, ctx, events) {
+            return;
         }
     } else if e.air_ticks > 0
         && e.def().map(|d| d.behavior) != Some(Behavior::Swim)
     {
         // Air refills fast out of water (vanilla +4/tick);
         // swim mobs manage air_ticks in their flop logic.
-        e.air_ticks = (e.air_ticks - 4).max(0);
+        let to = (mob_remaining_air(e) + 4).min(300);
+        mob_air_change(e, to, 0.0, "drowning",
+                       world, ctx, events);
     }
 }
 
@@ -17180,9 +18759,8 @@ fn tick_dragon_machine(e: &mut Mob, players: &[PlayerView],
         e.age, crystals_connected, phase == DP::Sitting,
         ctx.difficulty, true);
     if extras.crystal_heal_due && e.health < e.max_health {
-        velors_world::attribute_health::bedrock_living_heal(
-            &mut e.health, &mut e.absorption,
-            e.max_health, e.dead, extras.crystal_heal_amount);
+        mob_heal(e, extras.crystal_heal_amount,
+                 "end_crystal", ctx, &mut events);
         events.push(EntityEvent::MobMetadataDirty {
             id: e.runtime_id });
     }
@@ -17259,7 +18837,8 @@ fn tick_dragon_machine(e: &mut Mob, players: &[PlayerView],
 /// below are species data (definition damage, projectile
 /// kind/speed tables), not decisions. With no decision the
 /// mob stands idle: bedrock never falls back to java.
-fn bedrock_apply(e: &mut Mob, players: &[PlayerView],
+fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
+               players: &[PlayerView],
                snapshots: &[MobSnapshot], ctx: &TickContext,
                events: &mut Vec<EntityEvent>) -> Desired {
     let Some(d) = e.bedrock_decision.take() else {
@@ -17554,7 +19133,7 @@ fn bedrock_apply(e: &mut Mob, players: &[PlayerView],
         }
     }
     if d.heal > 0.0 {
-        e.health = (e.health + d.heal).min(e.max_health);
+        mob_heal(e, d.heal, "natural", ctx, events);
         events.push(EntityEvent::MobMetadataDirty {
             id: e.runtime_id });
     }
@@ -17573,11 +19152,42 @@ fn bedrock_apply(e: &mut Mob, players: &[PlayerView],
             id: e.runtime_id });
     }
     if let Some((kind, pos)) = &d.poi_claim {
-        if let Some(v) = e.villager.as_mut() {
+        // Lane 31: a Bedrock job-site claim grants the
+        // profession (vanilla AcquirePoi assignment, same rule
+        // as the java planner: unemployed-unlocked adult takes
+        // it, employed re-claims only its own kind, baby/
+        // nitwit/locked-unemployed never) -- through the same
+        // server gate as the java path. Before this the claim
+        // set the workstation link but never the profession,
+        // so a bedrock-engine villager stayed unemployed and
+        // could not trade. Bed/bell claims apply directly.
+        if kind == "workstation" {
+            let name = world.block_name(
+                pos[0], pos[1], pos[2], e.dimension);
+            let granted = profession_for_workstation(&name);
+            if let (Some(def), Some(v)) =
+                (granted, e.villager.as_mut())
+            {
+                if v.profession == def.id {
+                    v.workstation = Some(*pos);
+                } else if v.profession == "none" && !v.locked
+                    && !e.baby
+                {
+                    events.push(EntityEvent::VillagerProfession {
+                        id: e.runtime_id, dimension: e.dimension,
+                        position: e.position,
+                        from: v.profession, to: def.id,
+                        workstation: Some(*pos),
+                        cause: "job_site_claim",
+                    });
+                }
+                // Employed in another profession / nitwit /
+                // locked-unemployed / baby: no claim (vanilla).
+            }
+        } else if let Some(v) = e.villager.as_mut() {
             match kind.as_str() {
                 "bed" => v.bed = Some(*pos),
                 "bell" => v.bell = Some(*pos),
-                "workstation" => v.workstation = Some(*pos),
                 _ => {}
             }
         }
@@ -17587,9 +19197,19 @@ fn bedrock_apply(e: &mut Mob, players: &[PlayerView],
             .clamp(0, 150);
     }
     if d.work_stamp {
-        if let Some(v) = e.villager.as_mut() {
-            let day = i64::from(ctx.time_of_day) / 24000;
-            v.restock(day);
+        // Lane 31: same server-gated restock request as the
+        // java Work path. Day is total-tick based like the
+        // java path (`ctx.tick / 24000`); the old
+        // `time_of_day / 24000` was always 0, so bedrock
+        // restocks never saw a new day.
+        let day = (ctx.tick / 24000) as i64;
+        if e.villager.as_ref()
+            .map(|v| v.restock_due(day)).unwrap_or(false)
+        {
+            events.push(EntityEvent::VillagerRestock {
+                id: e.runtime_id, dimension: e.dimension,
+                position: e.position, day,
+            });
         }
     }
     if let Some(home) = d.home_set {
@@ -17655,7 +19275,10 @@ fn bedrock_apply(e: &mut Mob, players: &[PlayerView],
                 events.push(EntityEvent::RemoveMob { id: *target });
             }
             "velors:jump" => {
-                e.velocity[1] = JUMP_VELOCITY;
+                // Lane 34 funnel.
+                let v = [e.velocity[0], JUMP_VELOCITY,
+                         e.velocity[2]];
+                request_jump(e, v, events);
             }
             "velors:pull" => {
                 // Frog tongue: pull target to the frog;
@@ -17731,7 +19354,9 @@ fn bedrock_apply(e: &mut Mob, players: &[PlayerView],
         desired.vy = Some(vel[1]);
     }
     if d.jump && (e.on_ground || e.velocity[1] <= 0.05) {
-        e.velocity[1] = JUMP_VELOCITY;
+        // Lane 34 funnel.
+        let v = [e.velocity[0], JUMP_VELOCITY, e.velocity[2]];
+        request_jump(e, v, events);
         desired.vy = Some(JUMP_VELOCITY);
     }
     desired
@@ -17800,10 +19425,22 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
     -> Vec<EntityEvent>
 {
     let mut events = Vec::new();
+    // Lane 34: last tick's jump intent was gated/applied
+    // (or cancelled) by the server between ticks.
+    e.pending_jump = false;
     if e.dead {
         // Corpse: settle + count to DEATH_TICKS, then poof +
         // RemoveMob (death animation window).
         return tick_corpse(e, Some(world));
+    }
+    // Lane 48 vehicle passenger (minecart auto-pickup): the
+    // vehicle tick owns seat sync; no AI/gravity of its own
+    // while riding (vanilla passenger tick).
+    if e.passenger_of.is_some() {
+        e.age += 1;
+        e.velocity = [0.0; 3];
+        e.fall_distance = 0.0;
+        return events;
     }
     // Ender dragon: per-mob DragonBrain phase machine is
     // the single flight driver (see tick_dragon_machine).
@@ -17825,8 +19462,8 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
             AiOwner::Plugin => plugin_ai_tick(
                 e, players, snapshots, ctx, &mut events),
             AiOwner::None => Desired::stop(),
-            _ => bedrock_apply(e, players, snapshots, ctx,
-                               &mut events),
+            _ => bedrock_apply(e, world, players, snapshots,
+                               ctx, &mut events),
         };
         if e.dead {
             return events;
@@ -17847,9 +19484,8 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
             e.age, crystals_connected, false,
             ctx.difficulty, true);
         if extras.crystal_heal_due && e.health < e.max_health {
-            velors_world::attribute_health::bedrock_living_heal(
-                &mut e.health, &mut e.absorption,
-                e.max_health, e.dead, extras.crystal_heal_amount);
+            mob_heal(e, extras.crystal_heal_amount,
+                     "end_crystal", ctx, &mut events);
             events.push(EntityEvent::MobMetadataDirty {
                 id: e.runtime_id });
         }
@@ -17957,13 +19593,27 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
             });
         }
         if regen {
-            apply_mob_effect_with_amplifier(
-                e, "regeneration",
-                velors_gameplay::villager_level::
-                    LEVEL_UP_REGEN_AMPLIFIER,
-                i64::from(velors_gameplay::villager_level::
-                    LEVEL_UP_REGEN_TICKS),
-                ctx);
+            if ctx.potion_gate {
+                events.push(EntityEvent::MobEffect {
+                    id: e.runtime_id,
+                    name: "regeneration".into(),
+                    amplifier: velors_gameplay::
+                        villager_level::
+                        LEVEL_UP_REGEN_AMPLIFIER,
+                    ticks: i64::from(
+                        velors_gameplay::villager_level::
+                        LEVEL_UP_REGEN_TICKS),
+                });
+            } else {
+                apply_mob_effect_with_amplifier(
+                    e, "regeneration",
+                    velors_gameplay::villager_level::
+                        LEVEL_UP_REGEN_AMPLIFIER,
+                    i64::from(velors_gameplay::
+                        villager_level::
+                        LEVEL_UP_REGEN_TICKS),
+                    ctx);
+            }
         }
     }
     // Entity.baseTick fluid step, once per tick: Velors
@@ -18042,19 +19692,19 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
                 // whenever nobody was spawned here.
                 None => {}
                 Some(n) if n > limit => {
-                    e.dead = true;
-                    e.death_ticks = DEATH_TICKS;
-                    events.push(EntityEvent::RemoveMob { id: e.runtime_id });
-                    return events;
+                    if propose_despawn(
+                        e, ctx, &mut events,
+                        "far_from_players")
+                    {
+                        return events;
+                    }
                 }
                 Some(n) if n > despawn_soft_limit(d.category) => {
                     e.despawn_idle += 1;
-                    if e.despawn_idle > 600 && e.rng.chance(1.0 / 800.0) {
-                        e.dead = true;
-                        e.death_ticks = DEATH_TICKS;
-                        events.push(EntityEvent::RemoveMob {
-                            id: e.runtime_id,
-                        });
+                    if e.despawn_idle > 600 && e.rng.chance(1.0 / 800.0)
+                        && propose_despawn(
+                            e, ctx, &mut events, "random_far")
+                    {
                         return events;
                     }
                 }
@@ -18065,10 +19715,9 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
             &e.short, e.age, e.custom_name.as_deref(),
             false, false).expired
         {
-            e.dead = true;
-            e.death_ticks = DEATH_TICKS;
-            events.push(EntityEvent::RemoveMob { id: e.runtime_id });
-            return events;
+            if propose_despawn(e, ctx, &mut events, "expired") {
+                return events;
+            }
         }
     }
     // Daylight burning (zombie/skeleton/stray/drowned and
@@ -18208,7 +19857,7 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
     // the Velors-copy mob_ai, untouched.
     let desired = match e.ai_owner {
         AiOwner::Bedrock =>
-            bedrock_apply(e, players, snapshots, ctx, &mut events),
+            bedrock_apply(e, world, players, snapshots, ctx, &mut events),
         // Plugin profile decides; vanilla goals never run in
         // parallel. `None` = no decision at all, body physics
         // below still applies gravity/knockback.
@@ -18225,6 +19874,32 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
                 &mut events);
     if e.dead {
         return events;
+    }
+    // Lane 33 entity.enter_block detection: physics has
+    // moved the mob; a new enter-effect cell emits one
+    // EnterBlock intent the server gates before the next
+    // tick's effect (environmental_tick runs before physics,
+    // so no effect has applied for this entry yet). Leaving
+    // clears the entry and any suppression.
+    {
+        let current = enter_block_at(e, world);
+        let same_cell = match (&e.enter_block, &current) {
+            (Some(a), Some(b)) =>
+                (a.0, a.1, a.2, a.3) == (b.0, b.1, b.2, b.3),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_cell {
+            e.enter_block_suppressed = false;
+            if let Some((dim, x, y, z, block)) = &current {
+                events.push(EntityEvent::EnterBlock {
+                    id: e.runtime_id, kind: e.kind.clone(),
+                    x: *x, y: *y, z: *z, block: block.clone(),
+                    dimension: *dim,
+                });
+            }
+            e.enter_block = current;
+        }
     }
     // movement broadcast hint (server budgets MoveActorAbsolute sends)
     let moved = match e.last_broadcast_pos {
@@ -18689,13 +20364,20 @@ pub fn apply_cross_mob_events(entities: &mut [Mob],
             EntityEvent::MobEffect {
                 id, name, amplifier, ticks,
             } => {
-                if let Some(m) = entities.iter_mut()
-                    .find(|m| m.runtime_id == *id)
-                {
-                    if !m.dead {
-                        apply_mob_effect_with_amplifier(
-                            m, name, *amplifier, *ticks,
-                            ctx);
+                // Lane53: potion_gate armed = server.rs
+                // gates entity.potion_effect before and
+                // applies through here with the gate
+                // cleared; applying here too would
+                // double-apply / bypass cancel.
+                if !ctx.potion_gate {
+                    if let Some(m) = entities.iter_mut()
+                        .find(|m| m.runtime_id == *id)
+                    {
+                        if !m.dead {
+                            apply_mob_effect_with_amplifier(
+                                m, name, *amplifier, *ticks,
+                                ctx);
+                        }
                     }
                 }
             }
@@ -18975,6 +20657,72 @@ pub fn item_pickup_candidate<'a>(e: &ItemEntity,
     })
 }
 
+/// Vanilla dropped-item merge identity: same item + meta +
+/// bundle contents (`ItemStack::same_item`) AND identical
+/// NBT and block-runtime form. A renamed/enchanted stack
+/// must never merge into a plain one (or a differently
+/// enchanted one) and lose its identity data; the old
+/// name+meta check did exactly that.
+pub fn item_merge_identity(a: &ItemStack, b: &ItemStack) -> bool {
+    // same_item already compares name+meta+bundle and NBT
+    // normalisation-insensitively (None == empty).
+    a.same_item(b)
+        && a.block_runtime_id == b.block_runtime_id
+}
+
+/// Count a vanilla merge of `source` into `target` moves:
+/// fill target to its stack limit, remainder stays in
+/// source (60 + 60 dirt -> 64 + 56). 0 = no merge.
+pub fn item_merge_moved(source: &ItemEntity,
+                        target: &ItemEntity) -> i32 {
+    if source.dead || target.dead
+        || source.dimension != target.dimension
+        || !item_merge_identity(&source.stack, &target.stack)
+        || dist(source.position, target.position) > 0.75
+    {
+        return 0;
+    }
+    (max_stack_size(&target.stack.name) - target.stack.count)
+        .min(source.stack.count).max(0)
+}
+
+/// Apply a (possibly plugin-capped) merge proposal,
+/// revalidating against current state: a plugin action or
+/// an earlier proposal in the same tick may have moved,
+/// renamed or removed either stack since the proposal was
+/// queued, and a stale proposal must not merge what the
+/// event never saw. `max_moved` is the honoured `count`
+/// rewrite (None = vanilla amount). Returns
+/// `(moved, source_count_after, target_count_after)`;
+/// None = no merge happened. An emptied source is marked
+/// dead for the server reap (RemoveActor broadcast).
+pub fn apply_item_merge(items: &mut [ItemEntity],
+                        source_id: i64, target_id: i64,
+                        max_moved: Option<i32>)
+    -> Option<(i32, i32, i32)>
+{
+    if source_id == target_id {
+        return None;
+    }
+    let si = items.iter().position(|e| e.runtime_id == source_id)?;
+    let ti = items.iter().position(|e| e.runtime_id == target_id)?;
+    let mut moved = item_merge_moved(&items[si], &items[ti]);
+    if let Some(cap) = max_moved {
+        moved = moved.min(cap);
+    }
+    if moved <= 0 {
+        return None;
+    }
+    items[ti].stack.count += moved;
+    items[si].stack.count -= moved;
+    items[ti].pickup_delay =
+        items[ti].pickup_delay.max(items[si].pickup_delay);
+    if items[si].stack.count == 0 {
+        items[si].dead = true;
+    }
+    Some((moved, items[si].stack.count, items[ti].stack.count))
+}
+
 /// Tick dropped items: age/despawn (6000 ticks, nether star exempt),
 /// physics, merging identical stacks within 0.75 blocks, pickup.
 /// Pickup itself is an event — the server adds to inventory and
@@ -18990,6 +20738,28 @@ pub fn tick_item_entities_with(items: &mut [ItemEntity],
                                world: &dyn BlockAccess,
                                players: &[PlayerView],
                                despawn_ticks: u64) -> Vec<EntityEvent> {
+    tick_item_entities_gated(items, world, players,
+                             despawn_ticks, false, false)
+}
+
+/// Lane35 gated form: when `gate_merge`/`gate_despawn` is
+/// set (server computed `has_listeners` for that event,
+/// either phase, before the parallel tick), the merge /
+/// despawn is NOT applied here — an
+/// `EntityEvent::ItemMerge`/`ItemDespawn` proposal is
+/// queued instead and the server gates + applies it
+/// sequentially in `apply_entity_event`, before that
+/// tick's pickup events are applied. With both gates off
+/// this is exactly the old ungated tick (no payload, no
+/// proposal allocation beyond the events already queued).
+pub fn tick_item_entities_gated(items: &mut [ItemEntity],
+                                world: &dyn BlockAccess,
+                                players: &[PlayerView],
+                                despawn_ticks: u64,
+                                gate_merge: bool,
+                                gate_despawn: bool)
+    -> Vec<EntityEvent>
+{
     let mut events = Vec::new();
     for e in items.iter_mut() {
         if e.dead {
@@ -19001,15 +20771,37 @@ pub fn tick_item_entities_with(items: &mut [ItemEntity],
         }
         if despawn_ticks > 0 && e.age >= despawn_ticks
             && e.stack.name != "minecraft:nether_star" {
-            e.dead = true;
-            events.push(EntityEvent::RemoveItem { id: e.runtime_id });
-            continue;
+            if gate_despawn {
+                // Still alive (and still ticking physics
+                // below) until the server gate decides:
+                // cancelled = age reset, age rewrite below
+                // the limit = keep, otherwise removed.
+                events.push(EntityEvent::ItemDespawn {
+                    id: e.runtime_id,
+                    dimension: e.dimension,
+                    despawn_ticks,
+                });
+            } else {
+                e.dead = true;
+                events.push(EntityEvent::RemoveItem {
+                    id: e.runtime_id });
+                continue;
+            }
         }
         tick_item_physics(e, world);
     }
     // merge (sequential; item counts are small)
+    // Gated proposals do not mutate counts, so without a
+    // guard an equal pair would propose BOTH directions
+    // (and one target could collect several sources whose
+    // event counts are stale by apply time): at most one
+    // proposal per entity per tick; leftovers re-propose
+    // next tick, as ungated leftovers re-merge then.
+    let mut proposed: Vec<i64> = Vec::new();
     for i in 0..items.len() {
-        if items[i].dead || items[i].age < 10 {
+        if items[i].dead || items[i].age < 10
+            || proposed.contains(&items[i].runtime_id)
+        {
             continue;
         }
         let limit = max_stack_size(&items[i].stack.name);
@@ -19017,12 +20809,14 @@ pub fn tick_item_entities_with(items: &mut [ItemEntity],
             continue;
         }
         for j in 0..items.len() {
-            if i == j || items[j].dead {
+            if i == j || items[j].dead
+                || proposed.contains(&items[j].runtime_id)
+            {
                 continue;
             }
-            let same = items[j].stack.name == items[i].stack.name
-                && items[j].stack.meta == items[i].stack.meta;
-            if !same || items[j].dimension != items[i].dimension
+            if !item_merge_identity(&items[j].stack,
+                                    &items[i].stack)
+                || items[j].dimension != items[i].dimension
                 || dist(items[j].position, items[i].position) > 0.75
             {
                 continue;
@@ -19040,6 +20834,16 @@ pub fn tick_item_entities_with(items: &mut [ItemEntity],
                 .min(items[j].stack.count);
             if moved <= 0 {
                 continue;
+            }
+            if gate_merge {
+                proposed.push(items[i].runtime_id);
+                proposed.push(items[j].runtime_id);
+                events.push(EntityEvent::ItemMerge {
+                    source_id: items[j].runtime_id,
+                    target_id: items[i].runtime_id,
+                    dimension: items[i].dimension,
+                });
+                break;
             }
             items[i].stack.count += moved;
             items[j].stack.count -= moved;
@@ -19075,19 +20879,84 @@ pub fn tick_projectiles(projectiles: &mut [Projectile],
                         world: &dyn BlockAccess,
                         players: &[PlayerView], mobs: &[Mob],
                         ctx: &TickContext) -> Vec<EntityEvent> {
+    tick_projectiles_gated(projectiles, world, players, mobs, ctx, false)
+}
+
+/// [`tick_projectiles`] with the lane-49
+/// `entity.projectile_hit` gate channel: when
+/// `gate_enabled` (server: a before OR after listener
+/// exists), a collision emits
+/// [`EntityEvent::ProjectileHitIntent`] instead of
+/// applying damage/effects/removal inline, parking
+/// the projectile at the hit position for the server
+/// gate to commit ([`apply_projectile_hit`]) or
+/// cancel (entity hit: flies on from there; block
+/// hit: removed with no effect). No listeners =
+/// the vanilla inline hit, byte-identical.
+pub fn tick_projectiles_gated(
+    projectiles: &mut [Projectile],
+    world: &dyn BlockAccess,
+    players: &[PlayerView], mobs: &[Mob],
+    ctx: &TickContext, gate_enabled: bool,
+) -> Vec<EntityEvent> {
     let mut events = Vec::new();
     for e in projectiles.iter_mut() {
         if e.dead {
             continue;
         }
-        tick_one_projectile(e, world, players, mobs, ctx, &mut events);
+        tick_one_projectile(e, world, players, mobs, ctx,
+                            gate_enabled, &mut events);
     }
     events
 }
 
+/// Commit a gated projectile hit (server.rs, after
+/// the `entity.projectile_hit` before phase
+/// proceeds): exactly the inline hit the ungated
+/// tick would have applied.
+pub fn apply_projectile_hit(
+    e: &mut Projectile, target: Option<TargetRef>,
+    pos: DVec3, world: &dyn BlockAccess,
+    players: &[PlayerView], mobs: &[Mob],
+    ctx: &TickContext,
+) -> Vec<EntityEvent> {
+    let mut events = Vec::new();
+    projectile_hit(e, target, pos, world, players, mobs,
+                   ctx, &mut events);
+    events
+}
+
+/// One detected collision: gated = park + intent for
+/// the server plugin gate; ungated = inline vanilla hit.
+fn projectile_collision(
+    e: &mut Projectile, target: Option<TargetRef>,
+    hit_block: Option<(i32, i32, i32)>, pos: DVec3,
+    world: &dyn BlockAccess, players: &[PlayerView],
+    mobs: &[Mob], ctx: &TickContext, gate_enabled: bool,
+    events: &mut Vec<EntityEvent>,
+) {
+    if gate_enabled {
+        e.position = pos;
+        events.push(EntityEvent::ProjectileHitIntent(
+            ProjectileHitIntent {
+                entity_id: e.runtime_id,
+                kind: e.kind.clone(),
+                shooter: e.thrower,
+                hit_entity: target,
+                hit_block,
+                position: pos,
+                dimension: e.dimension,
+            }));
+    } else {
+        projectile_hit(e, target, pos, world, players,
+                       mobs, ctx, events);
+    }
+}
+
 fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                        players: &[PlayerView], mobs: &[Mob],
-                       ctx: &TickContext, events: &mut Vec<EntityEvent>) {
+                       ctx: &TickContext, gate_enabled: bool,
+                       events: &mut Vec<EntityEvent>) {
     e.age += 1;
     // Velors trident return flight (no physics): pull toward the
     // owner's eye; arrival drops the item at a player owner for
@@ -19197,6 +21066,80 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                                 id: e.runtime_id });
                         }
                     }
+                }
+            }
+            return;
+        }
+        if e.kind == "minecraft:arrow" {
+            // Lane 36 stuck arrow (vanilla AbstractArrow
+            // tick): shake counts down, life despawns
+            // past 1200 stuck ticks, a removed support
+            // block drops it loose, and a touching
+            // eligible picker raises ArrowPickup for
+            // the server gate (inventory/plugin live
+            // there). No duplicate item entity: the
+            // stuck arrow itself is the pickup.
+            if e.shake_ticks > 0 {
+                e.shake_ticks -= 1;
+            }
+            e.in_ground_ticks += 1;
+            if e.in_ground_ticks > 1200 {
+                e.dead = true;
+                events.push(EntityEvent::RemoveProjectile {
+                    id: e.runtime_id });
+                return;
+            }
+            if let Some(cell) = e.stuck_cell {
+                if !world.is_solid(cell[0], cell[1], cell[2],
+                                   e.dimension) {
+                    // startFalling: small randomised
+                    // velocity, life restarted.
+                    let scale = |v: f64, r: f64| v * r * 0.2;
+                    e.velocity = [
+                        scale(e.velocity[0], e.rng.f64()),
+                        scale(e.velocity[1], e.rng.f64()),
+                        scale(e.velocity[2], e.rng.f64()),
+                    ];
+                    if e.velocity == [0.0; 3] {
+                        e.velocity = [0.0, -0.05, 0.0];
+                    }
+                    e.in_ground = false;
+                    e.on_ground = false;
+                    e.in_ground_ticks = 0;
+                    e.stuck_cell = None;
+                    events.push(EntityEvent::ProjectileMoved {
+                        id: e.runtime_id, position: e.position,
+                        on_ground: false,
+                    });
+                    return;
+                }
+            }
+            if e.shake_ticks <= 0 {
+                let near = |pos: DVec3, height: f64| {
+                    (e.position[0] - pos[0]).abs() <= 1.5
+                        && (e.position[2] - pos[2]).abs() <= 1.5
+                        && pos[1] - 1.25 <= e.position[1]
+                        && e.position[1] <= pos[1] + height + 0.5
+                };
+                // Player first (vanilla playerTouch);
+                // then a loot mob with an empty hand.
+                let picker = players.iter()
+                    .find(|pl| pl.spawned && !pl.dead
+                        && pl.dimension == e.dimension
+                        && e.pickup.player_can(pl.gamemode)
+                        && near(pl.position, PLAYER_HEIGHT))
+                    .map(|pl| TargetRef::Player(pl.runtime_id))
+                    .or_else(|| mobs.iter()
+                        .find(|m| !m.dead
+                            && m.dimension == e.dimension
+                            && m.can_pick_up_loot
+                            && m.held_item.is_none()
+                            && e.pickup.mob_can()
+                            && near(m.position, m.height()))
+                        .map(|m| TargetRef::Mob(m.runtime_id)));
+                if let Some(picker) = picker {
+                    events.push(EntityEvent::ArrowPickup {
+                        arrow_id: e.runtime_id, picker });
                 }
             }
             return;
@@ -19338,8 +21281,10 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                     && next[1] <= p.position[1] + PLAYER_HEIGHT
             };
             if hit_player {
-                projectile_hit(e, Some(TargetRef::Player(p.runtime_id)),
-                               next, world, players, mobs, ctx, events);
+                projectile_collision(
+                    e, Some(TargetRef::Player(p.runtime_id)),
+                    None, next, world, players, mobs, ctx,
+                    gate_enabled, events);
                 return;
             }
         }
@@ -19368,8 +21313,10 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                 && next[1] <= m.position[1] + m.height()
         };
         if hit_mob {
-            projectile_hit(e, Some(TargetRef::Mob(m.runtime_id)), next,
-                           world, players, mobs, ctx, events);
+            projectile_collision(
+                e, Some(TargetRef::Mob(m.runtime_id)), None,
+                next, world, players, mobs, ctx,
+                gate_enabled, events);
             return;
         }
     }
@@ -19424,7 +21371,18 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
         if let Some(t) = &mut e.trident {
             t.stuck_cell = Some(next.map(|c| c.floor() as i32));
         }
-        projectile_hit(e, None, pos, world, players, mobs, ctx, events);
+        // Lane 36: same watch for a sticking arrow, so
+        // removing the block drops it loose again.
+        if e.kind == "minecraft:arrow" {
+            e.stuck_cell = Some(next.map(|c| c.floor() as i32));
+        }
+        projectile_collision(
+            e, None,
+            Some((next[0].floor() as i32,
+                  next[1].floor() as i32,
+                  next[2].floor() as i32)),
+            pos, world, players, mobs, ctx,
+            gate_enabled, events);
         return;
     }
     e.position = next;
@@ -19934,24 +21892,22 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                     remove(e, events);
                 }
                 None => {
+                    // Lane 36: the stuck arrow itself is
+                    // the pickup (vanilla); the old code
+                    // also spawned a duplicate arrow item
+                    // for survival shooters and left
+                    // creative/mob/dispenser arrows
+                    // unpickupable. Pickup status was set
+                    // at launch; shake delays the touch.
                     e.position = pos;
                     e.velocity = [0.0; 3];
                     e.in_ground = true;
+                    e.on_ground = true;
+                    e.shake_ticks = 7;
+                    e.in_ground_ticks = 0;
                     events.push(EntityEvent::ProjectileMoved {
                         id: e.runtime_id, position: pos, on_ground: true,
                     });
-                    if let Some(TargetRef::Player(pid)) = thrower {
-                        let survival = players.iter()
-                            .find(|p| p.runtime_id == pid)
-                            .map(|p| p.gamemode != 1).unwrap_or(false);
-                        if survival {
-                            events.push(EntityEvent::SpawnItem {
-                                name: "minecraft:arrow".into(), count: 1,
-                                position: pos, velocity: [0.0; 3],
-                                pickup_delay: 10, dimension: dim,
-                            });
-                        }
-                    }
                 }
             }
         }
@@ -19992,16 +21948,23 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                 }
                 None => {}
             }
-            if kind == "minecraft:egg" && e.rng.chance(0.125) {
-                let count = if e.rng.chance(0.03125) { 4 } else { 1 };
-                for _ in 0..count {
-                    events.push(EntityEvent::SpawnMob {
-                        kind: "minecraft:chicken".into(), position: pos,
-                        dimension: dim, baby: true, size: None,
-                        persistent: false, natural: false,
-                        velocity: [0.0; 3], color: None,
-                    });
-                }
+            if kind == "minecraft:egg" {
+                // Vanilla ThrownEgg.onHit: nextInt(8)==0
+                // hatches; of those nextInt(32)==0 -> 4.
+                // Decision rides EggThrow so the server can
+                // gate player.egg_throw before any spawn.
+                let num_hatches = if e.rng.chance(0.125) {
+                    if e.rng.chance(0.03125) { 4 } else { 1 }
+                } else { 0 };
+                events.push(EntityEvent::EggThrow {
+                    player_id: match thrower {
+                        Some(TargetRef::Player(pid)) => Some(pid),
+                        _ => None,
+                    },
+                    egg_id: e.runtime_id, position: pos,
+                    dimension: dim, num_hatches,
+                    hatching_type: "minecraft:chicken".into(),
+                });
             }
             remove(e, events);
         }
@@ -21670,7 +23633,10 @@ pub struct TradeOffer {
     /// book, explorer maps = emeralds + compass, …).
     pub buy_b: Option<&'static str>,
     pub buy_b_count: i32,
-    pub sell: &'static str,
+    /// Cow so a plugin `entity.villager_replenish_trade`
+    /// result rewrite can replace the sell item without
+    /// leaking a &'static str; vanilla offers stay Borrowed.
+    pub sell: Cow<'static, str>,
     pub sell_count: i32,
     /// Rolled enchantment for enchanted book/armour/tool
     /// offers (name, level), stable per villager.
@@ -22047,7 +24013,7 @@ impl VillagerState {
             .map(|d| {
                 let prev = old.iter()
                     .find(|o| o.level == d.0 && o.buy == d.1
-                              && o.sell == d.3);
+                              && &*o.sell == d.3);
                 let uses = prev.map(|o| o.uses).unwrap_or(0);
                 let demand = prev.map(|o| o.demand).unwrap_or(0);
                 // Second buy item + rolled enchantment, stable
@@ -22087,7 +24053,7 @@ impl VillagerState {
                 });
                 TradeOffer {
                     level: d.0, buy: d.1, buy_count: d.2,
-                    buy_b, buy_b_count, sell: d.3,
+                    buy_b, buy_b_count, sell: Cow::Borrowed(d.3),
                     sell_count: d.4, enchant, uses, max_uses: d.5,
                     villager_xp: d.6,
                     price_multiplier: if d.1 == E { 0.05 } else { 0.2 },
@@ -22143,39 +24109,81 @@ impl VillagerState {
         }
         self.gossips.retain(|_, v| v.iter().any(|x| *x != 0));
     }
-    /// Restock at the job site: at most twice per day
-    /// (vanilla). Bedrock also requires a linked bed (not
-    /// sleep); wandering traders are exempt. Demand update is
-    /// vanilla `demand += 2*uses - maxUses` per offer (was
-    /// +1, which made prices climb far too slowly and never
-    /// fall after a quiet day). Returns true on a restock.
-    pub fn restock(&mut self, day: i64) -> bool {
+    /// Would a restock on `day` do anything? Pure predicate
+    /// (no day-rollover mutation) so the tick can request a
+    /// server-gated restock only when one is due, instead of
+    /// firing `entity.villager_replenish_trade` every Work
+    /// tick. Vanilla Bedrock: at most twice per day, only
+    /// with a used offer, and only with a linked bed AND
+    /// workstation (not sleep, not proximity -- the Work
+    /// schedule walks the villager to its job site, and the
+    /// Bedrock work stamp fires there); wandering traders
+    /// are exempt from the link requirement (existing
+    /// behaviour, kept).
+    pub fn restock_due(&self, day: i64) -> bool {
+        let restocks = if day != self.last_restock_day {
+            0
+        } else {
+            self.restocks_today
+        };
+        restocks < 2
+            && self.offers.iter().any(|o| o.uses > 0)
+            && (self.profession == "wandering_trader"
+                || (self.bed.is_some()
+                    && self.workstation.is_some()))
+    }
+
+    /// Restock one offer: vanilla demand update
+    /// `demand += 2*uses - maxUses`, uses reset. The server
+    /// calls this per offer a plugin did not cancel.
+    pub fn restock_offer(&mut self, index: usize) {
+        let Some(offer) = self.offers.get_mut(index) else {
+            return;
+        };
+        // Single owner: velors-core `updated_demand`
+        // (demand += uses - (max_uses - uses)); the
+        // Bedrock clamp to -max..=2*max stays here, with
+        // corrupt persisted fields bounded first so the
+        // clamp bounds can never invert or overflow.
+        let max_uses = offer.max_uses.clamp(0, 1_000_000);
+        offer.demand = velors_core::trading::updated_demand(
+            offer.demand.clamp(-1_000_000, 1_000_000),
+            offer.uses.clamp(-1_000_000, 1_000_000),
+            max_uses,
+        ).clamp(-max_uses, max_uses * 2);
+        offer.uses = 0;
+    }
+
+    /// Count one restock against the twice-per-day cap,
+    /// rolling the day counter over first. Server calls this
+    /// once when at least one offer actually restocked, so a
+    /// fully plugin-cancelled restock does not burn the cap.
+    pub fn note_restock(&mut self, day: i64) {
         if day != self.last_restock_day {
             self.last_restock_day = day;
             self.restocks_today = 0;
         }
-        if self.restocks_today >= 2
-            || !self.offers.iter().any(|o| o.uses > 0)
-            || (self.profession != "wandering_trader"
-                && self.bed.is_none())
-        {
+        self.restocks_today = self.restocks_today.saturating_add(1);
+    }
+
+    /// Ungated whole restock (all used offers). Production
+    /// restocks go through the server gate per offer; this
+    /// stays as the shared core for tests/callers that have
+    /// already gated. Returns true on a restock.
+    pub fn restock(&mut self, day: i64) -> bool {
+        if !self.restock_due(day) {
+            // Still roll the day counter so a later due check
+            // and the persisted pair stay consistent.
+            if day != self.last_restock_day {
+                self.last_restock_day = day;
+                self.restocks_today = 0;
+            }
             return false;
         }
-        for offer in &mut self.offers {
-            // Single owner: velors-core `updated_demand`
-            // (demand += uses - (max_uses - uses)); the
-            // Bedrock clamp to -max..=2*max stays here, with
-            // corrupt persisted fields bounded first so the
-            // clamp bounds can never invert or overflow.
-            let max_uses = offer.max_uses.clamp(0, 1_000_000);
-            offer.demand = velors_core::trading::updated_demand(
-                offer.demand.clamp(-1_000_000, 1_000_000),
-                offer.uses.clamp(-1_000_000, 1_000_000),
-                max_uses,
-            ).clamp(-max_uses, max_uses * 2);
-            offer.uses = 0;
+        for i in 0..self.offers.len() {
+            self.restock_offer(i);
         }
-        self.restocks_today += 1;
+        self.note_restock(day);
         true
     }
 }
@@ -22188,7 +24196,7 @@ pub struct TradeOutcome {
     pub paid: i32,
     pub buy_b: Option<&'static str>,
     pub paid_b: i32,
-    pub sell: &'static str,
+    pub sell: Cow<'static, str>,
     pub sell_count: i32,
     pub enchant: Option<(&'static str, i32)>,
     pub leveled_up: bool,
@@ -22215,7 +24223,7 @@ pub struct TradeUiOffer {
     pub buy_count: i32,
     pub buy_b: Option<&'static str>,
     pub buy_b_count: i32,
-    pub sell: &'static str,
+    pub sell: Cow<'static, str>,
     pub sell_count: i32,
     pub enchant: Option<(&'static str, i32)>,
     pub uses: i32,
@@ -22260,7 +24268,7 @@ pub fn trade_ui_data(e: &Mob, player: i64) -> Option<TradeUiData> {
                 buy_count: o.price(reputation),
                 buy_b: o.buy_b,
                 buy_b_count: o.buy_b_count,
-                sell: o.sell,
+                sell: o.sell.clone(),
                 sell_count: o.sell_count,
                 enchant: o.enchant,
                 uses: o.uses,
@@ -22295,7 +24303,8 @@ pub fn execute_trade(state: &mut VillagerState, index: usize,
     let paid = offer.price(reputation);
     offer.uses += 1;
     let (buy, buy_b, paid_b, sell, sell_count, enchant, xp) = (
-        offer.buy, offer.buy_b, offer.buy_b_count, offer.sell,
+        offer.buy, offer.buy_b, offer.buy_b_count,
+        offer.sell.clone(),
         offer.sell_count, offer.enchant, offer.villager_xp);
     state.locked = true;
     // Velors: REPUTATION_CHANGE_PER_TRADE = 2.
@@ -25995,6 +28004,69 @@ pub mod velors_level {
         }
 
         #[test]
+        fn interact_completed_not_merely_accepted() {
+            // Lane 30: refusal arms return ok=true with
+            // only a plain message and/or sound (villager
+            // no-trade, zombie villager without weakness,
+            // saddle-first) -- accepted, not completed.
+            let refusal = vec![
+                EntityEvent::Sound {
+                    name: "mob.villager.no".into(),
+                    position: [0.0; 3], volume: 1.0,
+                    pitch: 1.0, dimension: 0 },
+                EntityEvent::Message { player_id: 9,
+                    text: "Villager: too young to trade"
+                        .into() },
+            ];
+            assert!(!interact_completed(true, &refusal));
+            assert!(!interact_effect_completed(&refusal));
+            assert!(!interact_completed(true, &[]));
+            // A pass is never completed, even with events.
+            let consume = vec![EntityEvent::ConsumeHeld {
+                player_id: 9 }];
+            assert!(!interact_completed(false, &consume));
+            // Substantive effect, state sync and server
+            // markers each complete the interaction.
+            assert!(interact_completed(true, &consume));
+            assert!(interact_effect_completed(&consume));
+            let sit = vec![EntityEvent::MobMetadataDirty {
+                id: 10 }];
+            assert!(interact_completed(true, &sit));
+            assert!(!interact_effect_completed(&sit),
+                "metadata alone is not an effect fallback");
+            let trade = vec![EntityEvent::Message {
+                player_id: 9,
+                text: "velors:trade:10".into() }];
+            assert!(interact_completed(true, &trade));
+            assert!(!interact_effect_completed(&trade));
+            // Real vanilla refusals through interact_mob:
+            // baby villager click and golden apple on a
+            // zombie villager without weakness.
+            let ctx = TickContext { tick: 1000,
+                ..Default::default() };
+            let mut baby = Mob::new(20, "minecraft:villager",
+                                    [0.5, 64.0, 0.5], 0);
+            baby.baby = true;
+            let player = PlayerView::new(9, [1.5, 64.0, 0.5]);
+            let (ok, events) =
+                interact_mob(&mut baby, &player, &ctx);
+            assert!(ok, "click accepted: {events:?}");
+            assert!(!interact_completed(ok, &events),
+                "baby villager refusal not completed");
+            let mut zv = Mob::new(21,
+                "minecraft:zombie_villager",
+                [0.5, 64.0, 0.5], 0);
+            let mut player = player;
+            player.held_item =
+                Some("minecraft:golden_apple".into());
+            let (ok, events) =
+                interact_mob(&mut zv, &player, &ctx);
+            assert!(ok && zv.conversion_ticks == 0);
+            assert!(!interact_completed(ok, &events),
+                "no-weakness refusal not completed");
+        }
+
+        #[test]
         fn piglin_finish_admiring_barters() {
             let mut piglin = Mob::new(10, "minecraft:piglin",
                                       [0.5, 64.0, 0.5], 0);
@@ -26239,6 +28311,64 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::time::Instant;
+
+    #[test]
+    fn lane48_vehicle_collision_rules() {
+        // Overlap: cart 0.98 wide vs pig 0.9, 0.2 inflate.
+        let cart = [0.0, 64.0, 0.0];
+        assert!(vehicle_collision_overlap(
+            cart, 0.98, 0.7, [1.1, 64.0, 0.0], 0.9, 0.9));
+        assert!(!vehicle_collision_overlap(
+            cart, 0.98, 0.7, [1.2, 64.0, 0.0], 0.9, 0.9));
+        // Vertical separation never collides.
+        assert!(!vehicle_collision_overlap(
+            cart, 0.98, 0.7, [0.0, 66.0, 0.0], 0.9, 0.9));
+        assert!(!vehicle_collision_overlap(
+            cart, 0.98, 0.7, [f64::NAN, 64.0, 0.0], 0.9, 0.9));
+        // Pickup: empty cart + pig yes; every vanilla
+        // exclusion no.
+        assert!(vehicle_pickup_eligible(
+            false, true, "pig", false, false));
+        assert!(!vehicle_pickup_eligible(
+            true, true, "pig", false, false));
+        assert!(!vehicle_pickup_eligible(
+            false, false, "pig", false, false));
+        assert!(!vehicle_pickup_eligible(
+            false, true, "pig", true, false));
+        assert!(!vehicle_pickup_eligible(
+            false, true, "pig", false, true));
+        for short in ["iron_golem", "warden", "wither",
+                      "ender_dragon", "minecart", "item",
+                      "painting"] {
+            assert!(!vehicle_pickup_eligible(
+                false, true, short, false, false), "{short}");
+        }
+        assert!(!vehicle_collidable_mob("zombie", 2));
+        assert!(vehicle_collidable_mob("zombie", -1));
+        assert!(vehicle_collidable_mob("boat", -1));
+        // Push: hit entity east of the cart gains a quarter
+        // of what the cart loses, both eastward.
+        let (push, quarter) = vehicle_collision_push(
+            [0.8, 64.0, 0.0], cart).unwrap();
+        assert!(push.0 > 0.0 && push.1 == 0.0);
+        assert_eq!(quarter, (push.0 / 4.0, 0.0));
+        assert!(vehicle_collision_push(cart, cart).is_none());
+        // Block hit cells/velocity.
+        let cells = vehicle_block_hit_cells(
+            [0.5, 64.0, 0.5], 0.98, 0.7, [0.4, -0.2, 0.0],
+            true, false, true, false);
+        assert!(cells.contains(&[1, 64, 0]));
+        assert!(cells.contains(&[0, 63, 0]));
+        assert!(vehicle_block_hit_cells(
+            cart, 0.98, 0.7, [0.0; 3],
+            false, false, false, false).is_empty());
+        assert_eq!(vehicle_block_hit_velocity(
+            [0.4, -0.2, 0.3], true, false, true, false),
+            [0.0, 0.0, 0.3]);
+        assert_eq!(vehicle_block_hit_velocity(
+            [0.4, 0.2, 0.3], false, true, true, false),
+            [0.4, 0.2, 0.0]);
+    }
 
     #[test]
     fn fox_food_facts_catalog_wired_no_narrowing() {
@@ -26518,6 +28648,19 @@ mod tests {
         TickContext { tick, time_of_day: 18000, ..Default::default() }
     }
 
+    /// Lane 38: cast outputs ride bundled in SpellCast
+    /// until the server gate; flatten for assertions
+    /// about what a passed cast emits.
+    fn spell_outputs(events: &[EntityEvent])
+        -> Vec<EntityEvent>
+    {
+        events.iter().flat_map(|e| match e {
+            EntityEvent::SpellCast(cast) =>
+                cast.outputs.clone(),
+            other => vec![other.clone()],
+        }).collect()
+    }
+
     fn run_ticks(mobs: &mut [Mob], world: &dyn BlockAccess,
                  players: &[PlayerView], start_tick: u64, ticks: u64)
         -> Vec<EntityEvent>
@@ -26528,6 +28671,111 @@ mod tests {
             all.extend(tick_mobs(mobs, world, players, &ctx, 0.05));
         }
         all
+    }
+
+    #[test]
+    fn lane40_sheep_regrow_intent_and_wolf_uncollar() {
+        // Sheep finishing a grass eat: wool does NOT regrow
+        // in the tick -- a SheepRegrowWool intent rides out
+        // for the server gate, sheep stays sheared, grass
+        // block still becomes dirt.
+        let world = FlatWorld::new();
+        let mut mobs = vec![spawn_mob(40, "sheep",
+            [0.5, 64.0, 0.5], 0, false, false, None, None)];
+        mobs[0].sheared = true;
+        mobs[0].passive.animal.sheared = true;
+        mobs[0].passive.animal.eat_block_timer = 1;
+        mobs[0].on_ground = true;
+        let ev = run_ticks(&mut mobs, &world, &[], 0, 1);
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::SheepRegrowWool { id: 40, .. })),
+            "regrow intent: {ev:?}");
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::SetBlock { name, y: 63, .. }
+            if name == "minecraft:dirt")), "grass eaten: {ev:?}");
+        assert!(mobs[0].sheared
+                && mobs[0].passive.animal.sheared,
+                "still sheared until the server gate applies");
+        // Unshorn sheep eats with no regrow event.
+        let mut mobs = vec![spawn_mob(41, "sheep",
+            [0.5, 64.0, 0.5], 0, false, false, None, None)];
+        mobs[0].passive.animal.eat_block_timer = 1;
+        mobs[0].on_ground = true;
+        let ev = run_ticks(&mut mobs, &world, &[], 0, 1);
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::SheepRegrowWool { .. })),
+            "unshorn eat fires nothing: {ev:?}");
+        // Tall grass at the feet on dirt is eaten too
+        // (was: only block_below reached the facade).
+        struct TallGrassWorld;
+        impl BlockAccess for TallGrassWorld {
+            fn block_name(&self, _x: i32, y: i32, _z: i32,
+                          _d: i32) -> Cow<'_, str> {
+                match y {
+                    64 => Cow::Borrowed("minecraft:tall_grass"),
+                    63 => Cow::Borrowed("minecraft:dirt"),
+                    _ => Cow::Borrowed("minecraft:air"),
+                }
+            }
+            fn surface_height(&self, _x: i32, _z: i32,
+                              _d: i32) -> i32 { 63 }
+        }
+        let mut mobs = vec![spawn_mob(42, "sheep",
+            [0.5, 64.0, 0.5], 0, false, false, None, None)];
+        mobs[0].sheared = true;
+        mobs[0].passive.animal.sheared = true;
+        mobs[0].passive.animal.eat_block_timer = 1;
+        mobs[0].on_ground = true;
+        let ev = run_ticks(&mut mobs, &TallGrassWorld, &[], 0, 1);
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::SheepRegrowWool { id: 42, .. })),
+            "tall-grass regrow intent: {ev:?}");
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::SetBlock { name, y: 64, .. }
+            if name == "minecraft:air")),
+            "tall grass cleared: {ev:?}");
+
+        // Wolf uncollar: owner + shears on unarmored tamed
+        // wolf emits the intent only (no mutation yet).
+        let ctx = night_ctx(100);
+        let mut wolf = spawn_mob(43, "wolf", [0.5, 64.0, 0.5],
+                                 0, false, false, None, None);
+        wolf.owner = Some(9);
+        wolf.tags.insert("velors:tamed".into());
+        wolf.sitting = true;
+        wolf.max_health = 40.0;
+        wolf.health = 40.0;
+        let mut player = PlayerView::new(9, [1.5, 64.0, 0.5]);
+        player.held_item = Some("minecraft:shears".into());
+        let (ok, ev) = interact_mob(&mut wolf, &player, &ctx);
+        assert!(ok && ev.iter().any(|e| matches!(e,
+            EntityEvent::Uncollar { id: 43, owner_id: 9, .. })),
+            "uncollar intent: {ev:?}");
+        assert_eq!(wolf.owner, Some(9),
+                   "unmutated until the server gate");
+        // Non-owner shears: no uncollar.
+        let stranger = PlayerView::new(10, [1.5, 64.0, 0.5]);
+        let mut stranger = stranger;
+        stranger.held_item = Some("minecraft:shears".into());
+        let (_ok, ev) = interact_mob(&mut wolf, &stranger, &ctx);
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::Uncollar { .. })),
+            "stranger cannot uncollar: {ev:?}");
+        // Armored wolf: vanilla armor removal wins.
+        wolf.armored = true;
+        let (_ok, ev) = interact_mob(&mut wolf, &player, &ctx);
+        assert!(!wolf.armored && !ev.iter().any(|e| matches!(e,
+            EntityEvent::Uncollar { .. })),
+            "armor removal first: {ev:?}");
+        // Apply: transfer keeps tamed state; untame clears
+        // owner/tag/sitting and restores wild max health.
+        apply_uncollar(&mut wolf, Some(10));
+        assert_eq!(wolf.owner, Some(10));
+        assert!(wolf.is_tamed() && wolf.max_health == 40.0);
+        apply_uncollar(&mut wolf, None);
+        assert!(wolf.owner.is_none() && !wolf.is_tamed());
+        assert!(!wolf.sitting && wolf.max_health == 8.0
+                && wolf.health == 8.0);
     }
 
     #[test]
@@ -27846,6 +30094,98 @@ mod tests {
     }
 
     #[test]
+    fn item_merge_identity_and_gated_proposals() {
+        // Lane35: NBT identity (renamed/enchanted must not
+        // merge into plain), gated tick proposes without
+        // mutating, apply caps at the honoured count and
+        // revalidates a stale proposal.
+        let world = FlatWorld::new();
+        let plain = ItemStack::new("minecraft:diamond_sword", 1, 0);
+        let mut named = plain.clone();
+        named.nbt = Some(vec![1, 2, 3]);
+        assert!(item_merge_identity(&plain, &plain.clone()));
+        assert!(!item_merge_identity(&plain, &named));
+        let mut items = vec![
+            ItemEntity::new(
+                10, ItemStack::new("minecraft:dirt", 40, 0),
+                [0.5, 64.0, 0.5], [0.0, 0.0, 0.0], 0, 0),
+            ItemEntity::new(
+                11, ItemStack::new("minecraft:dirt", 40, 0),
+                [0.8, 64.0, 0.5], [0.0, 0.0, 0.0], 5, 0),
+        ];
+        for e in items.iter_mut() { e.age = 20; }
+        let events = tick_item_entities_gated(
+            &mut items, &world, &[], 6000, true, true);
+        assert_eq!(items[0].stack.count, 40, "gated: no move yet");
+        assert_eq!(items[1].stack.count, 40);
+        assert_eq!(events.iter().filter(|e| matches!(e,
+            EntityEvent::ItemMerge { .. })).count(), 1,
+            "exactly one proposal, no reverse pair: {events:?}");
+        assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::ItemMerge { source_id: 11,
+                                     target_id: 10, .. })),
+            "merge proposal queued: {events:?}");
+        // Count rewrite cap: move only 4 of vanilla 24.
+        assert_eq!(apply_item_merge(&mut items, 11, 10, Some(4)),
+                   Some((4, 36, 44)));
+        // Stale proposal: source renamed under the gate.
+        items[1].stack.nbt = Some(vec![9]);
+        assert_eq!(apply_item_merge(&mut items, 11, 10, None),
+                   None);
+        assert_eq!(items[0].stack.count, 44);
+        // Full merge empties + kills the source.
+        items[1].stack.nbt = None;
+        items[1].stack.count = 20;
+        assert_eq!(apply_item_merge(&mut items, 11, 10, None),
+                   Some((20, 0, 64)));
+        assert!(items[1].dead);
+    }
+
+    #[test]
+    fn item_despawn_gated_proposal_and_exemptions() {
+        // Lane35: gated despawn proposes and keeps the item
+        // alive for the server gate; ungated despawns;
+        // nether star and despawn_ticks=0 never propose.
+        let world = FlatWorld::new();
+        let mut items = vec![
+            ItemEntity::new(
+                10, ItemStack::new("minecraft:dirt", 3, 0),
+                [0.5, 64.0, 0.5], [0.0, 0.0, 0.0], 0, 0),
+            ItemEntity::new(
+                11, ItemStack::new("minecraft:nether_star", 1, 0),
+                [2.5, 64.0, 0.5], [0.0, 0.0, 0.0], 0, 0),
+        ];
+        for e in items.iter_mut() { e.age = 5999; }
+        let events = tick_item_entities_gated(
+            &mut items, &world, &[], 6000, false, true);
+        assert!(!items[0].dead, "gated: alive until gate");
+        assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::ItemDespawn { id: 10,
+                                       despawn_ticks: 6000,
+                                       .. })),
+            "despawn proposal queued: {events:?}");
+        assert!(!events.iter().any(|e| matches!(e,
+            EntityEvent::ItemDespawn { id: 11, .. })),
+            "nether star exempt");
+        // Ungated: same age despawns immediately.
+        let events = tick_item_entities_with(
+            &mut items, &world, &[], 6000);
+        assert!(items[0].dead && !items[1].dead);
+        assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::RemoveItem { id: 10 })));
+        // despawn_ticks=0: never.
+        let mut items = vec![ItemEntity::new(
+            12, ItemStack::new("minecraft:dirt", 1, 0),
+            [0.5, 64.0, 0.5], [0.0, 0.0, 0.0], 0, 0)];
+        items[0].age = 1_000_000;
+        let events = tick_item_entities_gated(
+            &mut items, &world, &[], 0, true, true);
+        assert!(!items[0].dead);
+        assert!(!events.iter().any(|e| matches!(e,
+            EntityEvent::ItemDespawn { .. })));
+    }
+
+    #[test]
     fn pathfinding_around_wall() {
         let mut world = FlatWorld::new();
         // 2-high wall at x=2 spanning z=-2..=2
@@ -28623,14 +30963,20 @@ mod tests {
         witch[0].target_last_seen = 0;
         let events = run_ticks(&mut witch, &flat, &[player], 0, 1);
         assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::SpellCast(cast)
+            if cast.spell == "throw_poison"
+                && cast.caster_id == 2)),
+            "witch cast funnelled: {events:?}");
+        let outputs = spell_outputs(&events);
+        assert!(outputs.iter().any(|e| matches!(e,
             EntityEvent::SpawnProjectile { kind, effect, .. }
             if kind == "minecraft:splash_potion"
                 && effect.as_ref().is_some_and(
                     |(n, _, t)| n.as_str() == "poison" && *t == 400))),
-            "witch poison throw: {events:?}");
-        assert!(events.iter().any(|e| matches!(e,
+            "witch poison throw: {outputs:?}");
+        assert!(outputs.iter().any(|e| matches!(e,
             EntityEvent::ActorEvent { id: 2, event: 30, .. })),
-            "witch throw event: {events:?}");
+            "witch throw event: {outputs:?}");
         assert_eq!(witch[0].shoot_cooldown, 60);
         // Drink completion in specials: healing drink whose
         // 32t timer expires this tick heals 4 (core value,
@@ -28811,7 +31157,7 @@ mod tests {
         let mut v = VillagerState::new("farmer");
         assert_eq!(v.offers.len(), 2, "level 1 offers only");
         let out = execute_trade(&mut v, 0, 42).unwrap();
-        assert_eq!((out.buy, out.sell), ("minecraft:wheat",
+        assert_eq!((out.buy, &*out.sell), ("minecraft:wheat",
                                          "minecraft:emerald"));
         assert_eq!(out.paid, 20);
         assert!(v.locked, "profession locks after first trade");
@@ -28823,9 +31169,13 @@ mod tests {
         }
         assert!(execute_trade(&mut v, 0, 42).is_none(),
                 "out of stock at max_uses");
-        // Bedrock: no linked bed = no restock (wave-2 lane B).
+        // Bedrock: no linked bed = no restock (wave-2 lane B);
+        // lane 31: a linked workstation is required too.
         assert!(!v.restock(1), "bedless villager never restocks");
         v.bed = Some([0, 64, 0]);
+        assert!(!v.restock(1),
+                "workstationless villager never restocks");
+        v.workstation = Some([1, 64, 0]);
         assert!(v.restock(1));
         assert_eq!(v.offers[0].uses, 0);
         assert!(v.offers[0].demand > 0, "demand rises on restock");
@@ -28852,6 +31202,73 @@ mod tests {
         assert_eq!(v2.reputation(7), -100);
         v2.decay_gossips();
         assert_eq!(v2.reputation(7), -80, "minor negative -20/day");
+    }
+
+    #[test]
+    fn villager_profession_loss_and_restock_are_requests() {
+        // Lane 31: job-site loss requests the career reset
+        // (server gates/applies); the tick itself must not
+        // reset the profession.
+        let world = FlatWorld::new();
+        let mut mobs = vec![spawn_mob(100, "villager",
+                                      [0.5, 64.0, 0.5], 0, false,
+                                      false, None, None)];
+        mobs[0].villager.as_mut().unwrap()
+            .set_profession("farmer", Some([2, 64, 0]));
+        let ctx = TickContext { tick: 100, time_of_day: 3000,
+                                ..Default::default() };
+        let events = tick_mobs_single(&mut mobs, &world, &[],
+                                      &ctx, 0.05);
+        assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::VillagerProfession {
+                id: 100, from: "farmer", to: "none",
+                workstation: Some([2, 64, 0]),
+                cause: "job_site_loss", .. })),
+            "loss request: {events:?}");
+        assert_eq!(mobs[0].villager.as_ref().unwrap().profession,
+                   "farmer", "not reset before the gate");
+
+        // Restock: due only with used offer + linked bed +
+        // workstation, twice per day; per-offer apply leaves
+        // a plugin-cancelled offer used.
+        let mut v = VillagerState::new("farmer");
+        v.offers[0].uses = 3;
+        v.offers[1].uses = 2;
+        assert!(!v.restock_due(1), "no bed/workstation");
+        v.bed = Some([0, 64, 0]);
+        assert!(!v.restock_due(1), "no workstation");
+        v.workstation = Some([1, 64, 0]);
+        assert!(v.restock_due(1));
+        v.restock_offer(0); // offer 1 "cancelled" by plugin
+        v.note_restock(1);
+        assert_eq!(v.offers[0].uses, 0);
+        assert_eq!(v.offers[1].uses, 2, "cancelled offer stays");
+        assert!(v.restock_due(1), "second restock same day");
+        v.restock_offer(1);
+        v.note_restock(1);
+        v.offers[0].uses = 1;
+        assert!(!v.restock_due(1), "twice-per-day cap");
+        assert!(v.restock_due(2), "new day due again");
+
+        // Work activity emits the restock request, unapplied.
+        let mut mobs = vec![spawn_mob(101, "villager",
+                                      [0.5, 64.0, 0.5], 0, false,
+                                      false, None, None)];
+        {
+            let st = mobs[0].villager.as_mut().unwrap();
+            st.set_profession("farmer", Some([1, 64, 0]));
+            st.bed = Some([0, 64, 0]);
+            st.offers[0].uses = 2;
+        }
+        let ctx = TickContext { tick: 24000, time_of_day: 5000,
+                                ..Default::default() };
+        let events = tick_mobs_single(&mut mobs, &world, &[],
+                                      &ctx, 0.05);
+        assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::VillagerRestock { id: 101, day: 1, .. })),
+            "restock request: {events:?}");
+        assert_eq!(mobs[0].villager.as_ref().unwrap().offers[0].uses,
+                   2, "not restocked before the gate");
     }
 
     #[test]
@@ -29264,12 +31681,15 @@ mod tests {
         // of half size.
         let ctx = TickContext::default();
         let children = |ev: &[EntityEvent]| ev.iter()
-            .filter(|e| matches!(e, EntityEvent::SpawnMob {
-                kind, size: Some(2), ..
-            } if kind == "minecraft:magma_cube"))
-            .count();
+            .filter_map(|e| match e {
+                EntityEvent::SlimeSplit {
+                    kind, child_size: 2, children, ..
+                } if kind == "minecraft:magma_cube" =>
+                    Some(children.len()),
+                _ => None,
+            }).sum::<usize>();
         for cause in ["command", "kill", "generic_kill",
-                      "void", "out_of_world"] {
+                      "void", "out_of_world", "despawn"] {
             assert!(!cube_split_allowed(cause), "{cause}");
             let mut cube = spawn_mob(60, "magma_cube",
                 [0.5, 64.0, 0.5], 0, false, false, Some(4), None);
@@ -29295,6 +31715,70 @@ mod tests {
         assert!(mobs[0].dead, "peaceful purge clears magma cube");
         assert_eq!(children(&ev), 0,
                    "peaceful purge never splits: {ev:?}");
+    }
+
+    #[test]
+    fn slime_split_sizes_counts_and_count_rewrite() {
+        // Vanilla sizes: 1 never splits, 2 -> 1, 4 -> 2
+        // (custom 8 -> 4); count is 2..=4 for both species.
+        assert_eq!(slime_child_size(1), None);
+        assert_eq!(slime_child_size(2), Some(1));
+        assert_eq!(slime_child_size(4), Some(2));
+        assert_eq!(slime_child_size(8), Some(4));
+        let ctx = TickContext::default();
+        for (kind, size, child) in [("slime", 2, 1),
+                                    ("slime", 4, 2),
+                                    ("magma_cube", 2, 1),
+                                    ("magma_cube", 4, 2)] {
+            let mut cube = spawn_mob(70, kind, [0.5, 64.0, 0.5],
+                0, false, false, Some(size), None);
+            cube.custom_name = Some("Bob".into());
+            let ev = kill_mob(&mut cube, None, "melee", &ctx);
+            let splits: Vec<_> = ev.iter().filter_map(|e| match e {
+                EntityEvent::SlimeSplit {
+                    size: s, child_size, children,
+                    custom_name, ..
+                } => Some((*s, *child_size, children.len(),
+                           custom_name.clone())),
+                _ => None,
+            }).collect();
+            assert_eq!(splits.len(), 1, "{kind} size {size}");
+            assert_eq!(splits[0].0, size);
+            assert_eq!(splits[0].1, child, "{kind} size {size}");
+            assert!((2..=4).contains(&splits[0].2),
+                    "{kind} size {size} count {}", splits[0].2);
+            assert_eq!(splits[0].3.as_deref(), Some("Bob"),
+                       "children inherit the custom name");
+        }
+        // Smallest cubes die whole (and drop instead).
+        for kind in ["slime", "magma_cube"] {
+            let mut cube = spawn_mob(71, kind, [0.5, 64.0, 0.5],
+                0, false, false, Some(1), None);
+            let ev = kill_mob(&mut cube, None, "melee", &ctx);
+            assert!(!ev.iter().any(|e| matches!(e,
+                EntityEvent::SlimeSplit { .. })),
+                "size 1 {kind} never splits");
+        }
+        // Count rewrite resize: unchanged = rolled pairs,
+        // 0 = none, fewer truncates, more extends rotated
+        // (no two children share a spot).
+        let rolled = vec![
+            ([1.0, 64.0, 0.0], [0.2, 0.3, 0.0]),
+            ([0.0, 64.0, 1.0], [0.0, 0.3, 0.2]),
+        ];
+        let at = [0.0, 64.0, 0.0];
+        assert_eq!(slime_split_children(&rolled, 2, at), rolled);
+        assert!(slime_split_children(&rolled, 0, at).is_empty());
+        assert_eq!(slime_split_children(&rolled, 1, at).len(), 1);
+        let grown = slime_split_children(&rolled, 6, at);
+        assert_eq!(grown.len(), 6);
+        let mut spots: Vec<(i64, i64)> = grown.iter()
+            .map(|(p, _)| ((p[0] * 10.0) as i64,
+                           (p[2] * 10.0) as i64)).collect();
+        spots.sort_unstable();
+        spots.dedup();
+        assert_eq!(spots.len(), 6, "extended children spread");
+        assert!(slime_split_children(&[], 3, at).is_empty());
     }
 
     #[test]
@@ -29357,14 +31841,23 @@ mod tests {
                                 ..Default::default() };
         let events = tick_mobs_single(&mut mobs, &JobWorld, &[],
                                       &ctx, 0.05);
-        let state = mobs[0].villager.as_ref().unwrap();
-        assert_eq!(state.profession, "farmer",
-                   "composter claimed -> farmer");
+        // Lane 31: acquisition is a server-gated request, not
+        // applied in the tick (plugin cancel/mutate honoured
+        // in server.rs the same tick).
+        assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::VillagerProfession {
+                id: 100, from: "none", to: "farmer",
+                workstation: Some([2, 64, 0]),
+                cause: "job_site_claim", .. })),
+            "composter claim -> profession request: {events:?}");
+        assert_eq!(mobs[0].villager.as_ref().unwrap().profession,
+                   "none", "not applied before the gate");
+        // Simulate the server applying the ungated request.
+        let state = mobs[0].villager.as_mut().unwrap();
+        assert!(state.set_profession("farmer", Some([2, 64, 0])));
+        assert_eq!(state.profession, "farmer");
         assert_eq!(state.workstation, Some([2, 64, 0]));
         assert!(!state.offers.is_empty(), "farmer offers built");
-        assert!(events.iter().any(|e| matches!(e,
-            EntityEvent::MobMetadataDirty { id: 100 })),
-            "variant rebroadcast requested");
     }
 
     #[test]
@@ -29683,6 +32176,160 @@ mod tests {
     }
 
     #[test]
+    fn spell_cast_gate_cancel_and_mutate() {
+        // Lane 38: every cast start funnels through
+        // SpellCast; cancel undoes caster state, a valid
+        // spell rewrite swaps state+outputs, an invalid
+        // rewrite keeps the original spell.
+        let world = FlatWorld::new();
+        let player = PlayerView::new(1, [8.5, 64.0, 0.5]);
+        let take_cast = |ev: Vec<EntityEvent>| ev.into_iter()
+            .find_map(|x| match x {
+                EntityEvent::SpellCast(cast) => Some(*cast),
+                _ => None,
+            }).expect("cast funnelled");
+        let evoker_cast = |id: i64| {
+            let mut e = spawn_mob(id, "evocation_illager",
+                [0.5, 64.0, 0.5], 0, false, false, None, None);
+            e.target = Some(TargetRef::Player(1));
+            e.evoker_cooldowns.vexes = 341;
+            let ctx = night_ctx(100);
+            let mut ev = Vec::new();
+            mob_ai(&mut e, &world, &[player.clone()], &[],
+                   &SpatialGrid::build(&[]), &[], &ctx, &mut ev);
+            (e, take_cast(ev))
+        };
+        // Cancel: no pending, fang slot restored to
+        // ready, vex slot only counted down once.
+        let (mut e, cast) = evoker_cast(2);
+        assert_eq!(cast.spell, "fangs");
+        assert!(resolve_spell_cast(
+            &mut e, cast, None, true, 100).is_none());
+        assert!(e.evoker_pending.is_none());
+        assert!(e.evoker_pending_target.is_none());
+        assert_eq!(e.evoker_cooldowns.fangs, 0);
+        assert_eq!(e.evoker_cooldowns.vexes, 340);
+        // Mutate fangs -> vexes: pending, cooldown slot
+        // and prepare sound all swap.
+        let (mut e, cast) = evoker_cast(3);
+        let (spell, outputs) = resolve_spell_cast(
+            &mut e, cast, Some("summon_vex"), false, 100)
+            .expect("mutated cast stands");
+        assert_eq!(spell, "vexes");
+        assert_eq!(e.evoker_pending.map(|p| p.spell),
+            Some(crate::mob_hostile::EvokerSpell::Vexes));
+        assert_eq!(e.evoker_cooldowns.vexes, 340);
+        assert_eq!(e.evoker_cooldowns.fangs, 0);
+        assert!(outputs.iter().any(|x| matches!(x,
+            EntityEvent::Sound { name, .. }
+            if name == "entity.evoker.prepare_summon")));
+        // Invalid rewrite (wololo, no sheep) keeps fangs.
+        let (mut e, cast) = evoker_cast(4);
+        let (spell, _) = resolve_spell_cast(
+            &mut e, cast, Some("wololo"), false, 100)
+            .expect("original cast stands");
+        assert_eq!(spell, "fangs");
+        assert_eq!(e.evoker_cooldowns.fangs, 100);
+
+        // Witch throw: mutate poison -> slowness swaps
+        // the splash effect; cancel restores cooldown
+        // and held item.
+        let witch_cast = |id: i64| {
+            let near = PlayerView::new(1, [5.5, 64.0, 0.5]);
+            let mut witch = vec![spawn_mob(id, "witch",
+                [0.5, 64.0, 0.5], 0, false, false, None, None)];
+            witch[0].target = Some(TargetRef::Player(1));
+            witch[0].target_last_seen = 0;
+            let ev = run_ticks(&mut witch, &world, &[near], 0, 1);
+            (witch.into_iter().next().unwrap(), take_cast(ev))
+        };
+        let (mut w, cast) = witch_cast(5);
+        assert_eq!(cast.spell, "throw_poison");
+        let (spell, outputs) = resolve_spell_cast(
+            &mut w, cast, Some("throw_slowness"), false, 0)
+            .expect("mutated throw stands");
+        assert_eq!(spell, "throw_slowness");
+        assert!(outputs.iter().any(|x| matches!(x,
+            EntityEvent::SpawnProjectile { effect, .. }
+            if effect.as_ref().is_some_and(
+                |(n, _, t)| n.as_str() == "slowness"
+                    && *t == 300))));
+        let (mut w, cast) = witch_cast(6);
+        assert_eq!(w.shoot_cooldown, 60);
+        assert!(resolve_spell_cast(
+            &mut w, cast, None, true, 0).is_none());
+        assert_eq!(w.shoot_cooldown, 0);
+        assert!(w.held_item.is_none());
+
+        // Illusioner mirror-only rewrite drops the
+        // blindness output; cancel restores cooldown.
+        let mut ill = spawn_mob(7, "illusioner",
+            [0.5, 64.0, 0.5], 0, false, false, None, None);
+        ill.shoot_cooldown = 200;
+        let cast = SpellCast {
+            caster_id: 7, kind: "illusioner".into(),
+            spell: "mirror_blindness".into(),
+            target: Some(TargetRef::Player(1)),
+            position: ill.position, dimension: 0,
+            outputs: vec![
+                EntityEvent::SpawnMob {
+                    kind: "minecraft:illusioner".into(),
+                    position: ill.position, dimension: 0,
+                    baby: false, size: None,
+                    persistent: false, natural: false,
+                    velocity: [0.0; 3], color: Some(-999),
+                },
+                EntityEvent::PlayerEffect {
+                    player_id: 1, name: "blindness".into(),
+                    amplifier: 0, ticks: 100,
+                },
+            ],
+            undo: SpellCastUndo::Illusioner {
+                shoot_cooldown: 0 },
+        };
+        let (spell, outputs) = resolve_spell_cast(
+            &mut ill, cast.clone(), Some("mirror"), false, 0)
+            .expect("mirror cast stands");
+        assert_eq!(spell, "mirror");
+        assert_eq!(outputs.len(), 1);
+        assert!(matches!(outputs[0],
+            EntityEvent::SpawnMob { .. }));
+        assert!(resolve_spell_cast(
+            &mut ill, cast, None, true, 0).is_none());
+        assert_eq!(ill.shoot_cooldown, 0);
+
+        // Witch drink swap keeps the timer expiry and
+        // changes the completion potion.
+        let mut w = spawn_mob(8, "witch",
+            [0.5, 64.0, 0.5], 0, false, false, None, None);
+        w.held_item = Some("minecraft:potion".into());
+        let wpos = w.position;
+        w.brain.set_value("witch_drinking", None,
+            Some(wpos), 10, 32,
+            witch_drink_code("minecraft:healing"));
+        let cast = SpellCast {
+            caster_id: 8, kind: "witch".into(),
+            spell: "drink_healing".into(),
+            target: Some(TargetRef::Player(1)),
+            position: wpos, dimension: 0,
+            outputs: vec![EntityEvent::ActorEvent {
+                id: 8, event: 29, data: 0 }],
+            undo: SpellCastUndo::Witch {
+                shoot_cooldown: 0, held_item: None,
+                target: None, angry: false },
+        };
+        let (spell, _) = resolve_spell_cast(
+            &mut w, cast, Some("swiftness"), false, 10)
+            .expect("drink swap stands");
+        assert_eq!(spell, "drink_swiftness");
+        let mem = w.brain.get("witch_drinking", 10)
+            .expect("drink timer kept");
+        assert_eq!(mem.expires, 42);
+        assert_eq!(witch_drink_potion(mem.value),
+            Some("minecraft:swiftness"));
+    }
+
+    #[test]
     fn evoker_adoption_pending_warmup_per_spell_cooldowns() {
         // Targeted evoker adoption is the single driver:
         // per-spell cooldowns, effect held for the 20t
@@ -29723,7 +32370,7 @@ mod tests {
         assert!(!has_damage(&ev),
                 "no instant fang damage on cast tick");
         assert!(!has_projectile(&ev), "evoker shoots no arrows");
-        assert!(ev.iter().any(|x| matches!(x,
+        assert!(spell_outputs(&ev).iter().any(|x| matches!(x,
             EntityEvent::Sound { name, .. }
             if name == "entity.evoker.prepare_attack")),
             "prepare sound on cast tick");
@@ -29867,7 +32514,7 @@ mod tests {
                    "vex slot only ticked down");
         assert_eq!(mobs[0].evoker_cooldowns.fangs, 9,
                    "fang slot only ticked down");
-        assert!(ev.iter().any(|x| matches!(x,
+        assert!(spell_outputs(&ev).iter().any(|x| matches!(x,
             EntityEvent::Sound { name, .. }
             if name == "entity.evoker.prepare_wololo")),
             "prepare_wololo on cast tick");
@@ -30716,6 +33363,90 @@ mod tests {
     }
 
     #[test]
+    fn lane33_enter_block_detection_and_freeze_gate() {
+        for name in ["minecraft:powder_snow", "minecraft:web",
+                     "minecraft:cobweb",
+                     "minecraft:sweet_berry_bush[growth=3]",
+                     "minecraft:portal", "minecraft:end_portal",
+                     "minecraft:end_gateway"] {
+            assert!(enter_block_effect(name), "{name}");
+        }
+        for name in ["minecraft:stone", "minecraft:water",
+                     "minecraft:snow"] {
+            assert!(!enter_block_effect(name), "{name}");
+        }
+        // Pig standing in powder snow: tick 1 detects the
+        // entry (no freeze yet -- the server gate runs
+        // between ticks), tick 2 freezes.
+        let world = BlockWorld::new(&[
+            ((0, 64, 0), "minecraft:powder_snow"),
+            ((0, 65, 0), "minecraft:powder_snow")]);
+        let mut mobs = vec![spawn_mob(2, "pig", [0.5, 64.0, 0.5],
+                                      0, false, false, None, None)];
+        let ev = run_ticks(&mut mobs, &world, &[], 100, 1);
+        assert_eq!(ev.iter().filter(|e| matches!(e,
+            EntityEvent::EnterBlock { block, .. }
+                if block == "minecraft:powder_snow")).count(), 1,
+            "one EnterBlock intent: {ev:?}");
+        assert_eq!(mobs[0].freeze_ticks, 0,
+                   "no freeze before the gate");
+        let ev = run_ticks(&mut mobs, &world, &[], 101, 1);
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::EnterBlock { .. })),
+            "same cell does not re-fire");
+        assert_eq!(mobs[0].freeze_ticks, 1,
+                   "gated entry freezes");
+        // Cancelled entry: suppression stamp stops freezing.
+        mobs[0].enter_block_suppressed = true;
+        run_ticks(&mut mobs, &world, &[], 102, 3);
+        assert_eq!(mobs[0].freeze_ticks, 0,
+                   "cancelled entry thaws instead of freezing");
+        // Rewritten effect kind (powder -> cobweb): no freeze.
+        mobs[0].enter_block_suppressed = false;
+        if let Some(entry) = mobs[0].enter_block.as_mut() {
+            entry.4 = "minecraft:cobweb".into();
+        }
+        run_ticks(&mut mobs, &world, &[], 105, 3);
+        assert_eq!(mobs[0].freeze_ticks, 0,
+                   "rewritten block runs its own effect");
+    }
+
+    #[test]
+    fn lane33_break_door_intent_after_full_pounding() {
+        // Hard zombie, door in its cell, progress one tick
+        // short: one BreakDoor intent for both halves, and
+        // no ungated SetBlock(air) pair.
+        let world = BlockWorld::new(&[
+            ((0, 64, 0), "minecraft:oak_door"),
+            ((0, 65, 0), "minecraft:oak_door")]);
+        let mut mobs = vec![spawn_mob(2, "zombie",
+            [0.5, 64.0, 0.5], 0, false, false, None, None)];
+        mobs[0].door_progress =
+            i64::from(crate::mob_hostile::DOOR_BREAK_TICKS) - 1;
+        let ctx = TickContext { difficulty: 3,
+                                ..night_ctx(100) };
+        let ev = tick_mobs(&mut mobs, &world, &[], &ctx, 0.05);
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::BreakDoor { x: 0, y: 64, z: 0,
+                block, .. } if block == "minecraft:oak_door")),
+            "BreakDoor intent: {ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::SetBlock { name, .. }
+                if name == "minecraft:air")),
+            "no ungated air writes: {ev:?}");
+        assert_eq!(mobs[0].door_progress, 0);
+        // Normal difficulty: zombie never breaks (vanilla).
+        mobs[0].door_progress =
+            i64::from(crate::mob_hostile::DOOR_BREAK_TICKS) - 1;
+        let ctx = TickContext { difficulty: 2,
+                                ..night_ctx(101) };
+        let ev = tick_mobs(&mut mobs, &world, &[], &ctx, 0.05);
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::BreakDoor { .. })),
+            "normal zombie holds: {ev:?}");
+    }
+
+    #[test]
     fn delegated_pathfinding_doors_water_hazards() {
         // Door in a wall: only a door-opener paths straight
         // through it; a zombie detours around the wall ends
@@ -30879,7 +33610,8 @@ mod tests {
             EntityEvent::RemoveMob { .. })),
             "no same-tick RemoveMob: corpse must animate");
         assert!(events.iter().any(|e| matches!(e,
-            EntityEvent::SpawnItem { .. })), "drops at death");
+            EntityEvent::MobDropItem { cause, .. }
+            if cause == "death")), "drops at death");
         assert!(events.iter().any(|e| matches!(e,
             EntityEvent::MobDied { .. })));
         // Corpse cannot be damaged again.
@@ -30925,7 +33657,7 @@ mod tests {
 
     fn mob_motions(events: &[EntityEvent]) -> Vec<(i64, DVec3)> {
         events.iter().filter_map(|e| match e {
-            EntityEvent::MobMotion { id, velocity } =>
+            EntityEvent::MobMotion { id, velocity, .. } =>
                 Some((*id, *velocity)),
             _ => None,
         }).collect()
@@ -31338,7 +34070,7 @@ mod tests {
         lib.villager = Some(state);
         let ui = trade_ui_data(&lib, 7).expect("trade data");
         let book = ui.offers.iter()
-            .find(|o| o.sell == "minecraft:enchanted_book")
+            .find(|o| &*o.sell == "minecraft:enchanted_book")
             .expect("enchanted book offer");
         assert_eq!(book.buy_b, Some("minecraft:book"));
         assert!(book.enchant.is_some());
@@ -31423,8 +34155,9 @@ mod tests {
         // timer, so allow extra wall-clock ticks.
         let events = run_ticks(&mut mobs, &wet, &[], 100, 900);
         assert!(events.iter().any(|e| matches!(e,
-            EntityEvent::SpawnMob { kind, .. }
-            if kind == "minecraft:drowned")), "zombie drowned");
+            EntityEvent::TransformIntent { to_type, cause, .. }
+            if to_type == "minecraft:drowned"
+                && cause == "drown")), "zombie drowned intent");
         // Curing: weakness + golden apple, timer expiry.
         let ctx = night_ctx(100);
         let mut zv = spawn_mob(52, "zombie_villager",
@@ -31439,19 +34172,61 @@ mod tests {
         let mut mobs = vec![zv];
         let events = run_ticks(&mut mobs, &world, &[], 200, 10);
         assert!(events.iter().any(|e| matches!(e,
-            EntityEvent::SpawnMob { kind, .. }
-            if kind == "minecraft:villager")), "cured villager");
+            EntityEvent::TransformIntent { to_type, cause, .. }
+            if to_type == "minecraft:villager"
+                && cause == "cure")), "cured villager intent");
         // Lightning conversions.
         let mut pig = spawn_mob(53, "pig", [0.5, 64.0, 0.5], 0,
                                 false, false, None, None);
         let events = lightning_strike_mob(&mut pig);
         assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::TransformIntent { to_type, cause, .. }
+            if to_type == "minecraft:zombified_piglin"
+                && cause == "lightning")));
+        assert!(!pig.dead, "intent mutates nothing");
+        let committed = apply_convert_mob(&mut pig, "zombified_piglin");
+        assert!(pig.dead);
+        assert!(committed.iter().any(|e| matches!(e,
             EntityEvent::SpawnMob { kind, .. }
             if kind == "minecraft:zombified_piglin")));
         let mut creeper = spawn_mob(54, "creeper", [0.5, 64.0, 0.5],
                                     0, false, false, None, None);
         lightning_strike_mob(&mut creeper);
         assert!(creeper.charged);
+    }
+
+    #[test]
+    fn lightning_transform_radius_and_baby_pig() {
+        // Lane 39: within 4 blocks inclusive transforms,
+        // past it does not (3-4-5 triangle pins the edge).
+        let bolt = [0.5, 64.0, 0.5];
+        assert!(lightning_transform_reaches(
+            bolt, [0.5, 64.0, 0.5]));
+        assert!(lightning_transform_reaches(
+            bolt, [4.5, 64.0, 0.5]), "exactly 4.0 reaches");
+        assert!(!lightning_transform_reaches(
+            bolt, [4.6, 64.0, 0.5]), "past 4.0 does not");
+        assert!(!lightning_transform_reaches(
+            bolt, [3.5, 68.0, 4.5]), "3D distance, not XZ");
+        // Baby pig -> baby zombified piglin (vanilla),
+        // persistent carries over via convert_mob.
+        let mut piglet = spawn_mob(55, "pig", [0.5, 64.0, 0.5],
+                                   0, false, true, None,
+                                   Some(true));
+        let events = lightning_strike_mob(&mut piglet);
+        assert!(piglet.dead);
+        assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::SpawnMob {
+                kind, baby: true, persistent: true, ..
+            } if kind == "minecraft:zombified_piglin")),
+            "baby+persistent carry: {events:?}");
+        // Dead mobs never transform/charge.
+        let mut dead = spawn_mob(56, "creeper",
+                                 [0.5, 64.0, 0.5], 0, false,
+                                 false, None, None);
+        dead.dead = true;
+        assert!(lightning_strike_mob(&mut dead).is_empty());
+        assert!(!dead.charged);
     }
 
     #[test]
@@ -31606,6 +34381,63 @@ mod tests {
     }
 
     #[test]
+    fn lane29_death_held_pocket_drops_are_mob_drop_items() {
+        let ctx = night_ctx(1000);
+        let drops = |ev: &[EntityEvent]| -> Vec<(String, i32)> {
+            ev.iter().filter_map(|e| match e {
+                EntityEvent::MobDropItem {
+                    name, count, cause, .. }
+                    if cause == "death" =>
+                    Some((name.clone(), *count)),
+                _ => None,
+            }).collect()
+        };
+        // Fox mouth item drops guaranteed (was lost).
+        let mut fox = spawn_mob(910, "fox", [0.5, 64.0, 0.5],
+                                0, false, false, None, None);
+        fox.held_item = Some("minecraft:sweet_berries".into());
+        let ev = kill_mob(&mut fox, None, "melee", &ctx);
+        assert!(drops(&ev).contains(
+            &("minecraft:sweet_berries".into(), 1)),
+            "fox held drop: {:?}", drops(&ev));
+        assert!(fox.held_item.is_none());
+        // Allay filter + pocket both drop.
+        let mut allay = spawn_mob(911, "allay",
+                                  [0.5, 64.0, 0.5], 0,
+                                  false, false, None, None);
+        allay.held_item = Some("minecraft:dirt".into());
+        allay.passive.allay.pocket_item =
+            Some("minecraft:dirt".into());
+        allay.passive.allay.pocket_count = 3;
+        let ev = kill_mob(&mut allay, None, "melee", &ctx);
+        let d = drops(&ev);
+        assert!(d.contains(&("minecraft:dirt".into(), 1))
+                && d.contains(&("minecraft:dirt".into(), 3)),
+            "allay held+pocket: {d:?}");
+        assert_eq!(allay.passive.allay.pocket_count, 0);
+        // Dolphin whole-stack mouth count rides the drop.
+        let mut dolphin = spawn_mob(912, "dolphin",
+                                    [0.5, 64.0, 0.5], 0,
+                                    false, false, None, None);
+        dolphin.held_item = Some("minecraft:cod".into());
+        dolphin.passive.animal.held_count = 3;
+        let ev = kill_mob(&mut dolphin, None, "melee", &ctx);
+        assert!(drops(&ev).contains(
+            &("minecraft:cod".into(), 3)),
+            "dolphin stack drop: {:?}", drops(&ev));
+        // Piglin off-hand (admiring gold) drops.
+        let mut piglin = spawn_mob(913, "piglin",
+                                   [0.5, 64.0, 0.5], 0,
+                                   false, false, None, None);
+        piglin.piglin.offhand =
+            Some(("minecraft:gold_ingot".into(), 1));
+        let ev = kill_mob(&mut piglin, None, "melee", &ctx);
+        assert!(drops(&ev).contains(
+            &("minecraft:gold_ingot".into(), 1)),
+            "piglin offhand drop: {:?}", drops(&ev));
+    }
+
+    #[test]
     fn mob_072_looting_credit_env_effects_interact() {
         let ctx = night_ctx(1000);
         // Player credit: XP even when the killing blow is a fall
@@ -31632,8 +34464,8 @@ mod tests {
                 m.looting_level = looting;
                 m.player_credit_until = 2000;
                 for e in kill_mob(&mut m, None, "melee", &ctx) {
-                    if let EntityEvent::SpawnItem { name, count, .. }
-                        = e
+                    if let EntityEvent::MobDropItem {
+                        name, count, .. } = e
                     {
                         if name == "minecraft:rotten_flesh" {
                             sum += count;
@@ -31683,6 +34515,45 @@ mod tests {
         }
         assert!(can_breathe_underwater("cod"));
         assert!(!can_breathe_underwater("pig"));
+
+        // Lane32 mob air: bounded remaining-air model +
+        // gated deferral (entity.air_change).
+        {
+            let world = EnvWorld("minecraft:water");
+            let mut mobs = vec![spawn_mob(2002, "pig",
+                [0.5, 61.0, 0.5], 0, false, false, None, None)];
+            mobs[0].air_ticks = 319; // remaining -19
+            let hp0 = mobs[0].health;
+            run_ticks(&mut mobs, &world, &[], 4000, 1);
+            assert!(mobs[0].health < hp0,
+                    "hit at remaining -20");
+            assert_eq!(mob_remaining_air(&mobs[0]), 0,
+                       "air resets to 0 after the hit");
+            assert!(mobs[0].air_ticks <= 320,
+                    "elapsed bounded, got {}",
+                    mobs[0].air_ticks);
+            // Legacy unbounded elapsed reads as -20.
+            mobs[0].air_ticks = 99_999;
+            assert_eq!(mob_remaining_air(&mobs[0]), -20);
+            // Gated: proposal defers, nothing applies.
+            mobs[0].air_ticks = 319;
+            let hp1 = mobs[0].health;
+            let ctx = TickContext {
+                tick: 5000, air_gate: true,
+                ..night_ctx(5000)
+            };
+            let ev = tick_mobs(&mut mobs, &world, &[],
+                               &ctx, 0.05);
+            assert_eq!(mobs[0].air_ticks, 319,
+                       "gated air not applied in tick");
+            assert_eq!(mobs[0].health, hp1,
+                       "gated drowning hit deferred");
+            assert!(ev.iter().any(|e| matches!(e,
+                EntityEvent::AirChange {
+                    from: -19, to: -20, damage, ..
+                } if *damage == 2.0)),
+                "AirChange proposal emitted");
+        }
 
         // Effects: instant health harms undead, absorption
         // absorbs, fire resistance blocks fire.
@@ -32009,7 +34880,8 @@ mod tests {
         let mut offer = TradeOffer {
             level: 1, buy: "minecraft:paper", buy_count: 24,
             buy_b: None, buy_b_count: 0,
-            sell: "minecraft:emerald", sell_count: 1,
+            sell: Cow::Borrowed("minecraft:emerald"),
+            sell_count: 1,
             enchant: None, uses: 0, max_uses: 16, villager_xp: 2,
             price_multiplier: 0.05, demand: 0,
         };
@@ -32024,9 +34896,9 @@ mod tests {
         assert_eq!(offer.price_with_hero(0, 5), 11);
         let trader = VillagerState::new("wandering_trader");
         assert!(trader.offers.iter().any(
-            |o| o.sell == "minecraft:pale_oak_sapling"));
+            |o| &*o.sell == "minecraft:pale_oak_sapling"));
         assert!(trader.offers.iter().any(
-            |o| o.sell == "minecraft:open_eyeblossom"));
+            |o| &*o.sell == "minecraft:open_eyeblossom"));
     }
 
     #[test]
@@ -32958,6 +35830,61 @@ mod tests {
     }
 
     #[test]
+    fn lane53_natural_entity_event_intents() {
+        // Despawn: gated proposal leaves mob alive;
+        // cancel stamp suppresses re-proposal; ungated
+        // is exact vanilla removal.
+        let mut m = spawn_mob(1, "zombie", [0.5, 64.0, 0.5],
+                              0, true, false, None, None);
+        let gated = TickContext {
+            tick: 10, despawn_gate: true, heal_gate: true,
+            potion_gate: true, ..TickContext::default()
+        };
+        let mut ev = Vec::new();
+        assert!(propose_despawn(
+            &mut m, &gated, &mut ev, "far_from_players"));
+        assert!(!m.dead);
+        assert!(matches!(ev[0], EntityEvent::DespawnMob {
+            id: 1, reason: "far_from_players", .. }));
+        m.despawn_gate_until = 110;
+        ev.clear();
+        assert!(!propose_despawn(
+            &mut m, &gated, &mut ev, "far_from_players"));
+        assert!(ev.is_empty() && !m.dead);
+        let ungated = TickContext {
+            tick: 200, ..TickContext::default() };
+        assert!(propose_despawn(
+            &mut m, &ungated, &mut ev, "far_from_players"));
+        assert!(m.dead);
+        // Heal: gated defers as MobHeal, health untouched.
+        let mut pig = spawn_mob(2, "pig", [0.5, 64.0, 0.5],
+                                0, false, false, None, None);
+        pig.health = 5.0;
+        let mut ev = Vec::new();
+        mob_heal(&mut pig, 2.0, "regeneration", &gated,
+                 &mut ev);
+        assert_eq!(pig.health, 5.0);
+        assert!(matches!(ev[0], EntityEvent::MobHeal {
+            id: 2, amount: 2.0, cause: "regeneration" }));
+        mob_heal(&mut pig, 2.0, "regeneration", &ungated,
+                 &mut ev);
+        assert_eq!(pig.health, 7.0);
+        // Potion: cross-mob apply skipped while gated
+        // (server gates + applies), applied ungated.
+        let world = FlatWorld::new();
+        let fx = vec![EntityEvent::MobEffect {
+            id: 2, name: "poison".into(), amplifier: 0,
+            ticks: 100 }];
+        let mut mobs = vec![pig];
+        apply_cross_mob_events(&mut mobs, &fx, &gated,
+                               &world);
+        assert!(active_mob_effects(&mobs[0], 10).is_empty());
+        apply_cross_mob_events(&mut mobs, &fx, &ungated,
+                               &world);
+        assert_eq!(active_mob_effects(&mobs[0], 200).len(), 1);
+    }
+
+    #[test]
     fn fast_move_cannot_tunnel_through_wall_or_floor() {
         // One-block wall at x=2 (y 64..65) on the flat world
         // (ground top y=64). A terminal-velocity-sized delta
@@ -33298,8 +36225,8 @@ mod tests {
         zombie.ai_owner = AiOwner::Bedrock;
         let ctx = TickContext::default();
         let mut events = Vec::new();
-        let desired = bedrock_apply(&mut zombie, &[], &[], &ctx,
-                                  &mut events);
+        let desired = bedrock_apply(&mut zombie, &FlatWorld::new(),
+                                  &[], &[], &ctx, &mut events);
         assert_eq!(desired.speed, 0.0);
         assert!(zombie.target.is_none());
         assert!(events.is_empty());
@@ -33317,8 +36244,9 @@ mod tests {
                 }),
                 ..Default::default()
             });
-        let desired = bedrock_apply(&mut zombie, &[player], &[],
-                                  &ctx, &mut events);
+        let desired = bedrock_apply(&mut zombie, &FlatWorld::new(),
+                                  &[player], &[], &ctx,
+                                  &mut events);
         assert_eq!(desired.speed, 4.7);
         assert!(desired.dx > 0.9);
         assert_eq!(zombie.target, Some(TargetRef::Player(99)));
@@ -33334,9 +36262,204 @@ mod tests {
                 id: 11, swell_dir: 1, ..Default::default()
             });
         let mut events = Vec::new();
-        bedrock_apply(&mut creeper, &[], &[], &ctx, &mut events);
+        bedrock_apply(&mut creeper, &FlatWorld::new(), &[], &[],
+                      &ctx, &mut events);
         assert!(creeper.dead);
         assert!(events.iter().any(|e| matches!(e,
             EntityEvent::Explode { power, .. } if *power == 3.0)));
+    }
+
+    #[test]
+    fn lane34_horse_jump_charge_scale_and_funnel() {
+        // Charge: 0.1/tick, full at 10 ticks, capped.
+        assert_eq!(horse_jump_power(0), 0.0);
+        assert!((horse_jump_power(5) - 0.5).abs() < 1e-9);
+        assert_eq!(horse_jump_power(10), 1.0);
+        assert_eq!(horse_jump_power(99), 1.0);
+        // Vanilla scale: tap = 0.4, >=0.9 power = 1.0.
+        assert!((horse_jump_scale(0.0) - 0.4).abs() < 1e-9);
+        assert!((horse_jump_scale(0.45) - 0.6).abs() < 1e-9);
+        assert_eq!(horse_jump_scale(0.9), 1.0);
+        assert_eq!(horse_jump_scale(f64::NAN), 0.4);
+        // Velocity: vy = strength*scale, forward impulse.
+        let v = horse_jump_velocity(
+            [0.1, 0.0, 0.2], 0.8, 1.0, 0.0, true);
+        assert!((v[1] - 0.8).abs() < 1e-9);
+        assert!((v[2] - 0.6).abs() < 1e-9);
+        assert!(is_horse_family("donkey"));
+        assert!(!is_horse_family("camel"));
+        // Funnel: one pending jump per tick, velocity not
+        // applied by the entity tick itself.
+        let mut mob = Mob::new(7, "minecraft:slime",
+                               [0.0, 64.0, 0.0], 0);
+        let mut events = Vec::new();
+        request_jump(&mut mob, [0.0, JUMP_VELOCITY, 0.0],
+                     &mut events);
+        request_jump(&mut mob, [9.0, 9.0, 9.0], &mut events);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0],
+            EntityEvent::Jump { id: 7, velocity, .. }
+            if velocity[1] == JUMP_VELOCITY));
+        assert_eq!(mob.velocity, [0.0; 3]);
+    }
+    #[test]
+    fn lane36_arrow_pickup_status_and_stuck_tick() {
+        // Status matrix.
+        assert!(ArrowPickup::Allowed.player_can(0));
+        assert!(ArrowPickup::Allowed.player_can(1));
+        assert!(ArrowPickup::Allowed.player_can(2));
+        assert!(!ArrowPickup::Allowed.player_can(3));
+        assert!(!ArrowPickup::CreativeOnly.player_can(0));
+        assert!(ArrowPickup::CreativeOnly.player_can(1));
+        assert!(!ArrowPickup::Disallowed.player_can(1));
+        assert!(ArrowPickup::Allowed.mob_can());
+        assert!(!ArrowPickup::CreativeOnly.mob_can());
+        assert!(ArrowPickup::Allowed.gives_item());
+        assert!(!ArrowPickup::CreativeOnly.gives_item());
+        assert_eq!(ArrowPickup::parse("creative_only"),
+                   Some(ArrowPickup::CreativeOnly));
+        assert_eq!(ArrowPickup::parse("bogus"), None);
+        // Defaults by shooter: mob disallowed, player and
+        // dispenser (no thrower) allowed.
+        let mk = |thrower| Projectile::new(
+            5, "minecraft:arrow", [0.5, 64.0, 0.5],
+            [0.0; 3], thrower, 3.0, 0);
+        assert_eq!(mk(Some(TargetRef::Mob(9))).pickup,
+                   ArrowPickup::Disallowed);
+        assert_eq!(mk(Some(TargetRef::Player(9))).pickup,
+                   ArrowPickup::Allowed);
+        assert_eq!(mk(None).pickup, ArrowPickup::Allowed);
+
+        let world = FlatWorld::new();
+        let ctx = night_ctx(0);
+        let stuck = |status: ArrowPickup| {
+            let mut pr = mk(Some(TargetRef::Player(9)));
+            pr.pickup = status;
+            pr.in_ground = true;
+            pr.on_ground = true;
+            pr.stuck_cell = Some([0, 63, 0]);
+            pr
+        };
+        let pickups = |ev: &[EntityEvent]| ev.iter()
+            .filter_map(|e| match e {
+                EntityEvent::ArrowPickup { picker, .. } =>
+                    Some(*picker),
+                _ => None,
+            }).collect::<Vec<_>>();
+        // Survival player touches an allowed arrow.
+        let player = PlayerView::new(1, [0.5, 64.0, 0.5]);
+        let mut projs = vec![stuck(ArrowPickup::Allowed)];
+        let ev = tick_projectiles(&mut projs, &world,
+                                  &[player.clone()], &[], &ctx);
+        assert_eq!(pickups(&ev),
+                   vec![TargetRef::Player(1)]);
+        // Shake delays the touch.
+        let mut projs = vec![stuck(ArrowPickup::Allowed)];
+        projs[0].shake_ticks = 7;
+        let ev = tick_projectiles(&mut projs, &world,
+                                  &[player.clone()], &[], &ctx);
+        assert!(pickups(&ev).is_empty());
+        assert_eq!(projs[0].shake_ticks, 6);
+        // Creative-only: survival cannot, creative can;
+        // disallowed: nobody, not even creative.
+        let mut projs = vec![stuck(ArrowPickup::CreativeOnly)];
+        let ev = tick_projectiles(&mut projs, &world,
+                                  &[player.clone()], &[], &ctx);
+        assert!(pickups(&ev).is_empty());
+        let mut creative = player.clone();
+        creative.gamemode = 1;
+        let mut projs = vec![stuck(ArrowPickup::CreativeOnly)];
+        let ev = tick_projectiles(&mut projs, &world,
+                                  &[creative.clone()], &[], &ctx);
+        assert_eq!(pickups(&ev),
+                   vec![TargetRef::Player(1)]);
+        let mut projs = vec![stuck(ArrowPickup::Disallowed)];
+        let ev = tick_projectiles(&mut projs, &world,
+                                  &[creative], &[], &ctx);
+        assert!(pickups(&ev).is_empty());
+        // Loot mob with an empty hand takes an allowed
+        // arrow; a mob already holding something does not.
+        let mut zombie = spawn_mob(2, "zombie",
+            [0.5, 64.0, 0.5], 0, false, false, None, None);
+        zombie.can_pick_up_loot = true;
+        zombie.held_item = None;
+        let mut projs = vec![stuck(ArrowPickup::Allowed)];
+        let ev = tick_projectiles(&mut projs, &world, &[],
+                                  &[zombie.clone()], &ctx);
+        assert_eq!(pickups(&ev), vec![TargetRef::Mob(2)]);
+        zombie.held_item = Some("minecraft:iron_sword".into());
+        let mut projs = vec![stuck(ArrowPickup::Allowed)];
+        let ev = tick_projectiles(&mut projs, &world, &[],
+                                  &[zombie], &ctx);
+        assert!(pickups(&ev).is_empty());
+        // Block hit sticks with shake and spawns NO
+        // duplicate arrow item (the old survival dupe).
+        let mut pr = mk(Some(TargetRef::Player(9)));
+        let mut ev = Vec::new();
+        projectile_hit(&mut pr, None, [0.5, 64.0, 0.5],
+                       &world, &[player], &[], &ctx, &mut ev);
+        assert!(pr.in_ground && pr.shake_ticks == 7);
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::SpawnItem { .. })),
+            "no duplicate item: {ev:?}");
+        // Support removed: falls loose. Life past 1200
+        // stuck ticks: despawns.
+        let mut projs = vec![stuck(ArrowPickup::Allowed)];
+        projs[0].stuck_cell = Some([0, 70, 0]);
+        let ev = tick_projectiles(&mut projs, &world,
+                                  &[], &[], &ctx);
+        assert!(!projs[0].in_ground);
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::ProjectileMoved { .. })));
+        let mut projs = vec![stuck(ArrowPickup::Allowed)];
+        projs[0].in_ground_ticks = 1200;
+        let ev = tick_projectiles(&mut projs, &world,
+                                  &[], &[], &ctx);
+        assert!(projs[0].dead);
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::RemoveProjectile { .. })));
+    }
+    #[test]
+    fn lane49_projectile_hit_intent_and_transform_gate() {
+        let world = FlatWorld::new();
+        let ctx = TickContext::default();
+        let player = PlayerView::new(9, [0.5, 64.0, 2.5]);
+        // Gated: collision parks as an intent, no
+        // damage applied inline.
+        let mut projs = vec![Projectile::new(77,
+            "minecraft:arrow", [0.5, 65.0, 1.8],
+            [0.0, 0.0, 0.8], None, 5.0, 0)];
+        projs[0].age = 10;
+        let events = tick_projectiles_gated(
+            &mut projs, &world, &[player.clone()], &[],
+            &ctx, true);
+        let intent = events.iter().find_map(|e| match e {
+            EntityEvent::ProjectileHitIntent(i) => Some(i),
+            _ => None,
+        }).expect("hit intent");
+        assert_eq!(intent.hit_entity,
+                   Some(TargetRef::Player(9)));
+        assert_eq!(intent.hit_block, None);
+        assert!(!events.iter().any(|e| matches!(e,
+            EntityEvent::PlayerDamage { .. })));
+        assert!(!projs[0].dead);
+        // Commit applies the vanilla hit.
+        let committed = apply_projectile_hit(
+            &mut projs[0], intent.hit_entity,
+            intent.position, &world, &[player], &[], &ctx);
+        assert!(committed.iter().any(|e| matches!(e,
+            EntityEvent::PlayerDamage { player_id: 9, .. })));
+        // Ungated: inline hit, no intent.
+        let player = PlayerView::new(9, [0.5, 64.0, 2.5]);
+        let mut projs = vec![Projectile::new(78,
+            "minecraft:arrow", [0.5, 65.0, 1.8],
+            [0.0, 0.0, 0.8], None, 5.0, 0)];
+        projs[0].age = 10;
+        let events = tick_projectiles(
+            &mut projs, &world, &[player], &[], &ctx);
+        assert!(!events.iter().any(|e| matches!(e,
+            EntityEvent::ProjectileHitIntent(_))));
+        assert!(events.iter().any(|e| matches!(e,
+            EntityEvent::PlayerDamage { .. })));
     }
 }

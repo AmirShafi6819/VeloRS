@@ -8,6 +8,6 @@ Configure the host to return `404.html` for missing paths.
 - Persian (RTL): `/fa/`, `/fa/download/`, `/fa/install/`
 - SEO: `sitemap.xml`, `robots.txt`, `llms.txt`, canonical + hreflang + Open Graph
   on every page, SoftwareApplication + FAQ structured data on the home pages.
-- Downloads link to https://github.com/velors-mc/VeloRS/releases/latest (current release 0.8.5).
+- Downloads link to https://github.com/velors-mc/VeloRS/releases/latest (current release 0.8.6).
 - Benchmark numbers come from the 2026-12-25 local benchmark report; update
   `/benchmark/` only with measured numbers, method and limitations.

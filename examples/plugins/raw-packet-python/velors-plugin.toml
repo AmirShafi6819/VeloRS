@@ -1,0 +1,22 @@
+id = "raw-packet-demo"
+name = "Raw Packet Demo"
+version = "0.1.0"
+api = "0.1"
+description = "Example: observe Text packets, send a raw LevelEvent"
+
+[runtime]
+kind = "subprocess"
+entry = "main.py"
+
+[capabilities]
+packet_send = true
+packet_receive = true
+chat_send = true
+
+[packets]
+send = [25]
+receive = [9]
+
+[[commands]]
+name = "rawdemo"
+description = "Send a raw LevelEvent packet to yourself"

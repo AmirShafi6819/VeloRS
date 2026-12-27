@@ -1,6 +1,6 @@
 # velors
 
-> velors is free, open-source, multithreaded Minecraft Bedrock Edition server software written in Rust, for Android, Windows and Linux. Current release 0.8.5. Multi-version clients (1.21.0-1.26.60) join on one port; offline-mode login. World generation and mob AI engines are selectable in server.properties: bedrock (default) or java. Plugin API in Rust, Python, Go and PHP with full documentation. Licensed LGPL-3.0-or-later. Source and downloads: https://github.com/velors-mc/VeloRS
+> velors is free, open-source, multithreaded Minecraft Bedrock Edition server software written in Rust, for Android, Windows and Linux. Current release 0.8.6. Multi-version clients (1.21.0-1.26.60) join on one port; offline-mode login. World generation and mob AI engines are selectable in server.properties: bedrock (default) or java. Plugin API in Rust, Python, Go and PHP with full documentation. Licensed LGPL-3.0-or-later. Source and downloads: https://github.com/velors-mc/VeloRS
 
 ## Pages
 

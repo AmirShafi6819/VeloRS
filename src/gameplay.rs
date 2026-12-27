@@ -4890,16 +4890,9 @@ pub fn death_item_fate(list: &EnchantList, keep_inventory: bool) -> DeathItemFat
 /// is Velors-evaluated from the registry
 /// `minecraft:repair_with_xp` effect (2). Returns
 /// (durability_restored, xp_consumed, xp_to_levels).
-pub fn mending_repair(damage: i32, xp_orb: i32) -> (i32, i32, i32) {
-    if damage <= 0 || xp_orb <= 0 {
-        return (0, 0, xp_orb.max(0));
-    }
+pub fn mending_ratio() -> i32 {
     let evaluated = velors_enchant_value(
         "mending", 1, "minecraft:repair_with_xp").round() as i32;
-    // Degraded fallback, NOT vanilla: a missing/broken
-    // repair_with_xp definition evaluates to 0 and the floor
-    // keeps repair working at ratio 1 (vanilla 2). Log once
-    // with the reason instead of masking it as a real ratio.
     if evaluated < 1 {
         log_registry_once(
             "mending/repair_with_xp/ratio",
@@ -4908,15 +4901,20 @@ pub fn mending_repair(damage: i32, xp_orb: i32) -> (i32, i32, i32) {
                  {evaluated}, below the vanilla ratio 2; \
                  flooring to 1"));
     }
-    let ratio = evaluated.max(1);
-    let restored = (xp_orb.saturating_mul(ratio)).min(damage);
-    // Ceil: a partially-used XP point is still spent. i64
-    // throughout: at damage = xp_orb = i32::MAX the i32 form
-    // overflowed in `restored + ratio - 1` (panic in debug,
-    // negative consumed XP in release on the live XpPickup
-    // path), even though the true consumed count fits i32.
-    let consumed = ((i64::from(restored) + i64::from(ratio) - 1)
-        / i64::from(ratio)) as i32;
+    evaluated.max(1)
+}
+/// XP spent for `repair` durability (ceil; partial point spent).
+pub fn mending_xp_for_repair(repair: i32) -> i32 {
+    if repair <= 0 { return 0; }
+    let ratio = i64::from(mending_ratio());
+    ((i64::from(repair) + ratio - 1) / ratio) as i32
+}
+pub fn mending_repair(damage: i32, xp_orb: i32) -> (i32, i32, i32) {
+    if damage <= 0 || xp_orb <= 0 {
+        return (0, 0, xp_orb.max(0));
+    }
+    let restored = (xp_orb.saturating_mul(mending_ratio())).min(damage);
+    let consumed = mending_xp_for_repair(restored);
     (restored, consumed, xp_orb - consumed)
 }
 /// Velors `level_name` / full name suffix: roman numerals, omitted
@@ -5798,24 +5796,21 @@ pub struct FurnaceXpPlan {
 /// infinite) pay 0 and drain to 0; absurd pools saturate at
 /// `i32::MAX` orbs rather than wrapping.
 ///
-/// OWED (containers.rs + server.rs; NOT LIVE until adopted,
-/// re-verified 2026-12-16): today taking the result pays NO
-/// XP at all -- `ContainerEntity::take_result_xp` drains the
-/// pool but has zero callers -- and the three block-break
-/// sites each duplicate `if xp_stored >= 1.0 { spawn
-/// xp_stored as i32 }`, truncating the fraction away (a
-/// furnace broken at 0.7 stored pays nothing, forever).
-/// Adoption: (1) result-take path calls
-/// `furnace_xp_plan(entity.take_result_xp(), rng roll)` and
-/// spawns `xp_orbs` at the player (skip the spawn at 0);
-/// (2) each break site replaces its truncated duplicate
-/// with the same one call over the broken entity's
-/// `xp_stored`, deleting all three copies; (3) hopper /
-/// automation extraction must NOT call this -- vanilla pays
-/// only on a player take or on break, the pool survives
-/// hopper pulls. Per-recipe XP amounts stay owned by
-/// crafting `cook_result`; this plan owns only the
-/// stored-fraction -> orbs conversion.
+/// Adoption (lane 25, block.furnace_extract): (1) DONE --
+/// the player result-take paths in server.rs plan with
+/// this fn over the stored pool (peek, no drain), gate
+/// the take, then drain via `take_result_xp` and spawn
+/// the final orbs at the player; (3) hopper / automation
+/// extraction does NOT call this -- vanilla pays only on
+/// a player take or on break, the pool survives hopper
+/// pulls. Still OWED: (2) the three block-break sites
+/// each duplicate `if xp_stored >= 1.0 { spawn xp_stored
+/// as i32 }`, truncating the fraction away (a furnace
+/// broken at 0.7 stored pays nothing, forever); each
+/// should replace its duplicate with this one call over
+/// the broken entity's `xp_stored`. Per-recipe XP amounts
+/// stay owned by crafting `cook_result`; this plan owns
+/// only the stored-fraction -> orbs conversion.
 pub fn furnace_xp_plan(stored_xp: f32, roll: f64) -> FurnaceXpPlan {
     if !stored_xp.is_finite() || stored_xp <= 0.0 {
         return FurnaceXpPlan { xp_orbs: 0, xp_remaining: 0.0 };

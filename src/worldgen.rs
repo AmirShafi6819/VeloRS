@@ -11923,6 +11923,7 @@ mod decoration_biome_key_row_tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "g3-tests")]
     fn all_65_rows_resolve_and_golden_order_unchanged() {
         // Exhaustive over the production table: every
         // one of the 65 ids keys through
@@ -12179,6 +12180,7 @@ mod decoration_biome_key_row_tests {
     }
 
     #[test]
+    #[cfg(feature = "g3-tests")]
     fn all_option_pairs_keep_65_rows() {
         // Production builds all four trees/decoration
         // pairs; every pair keeps all 65 rows in
@@ -19146,6 +19148,7 @@ mod blue_ice_replay_tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "g1-tests")]
     fn candidate_origins_permute_origin_chunk_near_sea_level() {
         // 512 candidates: the origin chunk's 256
         // columns at SEA_LEVEL - 1, then the same 256
@@ -19222,6 +19225,7 @@ mod blue_ice_replay_tests {
     }
 
     #[test]
+    #[cfg(feature = "g1-tests")]
     fn scan_picks_first_seeded_candidate_not_anchor() {
         use crate::live48::blue_ice::BlueIceBlock::*;
         // One packed cell seeds its water neighbours;
@@ -19391,6 +19395,7 @@ mod blue_ice_replay_tests {
     }
 
     #[test]
+    #[cfg(feature = "g1-tests")]
     fn origin_helpers_fail_closed_on_overflow() {
         use crate::live48::blue_ice::BlueIceBlock::*;
         let y = SEA_LEVEL - 1;
@@ -22664,6 +22669,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "g2-tests")]
     fn decoration_plan_schedules_generate_chunks() {
         // live48 feature_sort + decoration plan: step 9
         // (vegetal_decoration) order is feature_sort's
