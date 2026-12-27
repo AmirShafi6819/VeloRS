@@ -49433,6 +49433,21 @@ impl CommandContext for CmdCtx<'_> {
     }
 }
 
+/// Apply the `sendcommandfeedback` gamerule to the feedback
+/// messages a player command would receive. When disabled, only
+/// failure messages (`ok == false`) are kept; successful feedback
+/// is dropped. Command effects (`/say` broadcasts, `/msg`/`/tellraw`
+/// delivery, state changes) are applied elsewhere and are never
+/// gated by this helper.
+fn filter_command_feedback(
+    enabled: bool,
+    messages: &mut Vec<(bool, String)>,
+) {
+    if !enabled {
+        messages.retain(|(ok, _)| !*ok);
+    }
+}
+
 impl Game {
     fn tps_mspt(&self) -> (f64, f64, f64, f64, usize) {
         let samples = self.tick_durations.len();
@@ -49494,7 +49509,27 @@ impl Game {
         }
     }
 
+    /// Execute a player command and apply the live
+    /// `sendcommandfeedback` gamerule to the result messages.
+    /// All three player-facing callers (`CommandRequest`,
+    /// chat `/...`, plugin `command.dispatch`) go through this
+    /// wrapper, so the filter covers every path and effect
+    /// delivery stays untouched.
     fn execute_command(
+        &mut self,
+        addr: SocketAddr,
+        command_line: &str,
+    ) -> commands::CommandResult {
+        let mut result =
+            self.execute_command_inner(addr, command_line);
+        let feedback_enabled =
+            self.gamerule_bool("sendcommandfeedback", true);
+        filter_command_feedback(
+            feedback_enabled, &mut result.messages);
+        result
+    }
+
+    fn execute_command_inner(
         &mut self,
         addr: SocketAddr,
         command_line: &str,
@@ -56911,5 +56946,50 @@ mod movement_coalescer_tests {
         assert_eq!(batches.len(), 2);
         assert!(Arc::ptr_eq(&batches[0].1[0], &batches[1].1[0]));
         assert!(Arc::ptr_eq(&batches[0].1[0], &actors[0].3));
+    }
+}
+
+#[cfg(test)]
+mod command_feedback_tests {
+    use super::filter_command_feedback;
+
+    fn messages() -> Vec<(bool, String)> {
+        vec![
+            (true, "Set the time to 1000".into()),
+            (
+                false,
+                "Invalid value for sendcommandfeedback: banana"
+                    .into(),
+            ),
+            (true, "Gave 1 x apple to TestPlayer".into()),
+        ]
+    }
+
+    #[test]
+    fn enabled_keeps_success_and_failure_feedback() {
+        let mut msgs = messages();
+        filter_command_feedback(true, &mut msgs);
+        assert_eq!(msgs, messages());
+    }
+
+    #[test]
+    fn disabled_drops_only_success_feedback() {
+        let mut msgs = messages();
+        filter_command_feedback(false, &mut msgs);
+        assert_eq!(
+            msgs,
+            vec![(
+                false,
+                "Invalid value for sendcommandfeedback: banana"
+                    .into()
+            )]
+        );
+    }
+
+    #[test]
+    fn disabled_with_no_errors_leaves_no_feedback() {
+        let mut msgs = vec![(true, "ok".into())];
+        filter_command_feedback(false, &mut msgs);
+        assert!(msgs.is_empty());
     }
 }
