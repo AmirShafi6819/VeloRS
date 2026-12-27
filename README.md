@@ -13,6 +13,15 @@
   ⬇️ <a href="https://github.com/velors-mc/VeloRS/releases/latest">Download the latest release</a> · 🌐 Website: <a href="https://velors-mc.github.io/VeloRS/">velors-mc.github.io/VeloRS</a>
 </p>
 
+
+<p align="center">
+  <a href="https://velors-mc.github.io/VeloRS/install/">
+    <img src="site/assets/velors-start-poster.jpg" width="720" alt="Watch velors start — choose the engine and join the server"/>
+  </a>
+</p>
+
+<p align="center"><b>▶ <a href="https://velors-mc.github.io/VeloRS/install/">Watch velors start in 15 seconds</a></b></p>
+
 <p align="center">
   <img src="assets/3.png" width="720" alt="velors Minecraft Bedrock server screenshot"/>
 </p>
