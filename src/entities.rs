@@ -16053,11 +16053,23 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                 // inline fired both at 60t).
                 let sees = line_of_sight(
                     world, e.dimension, pos, target.position);
+                let prev_charge = e.charge;
                 let decision = crate::mob_hostile::
                     guardian_tick_decision(
                         e.short == "elder_guardian",
                         ctx.difficulty, tdist, sees, e.charge);
                 e.charge = decision.next_charge;
+                // BUGFIX #6: beam-start edge only (steady charging
+                // ticks stay silent) — GUARDIAN_ATTACK ActorEvent
+                // (28) plus a metadata resend so TARGET_EID (key 6)
+                // reaches clients right as the beam begins.
+                if prev_charge == 0 && decision.next_charge == 1 {
+                    events.push(EntityEvent::ActorEvent {
+                        id: e.runtime_id, event: 28, data: 0,
+                    });
+                    events.push(EntityEvent::MobMetadataDirty {
+                        id: e.runtime_id });
+                }
                 if !decision.keeps_target {
                     // Normal guardian drops a target that
                     // closed inside 3 blocks (elder keeps
