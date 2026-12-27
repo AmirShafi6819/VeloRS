@@ -5641,11 +5641,17 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     // ticks; stun wins, matching RavagerPose::pose order) —
     // STUNNED 83 / ROARING 84. Dirty is emitted only on the
     // machine's pose_dirty transition edge there.
-    let flags2: i64 = if e.short == "ravager" && !e.dead {
+    let mut flags2: i64 = if e.short == "ravager" && !e.dead {
         if e.charge > 0 { 1 << (83 - 64) }
         else if e.burst > 0 { 1 << (84 - 64) }
         else { 0 }
     } else { 0 };
+    // BUGFIX #3: Piglin admiring gold (AI tracks admire_until +
+    // the held offhand item already) never surfaced the ADMIRING
+    // flag (bit 94) to clients, so the admire pose never played.
+    if e.short == "piglin" && e.admire_until != 0 && !e.dead {
+        flags2 |= 1 << (94 - 64);
+    }
     enc(92, 7, &move |w| { w.varint(flags2); });
     enc(38, 3, &|w| { w.lef32(meta_scale as f32); }); // SCALE
     enc(53, 3, &|w| { w.lef32(width as f32); });
