@@ -68,7 +68,10 @@
 //! client-side-chunk-generation-enabled (wire value +
 //! the server-build-radius-ratio gate below) via
 //! packets::StartGameConfig::from_config,
-//! texturepack-required / disable-player-interaction /
+//! texturepack-required (StartGame wire value plus
+//! forced ResourcePacksInfo/Stack and refusal
+//! disconnect in the resource-pack manager),
+//! disable-player-interaction /
 //! block-network-ids-are-hashes /
 //! server-authoritative-movement /
 //! server-authoritative-block-breaking (wire value
@@ -84,12 +87,10 @@
 //! chunk generation is on; Disabled = unchanged).
 //! Parse-only but warned by name in server.rs
 //! log_bds_snapshot when non-default:
-//! texturepack-required=true (no packs are sent, the
-//! pack info/stack packets are empty, so nothing is
-//! delivered or rejected), block-network-ids-are-
-//! hashes=false (the encoder always produces hash
-//! runtime ids; false only flips the advertised
-//! byte), the movement thresholds +
+//! block-network-ids-are-hashes=false (the encoder
+//! always produces hash runtime ids; false only
+//! flips the advertised byte), the movement
+//! thresholds +
 //! correct-player-movement,
 //! server-authoritative-block-breaking enforcement,
 //! disable-player-interaction enforcement,
@@ -107,8 +108,7 @@
 //! script-debugger filters there are now no-ops).
 //! Owed, server/packets lanes: wire those five,
 //! movement/block-breaking enforcement, telemetry,
-//! script-debugger attach, resource-pack delivery
-//! behind texturepack-required, and a non-hash
+//! script-debugger attach, and a non-hash
 //! runtime-id encoder behind
 //! block-network-ids-are-hashes=false.
 //!
@@ -126,10 +126,11 @@
 //! via [`Config::effective_compression_algorithm`],
 //! save-backups via [`Config::atomic_options`],
 //! persistence-format via writes/reads_*_state, and
-//! datapacks/resource-packs/behavior-packs-enabled via
-//! ensure_layout's scan gate in this file (count only;
-//! pack loading/sending still a later phase, as their
-//! comments say). Those three scan gates,
+//! datapacks/behavior-packs-enabled via ensure_layout's
+//! scan gate in this file (count only; loading still a
+//! later phase, as their comments say) and
+//! resource-packs-enabled via the resource_pack manager
+//! in server.rs. Those three toggles,
 //! client-side-chunk-generation-enabled and (found by
 //! the description audit, re-grepped this lane)
 //! command-blocks-enabled are deliberately NOT in the
@@ -197,14 +198,14 @@
 //! startup/reload warning can name every non-default
 //! value that is not fully live in one call
 //! ([`Config::parse_only_non_default_keys`] over the
-//! 25-key [`ALL_PARSE_ONLY_KEYS`] union, compared
+//! 24-key [`ALL_PARSE_ONLY_KEYS`] union, compared
 //! semantically through the typed snapshot so direct
 //! non-canonical field writes are not falsely named);
 //! server.rs log_bds_snapshot calls it (and the
 //! unconsumed subset) at startup and on /reload.
 //! Startup-precedence census (re-grepped this lane):
 //! `difficulty` + the 35 [`GAMERULE_PROPERTY_KEYS`]
-//! are enforced, so they stay OUT of the 25-key
+//! are enforced, so they stay OUT of the 24-key
 //! parse-only census -- but on an EXISTING world a
 //! server.properties edit + restart does not apply
 //! them: server.rs Game::new seeds gamerules from
@@ -314,11 +315,9 @@
 //! override stands, and used to vanish silently
 //! (generated default lines shadowed by env stay
 //! silent, so the warning means a real edit). The
-//! rendered `texturepack-required` and
-//! `compression-algorithm` comments now say what is
-//! not wired there either (no packs are sent yet;
-//! snappy falls back to zlib), matching the
-//! parse-only comments. Tracked-set completeness:
+//! rendered `compression-algorithm` comment says what
+//! is not wired there either (snappy falls back to
+//! zlib), matching the parse-only comments. Tracked-set completeness:
 //! a malformed line naming a real key (missing `=`,
 //! `key: value` / `key value`, junk after the key,
 //! including punctuation attached to it such as
@@ -899,7 +898,7 @@ pub const ONLINE_MODE_INSECURE_WARNING: &str =
 /// when non-default. Remove a key only when enforcement
 /// lands; [`Config::parse_only_non_default_keys`] is the
 /// one-call warning list for startup/reload.
-pub const PARSE_ONLY_KEYS: [&str; 20] = [
+pub const PARSE_ONLY_KEYS: [&str; 19] = [
     "online-mode",
     "hardcore",
     "server-authoritative-movement",
@@ -914,11 +913,9 @@ pub const PARSE_ONLY_KEYS: [&str; 20] = [
     "allow-outbound-script-debugging",
     "allow-inbound-script-debugging",
     "script-debugger-auto-attach",
-    // Wire byte only: no packs are sent behind
-    // texturepack-required=true, and the encoder
-    // always produces hash runtime ids behind
+    // Wire byte only: the encoder always produces
+    // hash runtime ids behind
     // block-network-ids-are-hashes=false.
-    "texturepack-required",
     "block-network-ids-are-hashes",
     // Gamerule-forwarded to clients, server enforcement
     // not wired (see module census). send-command-feedback
@@ -932,14 +929,14 @@ pub const PARSE_ONLY_KEYS: [&str; 20] = [
 
 /// Every not-fully-live key in one list:
 /// [`PARSE_ONLY_KEYS`] (warn/wire-only) followed by
-/// [`BDS_UNCONSUMED_KEYS`] (zero consumers), 25 total.
+/// [`BDS_UNCONSUMED_KEYS`] (zero consumers), 24 total.
 /// This is the list a startup/reload warning should
 /// iterate; [`Config::parse_only_non_default_keys`]
 /// filters it to the values an operator actually
 /// changed. Order/duplication vs the two source lists
 /// is pinned by test, so adding a key to either list
 /// without adding it here fails loudly.
-pub const ALL_PARSE_ONLY_KEYS: [&str; 25] = [
+pub const ALL_PARSE_ONLY_KEYS: [&str; 24] = [
     "online-mode",
     "hardcore",
     "server-authoritative-movement",
@@ -954,7 +951,6 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 25] = [
     "allow-outbound-script-debugging",
     "allow-inbound-script-debugging",
     "script-debugger-auto-attach",
-    "texturepack-required",
     "block-network-ids-are-hashes",
     "do-entity-drops",
     "command-block-output",
@@ -970,8 +966,8 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 25] = [
 /// Compile-time parse-only census pin: `flat-biome` /
 /// `checkerboard-biomes` are server-routed into chunk
 /// generation, so neither may re-enter the parse-only
-/// census; the census is exactly 20 warn/wire-only keys
-/// plus the 5 unconsumed keys = the 25-key union, with
+/// census; the census is exactly 19 warn/wire-only keys
+/// plus the 5 unconsumed keys = the 24-key union, with
 /// no duplicates in any list, the two source lists
 /// disjoint, and both subsets of the union. A stale
 /// census edit fails the build instead of drifting.
@@ -983,7 +979,7 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 25] = [
 /// /reload, 35 [`GAMERULE_PROPERTY_KEYS`], 7
 /// [`CONFIG_VETO_GAMERULE_KEYS`], and the four
 /// gamerule-forwarded keys inside [`PARSE_ONLY_KEYS`]
-/// (20 = 14 BDS warn/wire-only + 4 gamerule-forwarded
+/// (19 = 13 BDS warn/wire-only + 4 gamerule-forwarded
 /// + `online-mode`/`hardcore`). Every census/BDS/
 /// gamerule key must also be a real [`PROPERTIES`]
 /// key, so a renamed property cannot leave a census
@@ -991,13 +987,13 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 25] = [
 /// Arithmetic/exclusion pin (same block): every list
 /// is duplicate-free (PROPERTIES keys included), the
 /// union is the exact concatenation, each partition
-/// sums to its whole (25 BDS = 14 parse-only + 5
-/// unconsumed + 6 wired/excluded; 35 gamerules = 4
+/// sums to its whole (25 BDS = 13 parse-only + 5
+/// unconsumed + 7 wired/excluded; 35 gamerules = 4
 /// parse-only + 31 live, 7 veto disjoint from the
-/// census; 154 = 25 census + 129 excluded; 22
-/// restart = 1 BDS + 21 non-BDS, disjoint from the
+/// census; 154 = 24 census + 130 excluded; 27
+/// restart = 1 BDS + 26 non-BDS, disjoint from the
 /// census), and every deliberately excluded key
-/// (wired BDS six, reverse-class five, difficulty,
+/// (wired BDS seven, reverse-class five, difficulty,
 /// bonus-chest, village-siege) stays out of the census
 /// by name.
 /// Exact-partition pin (same block): membership is
@@ -1065,9 +1061,9 @@ const _: () = {
         }
         true
     }
-    assert!(PARSE_ONLY_KEYS.len() == 20);
+    assert!(PARSE_ONLY_KEYS.len() == 19);
     assert!(BDS_UNCONSUMED_KEYS.len() == 5);
-    assert!(ALL_PARSE_ONLY_KEYS.len() == 25);
+    assert!(ALL_PARSE_ONLY_KEYS.len() == 24);
     assert!(
         PARSE_ONLY_KEYS.len() + BDS_UNCONSUMED_KEYS.len()
             == ALL_PARSE_ONLY_KEYS.len()
@@ -1146,10 +1142,10 @@ const _: () = {
         &CONFIG_VETO_GAMERULE_KEYS,
         &GAMERULE_PROPERTY_KEYS
     ));
-    // 20 = 14 BDS warn/wire-only + 4 gamerule-forwarded
+    // 19 = 13 BDS warn/wire-only + 4 gamerule-forwarded
     // + online-mode/hardcore (in neither source list).
     assert!(
-        intersection_count(&PARSE_ONLY_KEYS, &BDS_KEYS) == 14
+        intersection_count(&PARSE_ONLY_KEYS, &BDS_KEYS) == 13
     );
     assert!(
         intersection_count(
@@ -1233,12 +1229,12 @@ const _: () = {
             == PARSE_ONLY_KEYS.len()
     );
     assert!(
-        intersection_count(&BDS_KEYS, &ALL_PARSE_ONLY_KEYS) == 19
+        intersection_count(&BDS_KEYS, &ALL_PARSE_ONLY_KEYS) == 18
     );
     assert!(
         intersection_count(&PARSE_ONLY_KEYS, &BDS_KEYS)
             + BDS_UNCONSUMED_KEYS.len()
-            + 6
+            + 7
             == BDS_KEYS.len()
     );
     assert!(
@@ -1257,7 +1253,7 @@ const _: () = {
             - CONFIG_VETO_GAMERULE_KEYS.len()
             == 28
     );
-    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 129);
+    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 130);
     assert!(RESTART_PROPERTIES.len() == 27);
     assert!(
         intersection_count(RESTART_PROPERTIES, &BDS_KEYS) == 1
@@ -1277,6 +1273,7 @@ const _: () = {
         "client-side-chunk-generation-enabled",
         "compression-algorithm",
         "server-build-radius-ratio",
+        "texturepack-required",
     ];
     let mut i = 0;
     while i < wired_bds.len() {
@@ -1356,7 +1353,7 @@ const _: () = {
             + contains(b, key) as usize
             + contains(c, key) as usize
     }
-    // 25 BDS = 14 parse-only + 5 unconsumed + 6 wired,
+    // 25 BDS = 13 parse-only + 5 unconsumed + 7 wired,
     // each BDS key in exactly one of the three classes.
     let mut i = 0;
     while i < BDS_KEYS.len() {
@@ -1370,7 +1367,7 @@ const _: () = {
         );
         i += 1;
     }
-    // 20 parse-only = 14 BDS + 4 gamerule-forwarded + 2 non-gamerule
+    // 19 parse-only = 13 BDS + 4 gamerule-forwarded + 2 non-gamerule
     // + online-mode/hardcore, exactly one class each
     // (BDS/gamerule disjointness is asserted above).
     let own_pair = ["online-mode", "hardcore"];
@@ -1433,7 +1430,7 @@ const _: () = {
         );
         i += 1;
     }
-    // 154 PROPERTIES = 25 census + 129 excluded,
+    // 154 PROPERTIES = 24 census + 130 excluded,
     // counted elementwise over PROPERTIES itself, so
     // the census cannot trade a member for a
     // non-property or a duplicate and keep the sum.
@@ -1445,8 +1442,8 @@ const _: () = {
         }
         i += 1;
     }
-    assert!(in_census == 25);
-    assert!(PROPERTIES.len() - in_census == 129);
+    assert!(in_census == 24);
+    assert!(PROPERTIES.len() - in_census == 130);
     // The one BDS restart key is server-portv6 by
     // name (already pinned wired + restart above),
     // not merely some single BDS key.
@@ -2389,7 +2386,7 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Modules (modular toggles)", "end-enabled", "The End dimension. Off = end chunks generate as void. allow-end is accepted as an alias."),
     ("Modules (modular toggles)", "plugins-enabled", "Load plugins from plugins/ at startup (Rust/Python/Go/PHP, see docs/PLUGINS.md). Manage with /plugins. Changing it needs a restart (/reload does not load/unload the plugin manager)."),
     ("Modules (modular toggles)", "datapacks-enabled", "Scan-only: count datapacks/ entries at startup/reload; datapacks are NOT loaded yet (later phase). false disables the scan."),
-    ("Modules (modular toggles)", "resource-packs-enabled", "Scan resource_packs/ and offer served/server.mcpack to 1.21.50 clients at startup. This does not serve other files. Restart to apply pack changes."),
+    ("Modules (modular toggles)", "resource-packs-enabled", "Load resource packs from resource_packs/ (served/*.mcpack or packs.json) and deliver them to supported clients with manifest, dependency and conflict validation plus required/optional flags. This does not serve files outside resource_packs/. Restart to apply pack changes."),
     ("Modules (modular toggles)", "behavior-packs-enabled", "Scan-only: count behavior_packs/ entries at startup/reload; packs are NOT loaded yet (later phase). false disables the scan."),
     ("Gameplay", "pvp", "Players can damage each other (also gamerule pvp). Double-gated (this key AND the gamerule): false here always blocks, true can be vetoed by the persisted gamerule at startup on an existing world; /reload re-seeds from this file."),
     ("Gameplay", "hunger-enabled", "Hunger/saturation drain and starvation. Off = hunger stays full."),
@@ -2470,7 +2467,7 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Network", "chunk-send-budget", "Chunks generated+sent per player per tick while streaming (clamped 12-64; the floor guards the black loading screen of the old 2/9 budgets)."),
     ("Network", "join-chunk-budget", "Chunks sent immediately during join before PLAYER_SPAWN (clamped 9-128)."),
     ("Network", "server-portv6", "BDS IPv6 UDP port (vanilla 19133; 0 falls back to 19133). Read via bds_settings().port_v6 for the IPv6 bind. Needs a restart."),
-    ("Network", "texturepack-required", "Force clients to accept server resource packs (BDS default false; sent in StartGame via bds_settings().texturepack_required). NOT enforced yet. No resource packs are sent yet (the pack info/stack packets are empty), so true only advertises the requirement, it does not deliver a pack or reject anyone (warned by name when non-default)."),
+    ("Network", "texturepack-required", "Force clients to accept server resource packs (BDS default false; sent in StartGame via bds_settings().texturepack_required). When packs are served, ResourcePacksInfo/Stack mark them required and a client REFUSED response disconnects; required packs can also be flagged in resource_packs/packs.json. With no packs loaded this only advertises the requirement."),
     ("Network", "enable-lan-visibility", "Answer LAN discovery pings (BDS default true). Gate LAN pong replies on bds_settings().enable_lan_visibility."),
     ("Network", "server-authoritative-movement", "client-auth | server-auth | server-auth-with-rewind (BDS default server-auth; legacy true/false accepted). Typed as bds_settings().server_authoritative_movement. Wire value only; movement validation NOT enforced yet."),
     ("Network", "player-movement-score-threshold", "Movement anomaly score before correction (BDS default 20, clamped 0-1000000000000; bds_settings().player_movement_score_threshold). NOT enforced yet (warned by name when non-default)."),
@@ -4756,8 +4753,11 @@ pub const LAYOUT_FOLDERS: &[(&str, &str)] = &[
       recipes). Scanned at startup and on /reload; loading lands in \
       a later phase. Disable scanning with datapacks-enabled=false.\n"),
     ("resource_packs",
-     "# resource_packs/\n\nFor 1.21.50 clients, place one optional texture \
-      pack at served/server.mcpack (16 MiB maximum) and restart. \
+     "# resource_packs/\n\nPlace texture packs at served/*.mcpack or list \
+      them in packs.json (file + optional required flag); the legacy \
+      served/server.mcpack still works (16 MiB per pack, 64 MiB total) \
+      and restart applies changes. Manifest dependencies/conflicts are \
+      validated and dependency order is enforced in the pack stack. \
       Disable with resource-packs-enabled=false. Other files stay local.\n"),
     ("behavior_packs",
      "# behavior_packs/\n\nBedrock behavior packs (.mcpack or unpacked \
@@ -7461,8 +7461,8 @@ mod tests {
             .filter(|k| **k == FLAT_BIOME_KEY)
             .count(), 0);
         assert!(RESTART_PROPERTIES.contains(&FLAT_BIOME_KEY));
-        assert_eq!(PARSE_ONLY_KEYS.len(), 20);
-        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 25);
+        assert_eq!(PARSE_ONLY_KEYS.len(), 19);
+        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 24);
         let mut c = Config::default();
         assert!(!c.parse_only_non_default_keys()
             .contains(&FLAT_BIOME_KEY));
@@ -8750,8 +8750,8 @@ mod tests {
             .count(), 0);
         assert!(RESTART_PROPERTIES
             .contains(&CHECKERBOARD_BIOMES_KEY));
-        assert_eq!(PARSE_ONLY_KEYS.len(), 20);
-        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 25);
+        assert_eq!(PARSE_ONLY_KEYS.len(), 19);
+        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 24);
         let mut c = Config::default();
         assert!(!c.parse_only_non_default_keys()
             .contains(&CHECKERBOARD_BIOMES_KEY));
@@ -9736,18 +9736,19 @@ mod tests {
 
     #[test]
     fn bh_config_wire_only_warns_and_scan_gates_pinned() {
-        // texturepack-required=true and
-        // block-network-ids-are-hashes=false are the
-        // dishonest directions (no packs sent; encoder
-        // always hash ids), so both are named when set
-        // and silent at the vanilla default.
+        // block-network-ids-are-hashes=false is the
+        // dishonest direction (encoder always hash ids),
+        // so it is named when set and silent at the
+        // vanilla default. texturepack-required=true is
+        // now enforced by the resource-pack manager and
+        // is no longer parse-only.
         let mut c = Config::default();
         assert!(c.parse_only_non_default_keys().is_empty());
         c.apply("texturepack-required", "true").unwrap();
+        assert!(c.parse_only_non_default_keys().is_empty());
         c.apply("block-network-ids-are-hashes", "false")
             .unwrap();
         assert_eq!(c.parse_only_non_default_keys(), vec![
-            "texturepack-required",
             "block-network-ids-are-hashes"]);
         // The reverse class stays OUT of the census:
         // client-gen, the three pack scan gates and
@@ -9830,7 +9831,7 @@ mod tests {
     #[test]
     fn bh_config_persisted_world_state_shadow_pinned() {
         // difficulty + the 35 gamerule properties are
-        // enforced, so they must NOT join the 25-key
+        // enforced, so they must NOT join the 24-key
         // parse-only census -- but at startup on an
         // existing world server.rs overwrites the
         // config seed with persisted level-state
@@ -9856,7 +9857,7 @@ mod tests {
         }
         // Overlap with the parse-only census is
         // exactly the four forwarded-but-unenforced
-        // gamerules; census stays 25/154. Order here
+        // gamerules; census stays 24/154. Order here
         // is GAMERULE_PROPERTY_KEYS/PROPERTIES order
         // (function-command-limit precedes
         // max-command-chain-length there), not census order.
@@ -9869,7 +9870,7 @@ mod tests {
             "do-entity-drops", "command-block-output",
             "function-command-limit",
             "max-command-chain-length"]);
-        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 25);
+        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 24);
         assert!(!ALL_PARSE_ONLY_KEYS.contains(&"difficulty"));
         for key in GAMERULE_PROPERTY_KEYS
             .iter()
@@ -9921,10 +9922,10 @@ mod tests {
 
     #[test]
     fn bh_config_all_parse_only_union_semantic_and_clamp_gaps() {
-        // The 25-key union is exactly the two census
+        // The 24-key union is exactly the two census
         // lists concatenated, no dupes, no drift.
-        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 25);
-        assert_eq!(PARSE_ONLY_KEYS.len(), 20);
+        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 24);
+        assert_eq!(PARSE_ONLY_KEYS.len(), 19);
         assert_eq!(BDS_UNCONSUMED_KEYS.len(), 5);
         let chained: Vec<&str> = PARSE_ONLY_KEYS
             .iter()
@@ -10936,7 +10937,7 @@ worldgenerator=java\n"));
             "VELORS_* env vars and --port override"));
         for (key, needle) in [
             ("texturepack-required",
-             "No resource packs are sent yet"),
+             "ResourcePacksInfo/Stack mark them required"),
             ("compression-algorithm",
              "snappy is NOT implemented yet"),
         ] {

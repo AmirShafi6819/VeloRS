@@ -4,11 +4,10 @@ Synced with the property table in `src/config.rs` (`PROPERTIES`, 154 keys;
 the same table renders a fresh default file and drives the parser).
 All 154 parse, render, take a `VELORS_<KEY>` env override and reload, but
 not all are fully consumed. The census pinned in `src/config.rs` is
-**25/154 not fully live**: `PARSE_ONLY_KEYS` (**20** — warn/wire/log-only,
-enforcement not wired: `online-mode`, `hardcore`, the five wire-only BDS
+**24/154 not fully live**: `PARSE_ONLY_KEYS` (**19** — warn/wire/log-only,
+enforcement not wired: `online-mode`, `hardcore`, the four wire-only BDS
 keys `server-authoritative-movement`,
-`server-authoritative-block-breaking`, `disable-player-interaction`,
-`texturepack-required` (no packs are sent) and
+`server-authoritative-block-breaking`, `disable-player-interaction` and
 `block-network-ids-are-hashes` (`false` only flips the advertised byte;
 the encoder always produces hash ids),
 9 log-only BDS keys, plus four gamerule properties forwarded to clients
@@ -17,18 +16,19 @@ but not enforced by the server — `do-entity-drops`,
 `max-command-chain-length`, `function-command-limit`) plus
 `BDS_UNCONSUMED_KEYS` (**5** stored/typed-only
 with zero consumers: the three `content-log-*` keys, `disable-persona`,
-`disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**25**); a
-non-default value for any of the 25 is named at startup/`/reload`. The other
-129/154 sit outside that list, but 3 of them are still only scan gates (the
-datapack / resource-pack / behavior-pack toggles, which only gate a
-startup/reload folder count — pack loading/sending is a later phase),
+`disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**24**); a
+non-default value for any of the 24 is named at startup/`/reload`. The other
+130/154 sit outside that list, but 2 of them are still only scan gates (the
+datapack / behavior-pack toggles, which only gate a
+startup/reload folder count — pack loading is a later phase);
 `client-side-chunk-generation-enabled` is wire + ratio-gate only, and
 `command-blocks-enabled` is an operator-interaction gate only
 (command-block execution is not wired yet, so `true` does not make them
-run). Those five stay out of the census on purpose: they default `true`
+run). Those four stay out of the census on purpose: they default `true`
 and `false` is the honoured direction, so census membership would warn
 the working value and stay silent on the default; their limit is
-labelled per row instead. Separate from that census:
+labelled per row instead. `texturepack-required` left the census when
+resource-pack delivery and forced-pack refusal landed. Separate from that census:
 `difficulty` and the 35 gamerule properties
 (`GAMERULE_PROPERTY_KEYS` in `src/config.rs`) are enforced, but at
 startup on an existing world the persisted `level-state.nbt` wins over
@@ -114,7 +114,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `end-enabled` | `true` | The End dimension. Off = end chunks generate as void. Java/Velors name `allow-end` is accepted as an alias. |
 | `plugins-enabled` **(restart)** | `true` | Load plugins from plugins/ at startup (Rust/Python/Go/PHP, see docs/PLUGINS.md). Manage with /plugins. Changing it needs a restart (`/reload` does not load/unload the plugin manager). |
 | `datapacks-enabled` | `true` | Scan-only: count datapacks/ entries at startup/reload; datapacks are NOT loaded yet (later phase). `false` disables the scan. |
-| `resource-packs-enabled` | `true` | Scan-only: count resource_packs/ entries at startup/reload; packs are NOT sent to clients yet (later phase). `false` disables the scan. |
+| `resource-packs-enabled` | `true` | **Live.** Loads packs from `resource_packs/` (`served/*.mcpack` or `packs.json`; legacy `served/server.mcpack` still works), validates manifests/dependencies/conflicts, enforces dependency order in the stack, and serves required/optional packs per protocol with chunked downloads and timeouts. `false` disables loading. Restart applies changes. |
 | `behavior-packs-enabled` | `true` | Scan-only: count behavior_packs/ entries at startup/reload; packs are NOT loaded yet (later phase). `false` disables the scan. |
 ## Gameplay
 
@@ -242,9 +242,9 @@ until `/reload` re-seeds them (see the census note at the top).
 ## Network
 
 The last 25 rows are the BDS keys (`BDS_KEYS` in `src/config.rs`, at BDS
-vanilla defaults) so a pasted BDS file parses here. Only 6/25 are fully
-live; 5 more are wire-only (value sent in StartGame, enforcement still
-parse-only, counted in the 20 `PARSE_ONLY_KEYS`), 9 are log-only and 5
+vanilla defaults) so a pasted BDS file parses here. Only 7/25 are fully
+live; 4 more are wire-only (value sent in StartGame, enforcement still
+parse-only, counted in the 19 `PARSE_ONLY_KEYS`), 9 are log-only and 5
 stored/typed-only (`BDS_UNCONSUMED_KEYS`), labelled per row. Of the 25, only `server-portv6` needs a restart; the other 24 apply
 on `/reload` (for the dead ones, that means the parsed value reloads —
 nothing consumes it).
@@ -261,7 +261,7 @@ nothing consumes it).
 | `chunk-send-budget` | `12` | Chunks generated+sent per player per tick while streaming. |
 | `join-chunk-budget` | `9` | Chunks sent immediately during join before PLAYER_SPAWN. |
 | `server-portv6` **(restart)** | `19133` | **Live.** BDS IPv6 UDP port (0 falls back to 19133); drives the IPv6 bind. Changing it needs a restart. |
-| `texturepack-required` | `false` | **Live (wire-only).** Force clients to accept server resource packs; sent to clients in StartGame, but no packs are sent (pack info/stack are empty), so `true` delivers and rejects nothing; a non-default value is named at startup/`/reload`. |
+| `texturepack-required` | `false` | **Live.** Forces acceptance of served resource packs: sent in StartGame, marked forced in ResourcePacksInfo/ResourcePackStack, and a client `REFUSED` response disconnects. With no packs loaded it only advertises the requirement in StartGame. Required packs can also be flagged individually in `resource_packs/packs.json`. |
 | `enable-lan-visibility` | `true` | **Live.** Answer LAN discovery pings; gates LAN pong replies and is sent in StartGame. |
 | `server-authoritative-movement` | `server-auth` | **Live (wire-only).** client-auth \| server-auth \| server-auth-with-rewind (legacy true/false accepted). The value is sent in StartGame, but movement enforcement is parse-only and the rewind size is hard-coded 0. |
 | `player-movement-score-threshold` | `20` | **Dead (log-only).** BDS movement anomaly score before correction. No movement validation consumes it; a non-default value only prints a "parse-only, not enforced yet" log line. |

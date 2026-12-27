@@ -2883,7 +2883,7 @@ pub const EVENT_CATALOG: &[EventDef] = &[
        "WIRED natural server.rs knockback_player before+after (melee combat + explosion/wind-burst blast, cause=melee/blast; chained after entity.knockback at the same site, either cancel = no motion packet and no velocity change, velocity rewrite clamped +-100) + plugins.rs player.set_velocity host call (rewrite/cancel before queueing, after=queued); riptide/elytra/mob motion do NOT fire this event"),
     ev("player.resource_pack_status","player","after",false,&[],
        "player, status, pack_id","PlayerResourcePackStatusEvent / PlayerResourcePackResponseEvent",true,
-       "WIRED(after only) server.rs resource-pack response dispatch after the status match (pack_id=null, no packs served; never delays send_pre_spawn/heavy stagger)"),
+       "WIRED(after only) server.rs resource-pack response dispatch after the status match (status normalized 1..=4 across protocols; pack_id is the UUID for a single served pack and null with none/multiple; never delays send_pre_spawn/heavy stagger)"),
     ev("player.input","player","after",false,&[],
        "player, input_flags","PlayerInputEvent (PocketMine)",true,
        "WIRED(after only, catalog) server.rs handle_auth_input end (before auth tail); gated has_listeners (per-packet hot path); input_flags=auth flags; observe only, cannot cancel"),

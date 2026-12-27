@@ -389,10 +389,11 @@ velors follows PocketMine-MP and PaperMC behaviour where it matters to players a
 
 ## Resource Packs & Behavior Packs
 
-An optional server texture pack can be placed in
-`resource_packs/served/server.mcpack` with `resource-packs-enabled=true`.
-See [pack setup](resource_packs/README.md). Behavior packs are scanned at
-startup.
+Server texture packs can be placed in `resource_packs/served/*.mcpack` (or
+ordered with `resource_packs/packs.json`) with `resource-packs-enabled=true`.
+Multiple packs, manifest dependencies/conflicts and required/optional packs are
+supported; the legacy `resource_packs/served/server.mcpack` still works. See
+[pack setup](resource_packs/README.md). Behavior packs are scanned at startup.
 
 The full vanilla registries (blocks, items, biomes, entity identifiers) are embedded, so clients join with correct names, states and creative inventory without extra packs.
 
