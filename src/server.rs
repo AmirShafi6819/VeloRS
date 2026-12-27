@@ -43627,6 +43627,12 @@ impl Game {
                     // (SPIN_ATTACK pose flag clear after
                     // duration is owed: PoseState has no
                     // server-side spin timer yet, named).
+                    if let Some(player) = self.players.get_mut(&addr) {
+                        player.riptide_spin_until = Some(
+                            self.total_ticks
+                                + crate::animations::duration::
+                                    RIPTIDE_SPIN);
+                    }
                     if let Some(player) = self.players.get(&addr) {
                         let (runtime, pos, dim) = (
                             player.runtime_id(),
@@ -43637,6 +43643,9 @@ impl Game {
                                 RiptideSpin { level: riptide },
                             runtime, pos, dim, Some(addr));
                     }
+                    // BUGFIX #1: broadcast the SPIN_ATTACK pose
+                    // (bit 56) to seers now that it is set.
+                    self.broadcast_pose(addr);
                     self.damage_held(addr, 1);
                     self.fire_next_wave_after(
                         "player.riptide", json!({
@@ -56027,6 +56036,19 @@ impl Game {
                 self.tick_block_breaking(*addr);
             }
             self.check_timed_use(*addr);
+            // BUGFIX #1: riptide SPIN_ATTACK pose flag (bit 56)
+            // clears + re-broadcasts after duration::RIPTIDE_SPIN
+            // ticks, syncing the spin animation end to seers.
+            let spin_done = self.players.get(addr)
+                .and_then(|p| p.riptide_spin_until)
+                .map(|until| self.total_ticks >= until)
+                .unwrap_or(false);
+            if spin_done {
+                if let Some(player) = self.players.get_mut(addr) {
+                    player.riptide_spin_until = None;
+                }
+                self.broadcast_pose(*addr);
+            }
             let eating_done = self
                 .players
                 .get(addr)
