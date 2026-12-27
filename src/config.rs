@@ -176,34 +176,35 @@
 //! disable-player-interaction enforcement, telemetry and
 //! script-debugging incl. script-debugger-auto-attach.
 //! Same class, found by the gamerule-forwarding audit:
-//! five gamerule properties are forwarded into the
+//! four gamerule properties are forwarded into the
 //! gamerule set sent to clients (server.rs
 //! gamerules_from_config) but no server code enforces
 //! them -- do-entity-drops (entity drops never gated),
-//! command-block-output, spawn-radius (respawn is exact
-//! world_spawn, no scatter), max-command-chain-length
+//! command-block-output, max-command-chain-length
 //! and function-command-limit (no chain/function cap
 //! read anywhere in src/). `send-command-feedback` left
 //! this list when server.rs execute_command started
 //! dropping successful command feedback while the live
 //! gamerule is false (errors and /say-style broadcast
-//! effects stay). The client-HUD gamerules
+//! effects stay); spawn-radius is enforced live by
+//! Game::respawn_target and the initial-spawn scatter.
+//! The client-HUD gamerules
 //! (show-coordinates/border-effect/days-played/tags,
 //! immediate-respawn) stay live: the wire value is
 //! what the client itself enforces. Those plus the
-//! five are pinned as data
+//! four are pinned as data
 //! in [`PARSE_ONLY_KEYS`] / [`BDS_UNCONSUMED_KEYS`] so a
 //! startup/reload warning can name every non-default
 //! value that is not fully live in one call
 //! ([`Config::parse_only_non_default_keys`] over the
-//! 26-key [`ALL_PARSE_ONLY_KEYS`] union, compared
+//! 25-key [`ALL_PARSE_ONLY_KEYS`] union, compared
 //! semantically through the typed snapshot so direct
 //! non-canonical field writes are not falsely named);
 //! server.rs log_bds_snapshot calls it (and the
 //! unconsumed subset) at startup and on /reload.
 //! Startup-precedence census (re-grepped this lane):
 //! `difficulty` + the 35 [`GAMERULE_PROPERTY_KEYS`]
-//! are enforced, so they stay OUT of the 26-key
+//! are enforced, so they stay OUT of the 25-key
 //! parse-only census -- but on an EXISTING world a
 //! server.properties edit + restart does not apply
 //! them: server.rs Game::new seeds gamerules from
@@ -898,7 +899,7 @@ pub const ONLINE_MODE_INSECURE_WARNING: &str =
 /// when non-default. Remove a key only when enforcement
 /// lands; [`Config::parse_only_non_default_keys`] is the
 /// one-call warning list for startup/reload.
-pub const PARSE_ONLY_KEYS: [&str; 21] = [
+pub const PARSE_ONLY_KEYS: [&str; 20] = [
     "online-mode",
     "hardcore",
     "server-authoritative-movement",
@@ -925,21 +926,20 @@ pub const PARSE_ONLY_KEYS: [&str; 21] = [
     // no longer part of the census.
     "do-entity-drops",
     "command-block-output",
-    "spawn-radius",
     "max-command-chain-length",
     "function-command-limit",
 ];
 
 /// Every not-fully-live key in one list:
 /// [`PARSE_ONLY_KEYS`] (warn/wire-only) followed by
-/// [`BDS_UNCONSUMED_KEYS`] (zero consumers), 26 total.
+/// [`BDS_UNCONSUMED_KEYS`] (zero consumers), 25 total.
 /// This is the list a startup/reload warning should
 /// iterate; [`Config::parse_only_non_default_keys`]
 /// filters it to the values an operator actually
 /// changed. Order/duplication vs the two source lists
 /// is pinned by test, so adding a key to either list
 /// without adding it here fails loudly.
-pub const ALL_PARSE_ONLY_KEYS: [&str; 26] = [
+pub const ALL_PARSE_ONLY_KEYS: [&str; 25] = [
     "online-mode",
     "hardcore",
     "server-authoritative-movement",
@@ -958,7 +958,6 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 26] = [
     "block-network-ids-are-hashes",
     "do-entity-drops",
     "command-block-output",
-    "spawn-radius",
     "max-command-chain-length",
     "function-command-limit",
     "content-log-file-enabled",
@@ -971,8 +970,8 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 26] = [
 /// Compile-time parse-only census pin: `flat-biome` /
 /// `checkerboard-biomes` are server-routed into chunk
 /// generation, so neither may re-enter the parse-only
-/// census; the census is exactly 21 warn/wire-only keys
-/// plus the 5 unconsumed keys = the 26-key union, with
+/// census; the census is exactly 20 warn/wire-only keys
+/// plus the 5 unconsumed keys = the 25-key union, with
 /// no duplicates in any list, the two source lists
 /// disjoint, and both subsets of the union. A stale
 /// census edit fails the build instead of drifting.
@@ -982,9 +981,9 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 26] = [
 /// denominator, previously only a `>= 90` test bound),
 /// 25 [`BDS_KEYS`] with 1 restart-only and 24 live on
 /// /reload, 35 [`GAMERULE_PROPERTY_KEYS`], 7
-/// [`CONFIG_VETO_GAMERULE_KEYS`], and the five
+/// [`CONFIG_VETO_GAMERULE_KEYS`], and the four
 /// gamerule-forwarded keys inside [`PARSE_ONLY_KEYS`]
-/// (21 = 14 BDS warn/wire-only + 5 gamerule-forwarded
+/// (20 = 14 BDS warn/wire-only + 4 gamerule-forwarded
 /// + `online-mode`/`hardcore`). Every census/BDS/
 /// gamerule key must also be a real [`PROPERTIES`]
 /// key, so a renamed property cannot leave a census
@@ -993,9 +992,9 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 26] = [
 /// is duplicate-free (PROPERTIES keys included), the
 /// union is the exact concatenation, each partition
 /// sums to its whole (25 BDS = 14 parse-only + 5
-/// unconsumed + 6 wired/excluded; 35 gamerules = 5
-/// parse-only + 30 live, 7 veto disjoint from the
-/// census; 154 = 26 census + 128 excluded; 22
+/// unconsumed + 6 wired/excluded; 35 gamerules = 4
+/// parse-only + 31 live, 7 veto disjoint from the
+/// census; 154 = 25 census + 129 excluded; 22
 /// restart = 1 BDS + 21 non-BDS, disjoint from the
 /// census), and every deliberately excluded key
 /// (wired BDS six, reverse-class five, difficulty,
@@ -1147,7 +1146,7 @@ const _: () = {
         &CONFIG_VETO_GAMERULE_KEYS,
         &GAMERULE_PROPERTY_KEYS
     ));
-    // 21 = 14 BDS warn/wire-only + 5 gamerule-forwarded
+    // 20 = 14 BDS warn/wire-only + 4 gamerule-forwarded
     // + online-mode/hardcore (in neither source list).
     assert!(
         intersection_count(&PARSE_ONLY_KEYS, &BDS_KEYS) == 14
@@ -1156,7 +1155,7 @@ const _: () = {
         intersection_count(
             &PARSE_ONLY_KEYS,
             &GAMERULE_PROPERTY_KEYS
-        ) == 5
+        ) == 4
     );
     assert!(contains(&PARSE_ONLY_KEYS, "online-mode"));
     assert!(contains(&PARSE_ONLY_KEYS, "hardcore"));
@@ -1258,7 +1257,7 @@ const _: () = {
             - CONFIG_VETO_GAMERULE_KEYS.len()
             == 28
     );
-    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 128);
+    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 129);
     assert!(RESTART_PROPERTIES.len() == 27);
     assert!(
         intersection_count(RESTART_PROPERTIES, &BDS_KEYS) == 1
@@ -1387,15 +1386,14 @@ const _: () = {
         );
         i += 1;
     }
-    // 35 gamerules = 5 forwarded-but-unenforced (the
+    // 35 gamerules = 4 forwarded-but-unenforced (the
     // only gamerules in the census) + 7 config-veto
-    // + 23 runtime-only. Forwarded/veto are pinned
+    // + 24 runtime-only. Forwarded/veto are pinned
     // by exact name, and census membership of every
     // gamerule key is exactly forwarded membership.
     let forwarded = [
         "do-entity-drops",
         "command-block-output",
-        "spawn-radius",
         "max-command-chain-length",
         "function-command-limit",
     ];
@@ -1422,7 +1420,7 @@ const _: () = {
     ));
     assert!(veto.len() == CONFIG_VETO_GAMERULE_KEYS.len());
     assert!(
-        forwarded.len() + veto.len() + 23
+        forwarded.len() + veto.len() + 24
             == GAMERULE_PROPERTY_KEYS.len()
     );
     let mut i = 0;
@@ -1435,7 +1433,7 @@ const _: () = {
         );
         i += 1;
     }
-    // 154 PROPERTIES = 26 census + 128 excluded,
+    // 154 PROPERTIES = 25 census + 129 excluded,
     // counted elementwise over PROPERTIES itself, so
     // the census cannot trade a member for a
     // non-property or a duplicate and keep the sum.
@@ -1447,8 +1445,8 @@ const _: () = {
         }
         i += 1;
     }
-    assert!(in_census == 26);
-    assert!(PROPERTIES.len() - in_census == 128);
+    assert!(in_census == 25);
+    assert!(PROPERTIES.len() - in_census == 129);
     // The one BDS restart key is server-portv6 by
     // name (already pinned wired + restart above),
     // not merely some single BDS key.
@@ -2431,7 +2429,7 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Gameplay", "natural-spawn-interval-ticks", "Ticks between natural-spawn attempts (20 = once per second; minimum 1)."),
     ("Gameplay", "mob-cap-multiplier", "Scales how many mobs natural spawning may add per attempt (0.1-10). Only values below 1 reduce spawning; above 1 does not increase it yet (2-10 spawn exactly like 1)."),
     ("Gameplay", "random-tick-speed", "Random block ticks per chunk section (gamerule randomtickspeed; clamped 0-4096). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file. Effective cap is 1000 in the tick engine, so 1001-4096 run as 1000."),
-    ("Gameplay", "spawn-radius", "Respawn scatter radius around world spawn (gamerule spawnradius, forwarded to clients; Bedrock default 5, not Java 10; clamped 0-128). NOT enforced yet: respawn lands on the exact spawn point, no scatter (warned by name when non-default). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
+    ("Gameplay", "spawn-radius", "World-spawn scatter radius (gamerule spawnradius, forwarded to clients; Bedrock default 5, not Java 10; clamped 0-128). Enforced live: fresh joins, dead-save resets and world-spawn respawns scatter within floor(world spawn) +/- radius onto full-support ground; radius 0 preserves the exact lifted spawn and draws no RNG; bed/anchor spawn points stay exact. Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
     ("Gameplay", "max-command-chain-length", "Max chained commands (gamerule maxcommandchainlength, forwarded to clients). NOT enforced yet: no command-chain cap reads it (warned by name when non-default). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
     ("Gameplay", "weather-cycle-interval-ticks", "Ticks between automatic weather changes (12000 = 10 minutes; minimum 20)."),
     ("Gameplay", "allow-flight", "Allow flight-like movement; false tightens movement correction for survival players."),
@@ -7463,8 +7461,8 @@ mod tests {
             .filter(|k| **k == FLAT_BIOME_KEY)
             .count(), 0);
         assert!(RESTART_PROPERTIES.contains(&FLAT_BIOME_KEY));
-        assert_eq!(PARSE_ONLY_KEYS.len(), 21);
-        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 26);
+        assert_eq!(PARSE_ONLY_KEYS.len(), 20);
+        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 25);
         let mut c = Config::default();
         assert!(!c.parse_only_non_default_keys()
             .contains(&FLAT_BIOME_KEY));
@@ -8752,8 +8750,8 @@ mod tests {
             .count(), 0);
         assert!(RESTART_PROPERTIES
             .contains(&CHECKERBOARD_BIOMES_KEY));
-        assert_eq!(PARSE_ONLY_KEYS.len(), 21);
-        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 26);
+        assert_eq!(PARSE_ONLY_KEYS.len(), 20);
+        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 25);
         let mut c = Config::default();
         assert!(!c.parse_only_non_default_keys()
             .contains(&CHECKERBOARD_BIOMES_KEY));
@@ -9621,14 +9619,13 @@ mod tests {
         g.apply("do-entity-drops", "false").unwrap();
         g.apply("command-block-output", "false").unwrap();
         g.apply("send-command-feedback", "false").unwrap();
-        g.apply("spawn-radius", "0").unwrap();
         g.apply("max-command-chain-length", "10").unwrap();
         g.apply("function-command-limit", "10").unwrap();
         g.apply("show-coordinates", "false").unwrap();
         g.apply("immediate-respawn", "true").unwrap();
         assert_eq!(g.parse_only_non_default_keys(), vec![
             "do-entity-drops", "command-block-output",
-            "spawn-radius", "max-command-chain-length",
+            "max-command-chain-length",
             "function-command-limit"]);
         // Overflow/OOM clamps: despawn ticks (*20 in
         // server.rs) and the chunk cache stay bounded,
@@ -9833,7 +9830,7 @@ mod tests {
     #[test]
     fn bh_config_persisted_world_state_shadow_pinned() {
         // difficulty + the 35 gamerule properties are
-        // enforced, so they must NOT join the 26-key
+        // enforced, so they must NOT join the 25-key
         // parse-only census -- but at startup on an
         // existing world server.rs overwrites the
         // config seed with persisted level-state
@@ -9858,11 +9855,11 @@ mod tests {
                     "{key} veto key is not a gamerule key");
         }
         // Overlap with the parse-only census is
-        // exactly the five forwarded-but-unenforced
-        // gamerules; census stays 26/154. Order here
+        // exactly the four forwarded-but-unenforced
+        // gamerules; census stays 25/154. Order here
         // is GAMERULE_PROPERTY_KEYS/PROPERTIES order
         // (function-command-limit precedes
-        // spawn-radius there), not census order.
+        // max-command-chain-length there), not census order.
         let overlap: Vec<&str> = GAMERULE_PROPERTY_KEYS
             .iter()
             .copied()
@@ -9870,9 +9867,9 @@ mod tests {
             .collect();
         assert_eq!(overlap, vec![
             "do-entity-drops", "command-block-output",
-            "function-command-limit", "spawn-radius",
+            "function-command-limit",
             "max-command-chain-length"]);
-        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 26);
+        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 25);
         assert!(!ALL_PARSE_ONLY_KEYS.contains(&"difficulty"));
         for key in GAMERULE_PROPERTY_KEYS
             .iter()
@@ -9924,10 +9921,10 @@ mod tests {
 
     #[test]
     fn bh_config_all_parse_only_union_semantic_and_clamp_gaps() {
-        // The 26-key union is exactly the two census
+        // The 25-key union is exactly the two census
         // lists concatenated, no dupes, no drift.
-        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 26);
-        assert_eq!(PARSE_ONLY_KEYS.len(), 21);
+        assert_eq!(ALL_PARSE_ONLY_KEYS.len(), 25);
+        assert_eq!(PARSE_ONLY_KEYS.len(), 20);
         assert_eq!(BDS_UNCONSUMED_KEYS.len(), 5);
         let chained: Vec<&str> = PARSE_ONLY_KEYS
             .iter()

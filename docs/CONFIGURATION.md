@@ -4,22 +4,22 @@ Synced with the property table in `src/config.rs` (`PROPERTIES`, 154 keys;
 the same table renders a fresh default file and drives the parser).
 All 154 parse, render, take a `VELORS_<KEY>` env override and reload, but
 not all are fully consumed. The census pinned in `src/config.rs` is
-**26/154 not fully live**: `PARSE_ONLY_KEYS` (**21** — warn/wire/log-only,
+**25/154 not fully live**: `PARSE_ONLY_KEYS` (**20** — warn/wire/log-only,
 enforcement not wired: `online-mode`, `hardcore`, the five wire-only BDS
 keys `server-authoritative-movement`,
 `server-authoritative-block-breaking`, `disable-player-interaction`,
 `texturepack-required` (no packs are sent) and
 `block-network-ids-are-hashes` (`false` only flips the advertised byte;
 the encoder always produces hash ids),
-9 log-only BDS keys, plus five gamerule properties forwarded to clients
+9 log-only BDS keys, plus four gamerule properties forwarded to clients
 but not enforced by the server — `do-entity-drops`,
-`command-block-output`, `spawn-radius`,
+`command-block-output`,
 `max-command-chain-length`, `function-command-limit`) plus
 `BDS_UNCONSUMED_KEYS` (**5** stored/typed-only
 with zero consumers: the three `content-log-*` keys, `disable-persona`,
-`disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**26**); a
-non-default value for any of the 26 is named at startup/`/reload`. The other
-128/154 sit outside that list, but 3 of them are still only scan gates (the
+`disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**25**); a
+non-default value for any of the 25 is named at startup/`/reload`. The other
+129/154 sit outside that list, but 3 of them are still only scan gates (the
 datapack / resource-pack / behavior-pack toggles, which only gate a
 startup/reload folder count — pack loading/sending is a later phase),
 `client-side-chunk-generation-enabled` is wire + ratio-gate only, and
@@ -157,7 +157,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `natural-spawn-interval-ticks` | `20` | Ticks between natural-spawn attempts (20 = once per second). |
 | `mob-cap-multiplier` | `1` (Android `0.7`) | Scales how many mobs natural spawning may add per attempt (0.1-10). Only values below 1 reduce spawning; above 1 does not increase it yet (2-10 spawn exactly like 1). |
 | `random-tick-speed` | `1` | Random block ticks per chunk section (gamerule randomtickspeed; clamped 0-4096, effective cap 1000 in the tick engine, so 1001-4096 run as 1000). Startup: persisted gamerule wins on an existing world; `/reload` re-seeds. |
-| `spawn-radius` | `5` | Respawn scatter radius around world spawn (gamerule spawnradius, forwarded to clients; Bedrock default 5, not Java 10; clamped 0-128). **Not enforced yet:** respawn lands on the exact spawn point, no scatter. |
+| `spawn-radius` | `5` | World-spawn scatter radius (gamerule spawnradius, forwarded to clients; Bedrock default 5, not Java 10; clamped 0-128). **Enforced live:** fresh joins, dead-save resets and world-spawn respawns scatter within floor(world spawn) ± radius onto full-support ground (bounded retries, fallback to the lifted exact spawn); radius 0 is the exact lifted spawn and draws no RNG; bed/anchor spawn points stay exact. |
 | `max-command-chain-length` | `65536` | Max chained commands (gamerule maxcommandchainlength, forwarded to clients). **Not enforced yet:** no command-chain cap reads it. |
 | `weather-cycle-interval-ticks` | `12000` | Ticks between automatic weather changes (12000 = 10 minutes). |
 | `allow-flight` | `true` | Allow flight-like movement; false tightens movement correction for survival players. |

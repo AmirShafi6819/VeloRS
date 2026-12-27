@@ -27,6 +27,9 @@ const PK_PLAYER_LIST: u64 = 0x3F;
 const PK_CRAFTING_DATA: u64 = 0x34;
 const PK_TEXT: u64 = 0x09;
 const PK_SET_TIME: u64 = 0x0A;
+const PK_MOVE_PLAYER: u64 = 0x13;
+const PK_SET_SPAWN_POSITION: u64 = 0x2B;
+const PK_RESPAWN: u64 = 0x2D;
 const PK_GAME_RULES_CHANGED: u64 = 0x48;
 const PK_COMMAND_REQUEST: u64 = 0x4D;
 const PK_COMMAND_OUTPUT: u64 = 0x4F;
@@ -546,6 +549,7 @@ fn simulated_client_joins_and_receives_chunks() {
         &ids[26..36]
     );
     assert_eq!(ids[35], PK_PLAY_STATUS, "PLAYER_SPAWN after chunks");
+    let world_spawn_block = read_world_spawn_block(&c);
     let spawn_at = c.packets[35].2;
     for heavy in HEAVY_JOIN {
         assert!(
@@ -644,7 +648,17 @@ fn simulated_client_joins_and_receives_chunks() {
 
     check_item_use(&mut c);
     check_command_feedback(&mut c);
+    check_spawn_radius(&mut c, world_spawn_block);
     handle.shutdown();
+}
+
+fn chat_command(line: &str) -> Vec<u8> {
+    let mut payload = vec![1, 0];
+    for field in ["TestPlayer", line, "", "", ""] {
+        varuint(field.len() as u64, &mut payload);
+        payload.extend_from_slice(field.as_bytes());
+    }
+    packet(PK_TEXT, &payload)
 }
 
 fn give(item: &str) -> Vec<u8> {
@@ -1021,4 +1035,208 @@ fn download_test_pack(c: &mut Client, expected: &[u8]) {
     }
     assert_eq!(bytes, expected);
     c.send_batch(&[request(PACK_ID, 1)]); // duplicate
+}
+
+fn read_world_spawn_block(c: &Client) -> (i32, i32, i32) {
+    use pocketrust::codec::Reader;
+    let idx = c
+        .first_packet(PK_SET_SPAWN_POSITION)
+        .expect("SetSpawnPosition during join")
+        .0;
+    let pkt = &c.packets[idx].1;
+    let mut r = Reader::new(&pkt[1..]);
+    assert_eq!(r.varint(), Some(1), "spawn position type");
+    r.block_pos().expect("spawn block pos")
+}
+
+fn le_f32_at(data: &[u8], pos: &mut usize) -> Option<f32> {
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = data.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(f32::from_le_bytes(bytes))
+}
+
+/// Parse server Respawn packet: vec3 + state byte + runtime varuint.
+fn respawn_state_pos(pkt: &[u8])
+    -> Option<(u8, (f32, f32, f32))>
+{
+    let mut pos = 0usize;
+    if read_varuint(pkt, &mut pos)? != PK_RESPAWN {
+        return None;
+    }
+    let x = le_f32_at(pkt, &mut pos)?;
+    let y = le_f32_at(pkt, &mut pos)?;
+    let z = le_f32_at(pkt, &mut pos)?;
+    let state = *pkt.get(pos)?;
+    Some((state, (x, y, z)))
+}
+
+/// Parse server MovePlayer packet and return feet position (the
+/// wire camera position is feet + EYE_HEIGHT).
+fn move_player_feet(pkt: &[u8]) -> Option<(f32, f32, f32)> {
+    let mut pos = 0usize;
+    if read_varuint(pkt, &mut pos)? != PK_MOVE_PLAYER {
+        return None;
+    }
+    let _runtime = read_varuint(pkt, &mut pos)?;
+    let x = le_f32_at(pkt, &mut pos)?;
+    let y = le_f32_at(pkt, &mut pos)?;
+    let z = le_f32_at(pkt, &mut pos)?;
+    Some((x, y - pocketrust::packets::EYE_HEIGHT, z))
+}
+
+fn server_texts(c: &Client) -> Vec<String> {
+    c.packets
+        .iter()
+        .filter(|(id, _, _)| *id == PK_TEXT)
+        .filter_map(|(_, pkt, _)| {
+            pocketrust::packets::parse_text(&pkt[1..])
+                .ok()
+                .map(|text| text.message)
+        })
+        .collect()
+}
+
+/// Kill the player, answer the real death-screen handshake
+/// (PlayerAction respawn -> state 1 -> Respawn state 2) and
+/// return the respawn target sent in state 1 after asserting
+/// the final teleport matches it (state1/state2 consistency).
+fn respawn_once(c: &mut Client) -> (f32, f32, f32) {
+    use pocketrust::packets::{
+        player_action_packet, respawn_raw,
+    };
+    c.packets.clear();
+    c.send_batch(&[chat_command("/kill TestPlayer")]);
+    c.wait_until("death Respawn state 0", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            matches!(respawn_state_pos(pkt), Some((0, _)))
+        })
+    });
+
+    c.packets.clear();
+    c.send_batch(&[player_action_packet(0, 7, (0, 0, 0), 0)]);
+    c.wait_until("Respawn state 1 target", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            matches!(respawn_state_pos(pkt), Some((1, _)))
+        })
+    });
+    let state1 = c
+        .packets
+        .iter()
+        .find_map(|(_, pkt, _)| match respawn_state_pos(pkt) {
+            Some((1, pos)) => Some(pos),
+            _ => None,
+        })
+        .expect("state 1 position");
+
+    c.packets.clear();
+    c.send_batch(&[respawn_raw(state1, 2, 0)]);
+    c.wait_until("respawn teleport MovePlayer", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            move_player_feet(pkt).is_some()
+        })
+    });
+    let teleported = c
+        .packets
+        .iter()
+        .find_map(|(_, pkt, _)| move_player_feet(pkt))
+        .expect("teleport MovePlayer position");
+    assert!(
+        (teleported.0 - state1.0).abs() < 1e-3
+            && (teleported.1 - state1.1).abs() < 1e-3
+            && (teleported.2 - state1.2).abs() < 1e-3,
+        "state 1 target {state1:?} must equal final respawn \
+         teleport {teleported:?}"
+    );
+    state1
+}
+
+fn set_spawnradius(c: &mut Client, value: i32) {
+    c.packets.clear();
+    c.send_batch(&[chat_command(&format!(
+        "/gamerule spawnradius {value}"
+    ))]);
+    let expected = format!(
+        "Game rule spawnradius has been updated to {value}");
+    c.wait_until("gamerule spawnradius feedback", |c| {
+        server_texts(c)
+            .iter()
+            .any(|msg| msg.contains(&expected))
+    });
+}
+
+fn check_spawn_radius(
+    c: &mut Client, spawn: (i32, i32, i32),
+) {
+    let (wx, wy, wz) = spawn;
+
+    // Radius 0: respawn stays on the exact lifted world spawn
+    // column, never scattered.
+    set_spawnradius(c, 0);
+    let exact = respawn_once(c);
+    assert_eq!(
+        exact.0.floor() as i32, wx,
+        "spawnradius 0 must keep world spawn x: {exact:?}"
+    );
+    assert_eq!(
+        exact.1.floor() as i32, wy,
+        "spawnradius 0 must keep world spawn y: {exact:?}"
+    );
+    assert_eq!(
+        exact.2.floor() as i32, wz,
+        "spawnradius 0 must keep world spawn z: {exact:?}"
+    );
+
+    // Live gamerule update to 5: every respawn lands on a
+    // block centre inside the floor(world spawn) +/- 5 square,
+    // and repeated deaths actually scatter off the centre.
+    set_spawnradius(c, 5);
+    let mut seen = Vec::new();
+    let mut moved = false;
+    for _ in 0..6 {
+        let pos = respawn_once(c);
+        let bx = pos.0.floor() as i32;
+        let by = pos.1.floor() as i32;
+        let bz = pos.2.floor() as i32;
+        assert!(
+            (bx - wx).abs() <= 5 && (bz - wz).abs() <= 5,
+            "scatter {pos:?} outside world spawn {spawn:?} +/- 5"
+        );
+        assert_eq!(by, wy, "flat-world scatter keeps surface y");
+        assert!(
+            (pos.0 - (bx as f32 + 0.5)).abs() < 1e-4
+                && (pos.2 - (bz as f32 + 0.5)).abs() < 1e-4,
+            "scatter must be a block centre: {pos:?}"
+        );
+        if (bx, bz) != (wx, wz) {
+            moved = true;
+        }
+        seen.push((bx, bz));
+    }
+    assert!(
+        moved,
+        "spawnradius 5 never scattered off the spawn column: \
+         {seen:?}"
+    );
+
+    // A player spawnpoint (/spawnpoint) stays exact under
+    // spawnradius 5: scatter applies only to world spawn.
+    let (sx, sy, sz) = (wx + 2, wy, wz - 3);
+    c.packets.clear();
+    c.send_batch(&[chat_command(&format!(
+        "/spawnpoint TestPlayer {sx} {sy} {sz}"
+    ))]);
+    c.wait_until("spawnpoint set feedback", |c| {
+        server_texts(c)
+            .iter()
+            .any(|msg| msg.contains("spawn point"))
+    });
+    let fixed = respawn_once(c);
+    assert!(
+        (fixed.0 - sx as f32).abs() < 1e-3
+            && (fixed.1 - sy as f32).abs() < 1e-3
+            && (fixed.2 - sz as f32).abs() < 1e-3,
+        "spawnpoint respawn must stay exact at \
+         ({sx}, {sy}, {sz}), got {fixed:?}"
+    );
 }
