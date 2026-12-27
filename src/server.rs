@@ -33403,6 +33403,175 @@ impl Game {
         })
     }
 
+    /// Derive and validate the placed cell(s) for `block_name`
+    /// at `target`: orientation states, the partner cell for
+    /// doors/beds/tall plants, placement-support adoption
+    /// (including the lantern hanging state) and entity
+    /// obstruction. Shared by the held-item block and a plugin
+    /// `block.place` rewrite so a rewritten block runs the same
+    /// placement gates as a native placement.
+    fn placement_plan(
+        &self,
+        addr: SocketAddr,
+        world: &Arc<World>,
+        dim: i32,
+        target: BlockPos,
+        face: i64,
+        click_pos: Vec3,
+        block_name: &str,
+    ) -> Option<(
+        Vec<(String, StateValue)>,
+        Option<(BlockPos, Vec<(String, StateValue)>)>,
+    )> {
+        let (lo_y, hi_y) = dimension_heights(dim);
+        let mut states =
+            self.placement_states(addr, block_name, face, click_pos);
+        // Partner cell for doors/beds/tall plants.
+        let mut partner: Option<(BlockPos, Vec<(String, StateValue)>)> =
+            None;
+        if block_name.ends_with("_door")
+            && has_state(block_name, "upper_block_bit")
+        {
+            let mut ps = states.clone();
+            set_state(&mut ps, "upper_block_bit", StateValue::Int(1));
+            partner = Some(((target.0, target.1 + 1, target.2), ps));
+        } else if block_name == "minecraft:bed" {
+            let look = self.look_facing(addr);
+            let off = FACE_OFFSETS[look as usize];
+            let mut ps = states.clone();
+            set_state(&mut ps, "head_piece_bit", StateValue::Int(1));
+            partner = Some((
+                (target.0 + off.0, target.1, target.2 + off.2),
+                ps,
+            ));
+        } else if is_tall_block(block_name)
+            && has_state(block_name, "upper_block_bit")
+        {
+            let mut ps = states.clone();
+            set_state(&mut ps, "upper_block_bit", StateValue::Int(1));
+            partner = Some(((target.0, target.1 + 1, target.2), ps));
+        }
+        if let Some((cell, _)) = &partner {
+            if !(lo_y..=hi_y).contains(&cell.1)
+                || !is_replaceable(
+                    &world.block_name(cell.0, cell.1, cell.2, dim))
+            {
+                return None;
+            }
+        }
+        // Placement-support adoption (items table): a
+        // door/rail/carpet/... needs its sturdy cell
+        // below, a ladder/lever/wall form its attached
+        // face, a plant its soil, a hanging form its
+        // ceiling -- without this gate every one of
+        // them placed floating in mid-air. Support
+        // cells are read around the TARGET cell (the
+        // attached cell is target minus the clicked
+        // face offset, which is the clicked block in
+        // the normal non-replaceable case). A bed's
+        // head cell needs support below too.
+        {
+            let below = world.block_name(
+                target.0, target.1 - 1, target.2, dim);
+            let above = world.block_name(
+                target.0, target.1 + 1, target.2, dim);
+            let off = FACE_OFFSETS[face as usize];
+            let attached = world.block_name(
+                target.0 - off.0, target.1 - off.1,
+                target.2 - off.2, dim);
+            let below_solid =
+                entities::is_solid_block_name(&below);
+            let above_solid =
+                entities::is_solid_block_name(&above);
+            let support_ok = placement_support_ok(
+                block_name, face, &below, &above,
+                below_solid,
+                entities::is_solid_block_name(&attached),
+                above_solid, click_pos.1);
+            // Lantern form state from the same decision
+            // the gate just made (ceiling / upper-side
+            // click hangs); without this write the gate
+            // admitted a hanging lantern that rendered
+            // standing and support-popped on air below.
+            let short = block_name.rsplit(':').next()
+                .unwrap_or(block_name);
+            if matches!(short, "lantern" | "soul_lantern")
+                && has_state(block_name, "hanging")
+            {
+                if let Some(hanging) = lantern_hanging(
+                    face, click_pos.1,
+                    below_solid, above_solid)
+                {
+                    set_state(&mut states, "hanging",
+                        StateValue::Int(hanging as i64));
+                }
+            }
+            let partner_ok = match &partner {
+                Some((cell, _))
+                    if block_name == "minecraft:bed" =>
+                {
+                    entities::is_solid_block_name(
+                        &world.block_name(
+                            cell.0, cell.1 - 1, cell.2, dim))
+                }
+                _ => true,
+            };
+            if !support_ok || !partner_ok {
+                return None;
+            }
+        }
+        // Velors entity obstruction for the target and any
+        // partner cell (door/bed/tall plant), using each
+        // cell's exact placed-state collision shape. This
+        // replaces the former player-only unit-cube duplicate.
+        {
+            let mut cells = vec![(
+                target,
+                block_name,
+                states.as_slice(),
+            )];
+            if let Some((cell, partner_states)) = &partner {
+                cells.push((
+                    *cell,
+                    block_name,
+                    partner_states.as_slice(),
+                ));
+            }
+            if !self.placement_unobstructed(addr, dim, &cells) {
+                return None;
+            }
+        }
+        Some((states, partner))
+    }
+
+    /// Resolve a plugin `block.place` rewrite into a concrete
+    /// placement plan. The candidate must be a registered block
+    /// and pass the same orientation/support/obstruction gates
+    /// as a native placement; anything else returns None so the
+    /// caller keeps the original block.
+    fn apply_place_rewrite(
+        &self,
+        addr: SocketAddr,
+        world: &Arc<World>,
+        dim: i32,
+        target: BlockPos,
+        face: i64,
+        click_pos: Vec3,
+        place_ev: &Json,
+        current: &str,
+    ) -> Option<(
+        String,
+        i32,
+        Vec<(String, StateValue)>,
+        Option<(BlockPos, Vec<(String, StateValue)>)>,
+    )> {
+        let candidate = place_block_rewrite(place_ev, current)?;
+        let (states, partner) = self.placement_plan(
+            addr, world, dim, target, face, click_pos, &candidate)?;
+        let runtime = registry().runtime_id(&candidate, &states);
+        Some((candidate, runtime, states, partner))
+    }
+
     fn interact_block(
         &mut self,
         addr: SocketAddr,
@@ -33645,7 +33814,23 @@ impl Game {
                 self.resync_blocks(addr, target);
                 return false;
             }
-            self.set_block_broadcast_in(&world_name, &world, target, dim, &original, runtime);
+            let mut placed_name = original;
+            let mut runtime = runtime;
+            if let Some((candidate, new_runtime, _, partner)) =
+                self.apply_place_rewrite(addr, &world, dim, target,
+                    face, click_pos, &place_ev, &placed_name)
+            {
+                // This path has no container block-entity creation
+                // and writes a single cell; keep the original for
+                // rewrites that need either.
+                if partner.is_none()
+                    && ContainerKind::from_block(&candidate).is_none()
+                {
+                    placed_name = candidate;
+                    runtime = new_runtime;
+                }
+            }
+            self.set_block_broadcast_in(&world_name, &world, target, dim, &placed_name, runtime);
             self.broadcast_level_sound(
                 crate::animations::sound_event::PLACE,
                 (target.0 as f32 + 0.5, target.1 as f32 + 0.5,
@@ -33663,7 +33848,7 @@ impl Game {
             }
             self.fire_plugin_after("block.place", json!({
                 "player": self.plugin_player_json(addr),
-                "block": original, "dimension": dim,
+                "block": placed_name, "dimension": dim,
                 "position": { "x": target.0, "y": target.1,
                               "z": target.2 },
             }));
@@ -33782,8 +33967,24 @@ impl Game {
                 self.resync_blocks(addr, target);
                 return false;
             }
+            let mut placed_name = cell.name.to_string();
+            let mut runtime = runtime;
+            if let Some((candidate, new_runtime, _, partner)) =
+                self.apply_place_rewrite(addr, &world, dim, cell.pos,
+                    face, click_pos, &place_ev, &placed_name)
+            {
+                // Bamboo writes a single stalk cell and creates no
+                // container block entity; keep the original for
+                // rewrites that need either.
+                if partner.is_none()
+                    && ContainerKind::from_block(&candidate).is_none()
+                {
+                    placed_name = candidate;
+                    runtime = new_runtime;
+                }
+            }
             self.set_block_broadcast_in(&world_name, &world, 
-                cell.pos, dim, cell.name, runtime);
+                cell.pos, dim, &placed_name, runtime);
             self.broadcast_level_sound(
                 crate::animations::sound_event::PLACE,
                 (cell.pos.0 as f32 + 0.5, cell.pos.1 as f32 + 0.5,
@@ -33801,7 +34002,7 @@ impl Game {
             }
             self.fire_plugin_after("block.place", json!({
                 "player": self.plugin_player_json(addr),
-                "block": cell.name, "dimension": dim,
+                "block": placed_name, "dimension": dim,
                 "position": {"x": target.0, "y": target.1,
                              "z": target.2},
             }));
@@ -34028,116 +34229,15 @@ impl Game {
             self.resync_blocks(addr, pos);
             return false;
         }
-        let mut states = self.placement_states(addr, &block_name, face, click_pos);
-        // Partner cell for doors/beds/tall plants.
-        let mut partner: Option<(BlockPos, Vec<(String, StateValue)>)> = None;
-        if block_name.ends_with("_door") && has_state(&block_name, "upper_block_bit") {
-            let mut ps = states.clone();
-            set_state(&mut ps, "upper_block_bit", StateValue::Int(1));
-            partner = Some(((target.0, target.1 + 1, target.2), ps));
-        } else if block_name == "minecraft:bed" {
-            let look = self.look_facing(addr);
-            let off = FACE_OFFSETS[look as usize];
-            let mut ps = states.clone();
-            set_state(&mut ps, "head_piece_bit", StateValue::Int(1));
-            partner = Some(((target.0 + off.0, target.1, target.2 + off.2), ps));
-        } else if is_tall_block(&block_name) && has_state(&block_name, "upper_block_bit") {
-            let mut ps = states.clone();
-            set_state(&mut ps, "upper_block_bit", StateValue::Int(1));
-            partner = Some(((target.0, target.1 + 1, target.2), ps));
-        }
-        if let Some((cell, _)) = &partner {
-            if !(lo_y..=hi_y).contains(&cell.1)
-                || !is_replaceable(&world.block_name(cell.0, cell.1, cell.2, dim))
-            {
+        let (mut states, mut partner) = match self.placement_plan(
+            addr, &world, dim, target, face, click_pos, &block_name,
+        ) {
+            Some(plan) => plan,
+            None => {
                 self.resync_blocks(addr, pos);
                 return false;
             }
-        }
-        // Placement-support adoption (items table): a
-        // door/rail/carpet/... needs its sturdy cell
-        // below, a ladder/lever/wall form its attached
-        // face, a plant its soil, a hanging form its
-        // ceiling -- without this gate every one of
-        // them placed floating in mid-air. Support
-        // cells are read around the TARGET cell (the
-        // attached cell is target minus the clicked
-        // face offset, which is the clicked block in
-        // the normal non-replaceable case). A bed's
-        // head cell needs support below too.
-        {
-            let below = world.block_name(
-                target.0, target.1 - 1, target.2, dim);
-            let above = world.block_name(
-                target.0, target.1 + 1, target.2, dim);
-            let off = FACE_OFFSETS[face as usize];
-            let attached = world.block_name(
-                target.0 - off.0, target.1 - off.1,
-                target.2 - off.2, dim);
-            let below_solid =
-                entities::is_solid_block_name(&below);
-            let above_solid =
-                entities::is_solid_block_name(&above);
-            let support_ok = placement_support_ok(
-                &block_name, face, &below, &above,
-                below_solid,
-                entities::is_solid_block_name(&attached),
-                above_solid, click_pos.1);
-            // Lantern form state from the same decision
-            // the gate just made (ceiling / upper-side
-            // click hangs); without this write the gate
-            // admitted a hanging lantern that rendered
-            // standing and support-popped on air below.
-            let short = block_name.rsplit(':').next()
-                .unwrap_or(&block_name);
-            if matches!(short, "lantern" | "soul_lantern")
-                && has_state(&block_name, "hanging")
-            {
-                if let Some(hanging) = lantern_hanging(
-                    face, click_pos.1,
-                    below_solid, above_solid)
-                {
-                    set_state(&mut states, "hanging",
-                        StateValue::Int(hanging as i64));
-                }
-            }
-            let partner_ok = match &partner {
-                Some((cell, _))
-                    if block_name == "minecraft:bed" =>
-                {
-                    entities::is_solid_block_name(
-                        &world.block_name(
-                            cell.0, cell.1 - 1, cell.2, dim))
-                }
-                _ => true,
-            };
-            if !support_ok || !partner_ok {
-                self.resync_blocks(addr, pos);
-                return false;
-            }
-        }
-        // Velors entity obstruction for the target and any
-        // partner cell (door/bed/tall plant), using each
-        // cell's exact placed-state collision shape. This
-        // replaces the former player-only unit-cube duplicate.
-        {
-            let mut cells = vec![(
-                target,
-                block_name.as_str(),
-                states.as_slice(),
-            )];
-            if let Some((cell, partner_states)) = &partner {
-                cells.push((
-                    *cell,
-                    block_name.as_str(),
-                    partner_states.as_slice(),
-                ));
-            }
-            if !self.placement_unobstructed(addr, dim, &cells) {
-                self.resync_blocks(addr, pos);
-                return false;
-            }
-        }
+        };
         // BH wave2 player.bucket_empty (fluid placement
         // site: water/lava/powder-snow bucket -> block).
         let fluid_bucket = matches!(
@@ -34171,6 +34271,14 @@ impl Game {
         {
             self.resync_blocks(addr, target);
             return false;
+        }
+        if let Some((candidate, _, new_states, new_partner)) =
+            self.apply_place_rewrite(addr, &world, dim, target, face,
+                click_pos, &place_ev, &block_name)
+        {
+            block_name = candidate;
+            states = new_states;
+            partner = new_partner;
         }
         let runtime = registry().runtime_id(&block_name, &states);
         self.set_block_broadcast_in(&world_name, &world, target, dim, &block_name, runtime);
@@ -39433,6 +39541,31 @@ fn set_state(states: &mut [(String, StateValue)], key: &str, value: StateValue) 
     if let Some(entry) = states.iter_mut().find(|(k, _)| k == key) {
         entry.1 = value;
     }
+}
+
+/// Plugin `block.place` rewrite target: a registered,
+/// non-air block id (`minecraft:` prefix optional). An
+/// unchanged, unknown or malformed rewrite returns None so
+/// the caller keeps the originally resolved block.
+fn place_block_rewrite(ev: &Json, current: &str) -> Option<String> {
+    let raw = ev.get("block")?.as_str()?;
+    if raw.len() > 256 {
+        return None;
+    }
+    let raw = raw.trim();
+    if raw.is_empty() || raw == current {
+        return None;
+    }
+    let candidate = if raw.contains(':') {
+        raw.to_string()
+    } else {
+        format!("minecraft:{}", raw)
+    };
+    if candidate == current || candidate == "minecraft:air" {
+        return None;
+    }
+    registry().block(&candidate)?;
+    Some(candidate)
 }
 
 fn is_tall_block(name: &str) -> bool {
@@ -56911,5 +57044,61 @@ mod movement_coalescer_tests {
         assert_eq!(batches.len(), 2);
         assert!(Arc::ptr_eq(&batches[0].1[0], &batches[1].1[0]));
         assert!(Arc::ptr_eq(&batches[0].1[0], &actors[0].3));
+    }
+}
+
+#[cfg(test)]
+mod place_rewrite_tests {
+    use super::place_block_rewrite;
+    use serde_json::json;
+
+    #[test]
+    fn block_place_rewrite_validates_registered_blocks() {
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": "stone"}), "minecraft:dirt"),
+            Some("minecraft:stone".to_string()));
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": " minecraft:stone "}),
+                "minecraft:dirt"),
+            Some("minecraft:stone".to_string()));
+        // Unchanged, missing, malformed, unknown and air targets
+        // keep the originally resolved block.
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": "minecraft:stone"}),
+                "minecraft:stone"),
+            None);
+        assert_eq!(
+            place_block_rewrite(&json!({}), "minecraft:stone"),
+            None);
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": 42}), "minecraft:stone"),
+            None);
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": "   "}), "minecraft:stone"),
+            None);
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": "minecraft:not_a_block"}),
+                "minecraft:stone"),
+            None);
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": "air"}), "minecraft:stone"),
+            None);
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": "minecraft:air"}),
+                "minecraft:stone"),
+            None);
+        let long = "a".repeat(257);
+        assert_eq!(
+            place_block_rewrite(
+                &json!({"block": long}), "minecraft:stone"),
+            None);
     }
 }

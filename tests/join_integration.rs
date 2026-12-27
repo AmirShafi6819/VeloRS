@@ -375,6 +375,7 @@ fn simulated_client_joins_and_receives_chunks() {
     ));
     let _ = std::fs::remove_dir_all(&config.data_dir);
     let pack = install_test_pack(&config.data_dir);
+    let rewrite_plugin = install_place_rewrite_plugin(&config.data_dir);
     config.seed_specified = true;
     let handle = pocketrust::start_server(config).expect("server starts");
     let server = SocketAddr::from(([127, 0, 0, 1], handle.local_addr.port()));
@@ -635,7 +636,177 @@ fn simulated_client_joins_and_receives_chunks() {
     });
 
     check_item_use(&mut c);
+    if rewrite_plugin {
+        check_block_place_rewrite(&mut c);
+    }
     handle.shutdown();
+}
+
+fn install_place_rewrite_plugin(data_dir: &std::path::Path) -> bool {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("python3 missing; skipping block.place rewrite plugin check");
+        return false;
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pdir = data_dir.join("plugins").join("place-rewrite");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::copy(
+        root.join("sdk/python/velors.py"),
+        pdir.join("velors.py"),
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("velors-plugin.toml"),
+        r#"
+id = "place-rewrite"
+name = "PlaceRewrite"
+version = "1.0.0"
+api = "^0.1"
+[runtime]
+kind = "subprocess"
+entry = "main.py"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("main.py"),
+        r#"
+from velors import Plugin, on
+
+class PlaceRewrite(Plugin):
+    @on("block.place")
+    def rewrite(self, e):
+        if e.data.get("block") == "minecraft:stone":
+            e.block = "minecraft:diamond_block"
+            # Identity field: server must restore it.
+            e.position = {"x": 99, "y": 99, "z": 99}
+
+if __name__ == "__main__":
+    PlaceRewrite().run()
+"#,
+    )
+    .unwrap();
+    true
+}
+
+fn chat_command(line: &str) -> Vec<u8> {
+    let mut payload = vec![1, 0];
+    for field in ["TestPlayer", line, "", "", ""] {
+        varuint(field.len() as u64, &mut payload);
+        payload.extend_from_slice(field.as_bytes());
+    }
+    packet(0x09, &payload)
+}
+
+fn server_texts(c: &Client) -> Vec<String> {
+    c.packets
+        .iter()
+        .filter(|(id, _, _)| *id == 0x09)
+        .filter_map(|(_, pkt, _)| {
+            pocketrust::packets::parse_text(&pkt[1..])
+                .ok()
+                .map(|text| text.message)
+        })
+        .collect()
+}
+
+fn use_item_click_block(
+    x: i32,
+    y: i32,
+    z: i32,
+    face: i32,
+    click: (f32, f32, f32),
+) -> Vec<u8> {
+    use pocketrust::codec::Writer;
+    let mut w = Writer::new();
+    w.varint(0); // request id, no legacy changed slots
+    w.varuint(2); // UseItem transaction
+    w.varuint(0); // no inventory actions
+    w.varuint(0); // action: ClickBlock
+    w.varuint(0); // trigger
+    w.block_pos(x, y, z);
+    w.varint(face as i64);
+    w.varint(0); // hotbar slot
+    w.varint(0); // empty item wrapper
+    w.vec3(2.5, 4.0, 4.5); // player position
+    w.vec3(click.0, click.1, click.2); // click position
+    w.varuint(0); // block runtime
+    w.varuint(0); // prediction
+    packet(0x1e, &w.finish())
+}
+
+fn update_block_at(pkt: &[u8]) -> Option<((i32, i32, i32), i32)> {
+    let mut r = pocketrust::codec::Reader::new(pkt.get(1..)?);
+    let pos = r.block_pos()?;
+    let runtime = r.varuint()? as i32;
+    Some((pos, runtime))
+}
+
+fn check_block_place_rewrite(c: &mut Client) {
+    c.packets.clear();
+    // Place from a known solid support into empty air near the
+    // player, then let the plugin rewrite stone -> diamond_block.
+    c.send_batch(&[chat_command("/tp TestPlayer 2.5 4.0 4.5")]);
+    c.wait_until("teleport feedback", |c| {
+        server_texts(c).iter().any(|t| t.contains("Teleported"))
+    });
+    c.send_batch(&[chat_command("/setblock 2 3 2 minecraft:stone")]);
+    c.wait_until("setblock support", |c| {
+        server_texts(c).iter().any(|t| {
+            t.contains("Changed the block at 2, 3, 2")
+        })
+    });
+    c.send_batch(&[chat_command("/setblock 2 4 2 minecraft:air")]);
+    c.wait_until("setblock air", |c| {
+        server_texts(c).iter().any(|t| {
+            t.contains("Changed the block at 2, 4, 2")
+        })
+    });
+    c.send_batch(&[chat_command("/clear TestPlayer")]);
+    c.wait_until("clear inventory", |c| {
+        server_texts(c).iter().any(|t| t.contains("Cleared"))
+    });
+    // Select hotbar slot 0 so the given stone is the held item.
+    c.send_batch(&[packet(0x30, &[0, 0, 1])]);
+    c.send_batch(&[chat_command("/give TestPlayer stone 1")]);
+    c.wait_until("give stone", |c| {
+        server_texts(c).iter().any(|t| t.contains("Gave 1"))
+    });
+    let want = pocketrust::registry::registry()
+        .runtime_id("minecraft:diamond_block", &[]);
+    let stone = pocketrust::registry::registry()
+        .runtime_id("minecraft:stone", &[]);
+    c.packets.clear();
+    c.send_batch(&[use_item_click_block(
+        2,
+        3,
+        2,
+        1,
+        (0.5, 1.0, 0.5),
+    )]);
+    c.wait_until("rewritten block update", |c| {
+        c.packets.iter().any(|(id, pkt, _)| {
+            *id == 0x15
+                && update_block_at(pkt)
+                    == Some(((2, 4, 2), want))
+        })
+    });
+    let updates: Vec<((i32, i32, i32), i32)> = c
+        .packets
+        .iter()
+        .filter(|(id, _, _)| *id == 0x15)
+        .filter_map(|(_, pkt, _)| update_block_at(pkt))
+        .filter(|(pos, _)| *pos == (2, 4, 2))
+        .collect();
+    assert!(
+        !updates.iter().any(|(_, runtime)| *runtime == stone),
+        "rewritten placement must not write the original stone: {:?}",
+        updates
+    );
 }
 
 fn give(item: &str) -> Vec<u8> {

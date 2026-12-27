@@ -105,7 +105,7 @@
 //! before/after-wired 66/94, cancellable 189 catalog /
 //! 65 today / 124 not honoured, mutable 144 catalog
 //! events (194 fields) / 59 before-wired (88 fields) /
-//! 53 today (72 fields), with the 14 events / 16 fields
+//! 54 today (73 fields), with the 13 events / 15 fields
 //! whose rewrite is named not-honoured despite a wired
 //! before phase in [`MUTABLE_REWRITE_NOT_HONOURED`]
 //! (per-event `mutable_today` /
@@ -2624,7 +2624,7 @@ pub const EVENT_CATALOG: &[EventDef] = &[
     ev("block.place","block","before|after",true,&["block"],
        "player, block, position, dimension, against, face, item",
        "BlockPlaceEvent / BlockPlaceEvent",true,
-       "WIRED server.rs place path before+after; cancelled honoured, block rewrite NOT honoured yet (integrator TODO)"),
+       "WIRED server.rs place path before+after; cancelled + block rewrite honoured"),
     ev("block.damage","block","before|after",true,&["progress"],
        "player, block, position, progress","BlockDamageEvent / BlockDamageEvent",true,
        "WIRED server.rs attack_block start only (progress 0, never per tick); cancelled=stop_break + crack resync, progress rewrite clamped 0..1 as initial progress; after with final progress"),
@@ -3648,8 +3648,8 @@ pub fn cancellable_today(name: &str) -> bool {
 /// though the before phase is wired (2026-12-16 re-audit of
 /// every before-wired row's `wiring` text; a unit test pins
 /// each row's text as still naming the gap, so this table
-/// cannot silently drift from the catalog). 14 events /
-/// 16 fields. Conditional/path limits (e.g.
+/// cannot silently drift from the catalog). 13 events /
+/// 15 fields. Conditional/path limits (e.g.
 /// `entity.potion_effect` effect on the clear path,
 /// `world.time_skip` skip_amount without a snapshot
 /// previous time, `world.weather_change` on the natural
@@ -3660,7 +3660,6 @@ pub const MUTABLE_REWRITE_NOT_HONOURED: &[(&str, &[&str])] = &[
     ("player.fish", &["xp"]),
     ("player.enchant", &["enchants"]),
     ("player.trade", &["result", "cost"]),
-    ("block.place", &["block"]),
     ("entity.despawn", &["reason"]),
     ("entity.shoot_bow", &["arrow"]),
     ("inventory.craft", &["result"]),
@@ -4036,9 +4035,9 @@ pub fn event_counts() -> (usize, usize, usize, usize) {
 /// Today: unwired 120, before_wired 66, after_wired 94,
 /// cancellable 189 catalog / 65 today / 124 not honoured,
 /// mutable 144 catalog events (194 fields) / 59
-/// before-wired (88 fields) / 53 today (72 fields) /
-/// 85 not before-wired / 14 rewrite-not-honoured events
-/// (16 fields) — all pinned by unit test, none of them
+/// before-wired (88 fields) / 54 today (73 fields) /
+/// 85 not before-wired / 13 rewrite-not-honoured events
+/// (15 fields) — all pinned by unit test, none of them
 /// hand-typed into the payload.
 pub fn event_counts_json() -> Json {
     let (catalog, wired, next, unqueued) = event_counts();
@@ -17863,6 +17862,10 @@ class Demo(Plugin):
     @on("player.quit")
     def quit_before(self, e):
         e.cancelled = True
+    @on("block.place")
+    def place_before(self, e):
+        e.block = "minecraft:diamond_block"
+        e.position = {"x": 99, "y": 99, "z": 99}
     @on("demo.custom")
     def custom(self, e):
         e.answer = 42
@@ -17906,6 +17909,16 @@ entry = "main.py"
         assert_eq!(ev["result"], "minecraft:diamond");
         assert_eq!(ev["cancelled"], true);
         assert_eq!(ev["count"], 4);
+        // block.place: mutable block rewrite honoured, identity
+        // position restored.
+        let ev = mgr.fire_before("block.place", json!({
+            "player": {"id": 1, "name": "Steve"},
+            "block": "minecraft:stone",
+            "position": {"x": 1, "y": 2, "z": 3},
+            "dimension": 0}));
+        assert_eq!(ev["block"], "minecraft:diamond_block");
+        assert_eq!(
+            ev["position"], json!({"x": 1, "y": 2, "z": 3}));
         // Non-cancellable: handler cannot cancel a quit.
         let ev = mgr.fire_before("player.quit", json!({
             "player": {"name": "Steve"}, "reason": "left"}));
@@ -17981,12 +17994,12 @@ entry = "main.py"
         assert_eq!(counts["mutable_catalog_fields"], 194);
         assert_eq!(counts["mutable_before_wired"], 59);
         assert_eq!(counts["mutable_before_wired_fields"], 88);
-        assert_eq!(counts["mutable_today"], 53);
-        assert_eq!(counts["mutable_today_fields"], 72);
+        assert_eq!(counts["mutable_today"], 54);
+        assert_eq!(counts["mutable_today_fields"], 73);
         assert_eq!(counts["mutable_not_before_wired"], 85);
-        assert_eq!(counts["mutable_rewrite_not_honoured"], 14);
+        assert_eq!(counts["mutable_rewrite_not_honoured"], 13);
         assert_eq!(
-            counts["mutable_rewrite_not_honoured_fields"], 16);
+            counts["mutable_rewrite_not_honoured_fields"], 15);
         assert_eq!(counts["mutable_before_wired"].as_u64()
                 .unwrap()
             + counts["mutable_not_before_wired"].as_u64()
@@ -18001,7 +18014,7 @@ entry = "main.py"
         // Per-event mutable_today: fully denied rows are
         // empty, partial rows keep only honoured fields,
         // after-only/unwired/unknown are empty.
-        assert!(mutable_today("block.place").is_empty());
+        assert_eq!(mutable_today("block.place"), vec!["block"]);
         assert!(mutable_today("player.trade").is_empty());
         assert_eq!(mutable_today("player.fish"),
             vec!["catch"]);
