@@ -1,7 +1,6 @@
 velors start video credits
 
-Paper texture: "Layer Texture 2, Paper" by Feodora Umarov, Wikimedia Commons (CC BY).
-Crumpled paper texture: Wikimedia Commons (CC BY).
-Interface icons: Lucide Icons, ISC License. https://lucide.dev
+Cursor icon: Font Awesome Free arrow-pointer, CC BY 4.0.
+https://fontawesome.com/license/free
+
 Fonts: Space Grotesk and JetBrains Mono, SIL Open Font License 1.1.
-Console log: recorded from a real velors run.
