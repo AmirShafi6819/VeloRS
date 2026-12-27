@@ -3400,8 +3400,19 @@ impl Inventory {
     /// leaving alive (drop/death): those keep their id so
     /// `damage_of`/`enchantments_of` still resolve for the
     /// spawned item entity (see `damage` field doc).
-    fn purge_side_data(&mut self, stack: &ItemStack) {
+    /// Destroyed-stack purge for callers outside this module
+    /// (plugin inventory.set_item/set_full_item replacing a
+    /// slot, inventory.clear): alias-aware, call AFTER the
+    /// stack leaves its cell.
+    pub fn purge_destroyed_stack(&mut self, stack: &ItemStack) {
         self.purge_side_data_id(stack.stack_id);
+        // Bundle children carry their own side-table entries.
+        for child in stack.bundle_items() {
+            self.purge_destroyed_stack(child);
+        }
+    }
+    fn purge_side_data(&mut self, stack: &ItemStack) {
+        self.purge_destroyed_stack(stack);
     }
 
     /// Alias-aware purge: a duplicate `stack_id` (grandfathered
@@ -5557,6 +5568,13 @@ impl Inventory {
         // in one request each took a full stack. A fresh
         // CreativeCreate re-stages and resets the budget.
         let mut created_budget: Option<i32> = None;
+        // A drag/distribute request never swaps: a destination
+        // holding a different (or non-mergeable) item is
+        // skipped and its share stays on the cursor, exactly
+        // like vanilla excluding that slot from the split.
+        // Without this, the last drag slot (count >= the
+        // remaining cursor) fell into the click-swap arm.
+        let is_drag = drag_distribution(actions).is_some();
         // Spectator / unknown gamemode: no inventory mutation
         // at this layer either (legacy already rejects). The
         // standalone packet path gates in server.rs, but the
@@ -6358,7 +6376,12 @@ impl Inventory {
                             && !self.has_side_data(d)
                             && !self.has_side_data(&src_stack);
                         if !mergeable {
-                            if from_created {
+                            if is_drag && !from_created {
+                                notes.push(
+                                    "drag onto different item skipped"
+                                        .into());
+                                continue;
+                            } else if from_created {
                                 // creative pick onto an occupied slot
                                 // replaces it
                                 notes.push(format!(
@@ -7937,6 +7960,105 @@ fn padded(stacks: &[Option<ItemStack>], len: usize) -> Vec<Option<ItemStack>> {
     out
 }
 
+/// One vanilla drag/distribute gesture decoded from an
+/// ItemStackRequest: the client splits the cursor stack over
+/// two or more destination slots in a single request (even
+/// split for a left/touch drag, one per slot for a right
+/// drag -- the client computes the per-slot counts, the
+/// server validates/conserves them). `counts[i]` is the
+/// amount destined for `dsts[i]`; the undistributed remainder
+/// stays on the cursor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DragDistribution {
+    pub src: SlotInfo,
+    pub dsts: Vec<SlotInfo>,
+    pub counts: Vec<i32>,
+}
+
+/// Decode a drag/distribute request, or `None` for any other
+/// request shape (a single place is a click, not a drag;
+/// mixed/other actions keep the per-action tolerance of
+/// [`Inventory::apply_stack_actions`]). Vanilla shape only:
+/// at least two place/take/place-in-container moves, all
+/// from the one cursor slot, at least two counts positive
+/// (a zero count is a plugin-mutated drag slot kept for the
+/// response echo), distinct
+/// destinations, none of them the cursor or the staged
+/// creative output. A duplicate destination is not a client
+/// drag shape and falls back to ordinary sequential moves
+/// (still capped by source count and destination room).
+pub fn drag_distribution(
+    actions: &[StackAction],
+) -> Option<DragDistribution> {
+    if actions.len() < 2 {
+        return None;
+    }
+    let mut src: Option<SlotInfo> = None;
+    let mut dsts: Vec<SlotInfo> = Vec::new();
+    let mut counts: Vec<i32> = Vec::new();
+    for action in actions {
+        let StackAction::Move { raw_type, count, src: s, dst } =
+            action
+        else {
+            return None;
+        };
+        if !matches!(raw_type, 0 | 1 | 7) {
+            return None;
+        }
+        if s.container_id != CONTAINER_CURSOR || s.slot != 0 {
+            return None;
+        }
+        match src {
+            None => src = Some(*s),
+            Some(first)
+                if first.container_id != s.container_id
+                    || first.slot != s.slot
+                    || first.dynamic_id != s.dynamic_id =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        if dst.container_id == CONTAINER_CURSOR
+            || is_created_container(dst.container_id)
+            || dsts.iter().any(|d: &SlotInfo| {
+                d.container_id == dst.container_id
+                    && d.slot == dst.slot
+                    && d.dynamic_id == dst.dynamic_id
+            })
+        {
+            return None;
+        }
+        dsts.push(*dst);
+        counts.push(i32::from(*count));
+    }
+    if counts.iter().filter(|c| **c > 0).count() < 2 {
+        return None;
+    }
+    Some(DragDistribution { src: src?, dsts, counts })
+}
+
+/// Conservation clamp for a (possibly plugin-rewritten) drag
+/// distribution: each count is clamped to `0..=255` (the wire
+/// action count) and the running total to the source stack,
+/// in slot order, so a rewrite can redistribute or shrink
+/// the split but can never mint items or overdraw the
+/// cursor. Destination room / slot-type / mergeability are
+/// still enforced per slot at apply time, with any
+/// unplaceable remainder staying on the cursor.
+pub fn clamp_drag_counts(
+    requested: &[i64],
+    source_count: i32,
+) -> Vec<i32> {
+    let mut remaining = source_count.max(0);
+    requested.iter().map(|c| {
+        let want = (*c).clamp(0, 255) as i32;
+        let give = want.min(remaining);
+        remaining -= give;
+        give
+    }).collect()
+}
+
 /// Result of applying one ItemStackRequest.
 #[derive(Clone, Debug)]
 pub struct StackRequestOutcome {
@@ -8553,6 +8675,149 @@ mod tests {
         }]));
         assert_eq!(out.response.result, 0);
         assert!(!out.notes.is_empty());
+    }
+
+    fn drag_move(count: u8, dst: SlotInfo) -> StackAction {
+        StackAction::Move {
+            raw_type: 1,
+            count,
+            src: info(CONTAINER_CURSOR, 0),
+            dst,
+        }
+    }
+
+    #[test]
+    fn drag_distribution_shape() {
+        let drag = vec![
+            drag_move(10, info(CONTAINER_HOTBAR, 0)),
+            drag_move(10, info(CONTAINER_HOTBAR, 1)),
+            drag_move(10, info(CONTAINER_INVENTORY, 9)),
+        ];
+        let dist = drag_distribution(&drag).unwrap();
+        assert_eq!(dist.counts, vec![10, 10, 10]);
+        assert_eq!(dist.dsts.len(), 3);
+        // A single place is a click, not a drag.
+        assert!(drag_distribution(&drag[..1]).is_none());
+        // Duplicate destination / non-cursor source / mixed
+        // actions are not the vanilla drag shape.
+        assert!(drag_distribution(&[
+            drag_move(5, info(CONTAINER_HOTBAR, 0)),
+            drag_move(5, info(CONTAINER_HOTBAR, 0)),
+        ]).is_none());
+        assert!(drag_distribution(&[
+            StackAction::Move {
+                raw_type: 1, count: 5,
+                src: info(CONTAINER_HOTBAR, 3),
+                dst: info(CONTAINER_HOTBAR, 0),
+            },
+            drag_move(5, info(CONTAINER_HOTBAR, 1)),
+        ]).is_none());
+        assert!(drag_distribution(&[
+            drag_move(5, info(CONTAINER_HOTBAR, 0)),
+            StackAction::Drop {
+                count: 1,
+                src: info(CONTAINER_CURSOR, 0),
+                randomly: false,
+            },
+        ]).is_none());
+        // A plugin-zeroed slot stays part of the drag.
+        assert!(drag_distribution(&[
+            drag_move(0, info(CONTAINER_HOTBAR, 0)),
+            drag_move(5, info(CONTAINER_HOTBAR, 1)),
+            drag_move(5, info(CONTAINER_HOTBAR, 2)),
+        ]).is_some());
+    }
+
+    #[test]
+    fn drag_counts_conservation_clamp() {
+        // Rewrite can redistribute/shrink, never mint or
+        // overdraw the cursor; total clamps in slot order.
+        assert_eq!(clamp_drag_counts(&[30, 30, 30], 64),
+            vec![30, 30, 4]);
+        assert_eq!(clamp_drag_counts(&[-5, 0, 10], 64),
+            vec![0, 0, 10]);
+        assert_eq!(clamp_drag_counts(&[999], 64), vec![64]);
+        assert_eq!(clamp_drag_counts(&[10, 10], 0), vec![0, 0]);
+    }
+
+    #[test]
+    fn drag_split_across_slots_conserves() {
+        // Vanilla even split: 30 on the cursor over 3 empty
+        // slots, remainder (here 0) stays on the cursor.
+        let mut inv = Inventory::new(0);
+        inv.cursor = Some(ItemStack::new("minecraft:stone", 30, 0));
+        inv.apply_stack_request(&req(vec![
+            drag_move(10, info(CONTAINER_HOTBAR, 0)),
+            drag_move(10, info(CONTAINER_HOTBAR, 1)),
+            drag_move(10, info(CONTAINER_INVENTORY, 9)),
+        ]));
+        for slot in [0, 1, 9] {
+            assert_eq!(
+                inv.inventory[slot].as_ref().unwrap().count, 10);
+        }
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.count_item("minecraft:stone"), 30);
+
+        // Right-drag shape (one per slot) + merge into a
+        // same-item slot capped by room: the unplaceable
+        // share stays on the cursor, nothing is minted.
+        let mut inv = Inventory::new(0);
+        inv.cursor = Some(ItemStack::new("minecraft:stone", 10, 0));
+        inv.inventory[0] =
+            Some(ItemStack::new("minecraft:stone", 63, 0));
+        inv.apply_stack_request(&req(vec![
+            drag_move(5, info(CONTAINER_HOTBAR, 0)),
+            drag_move(5, info(CONTAINER_HOTBAR, 1)),
+        ]));
+        assert_eq!(inv.inventory[0].as_ref().unwrap().count, 64);
+        assert_eq!(inv.inventory[1].as_ref().unwrap().count, 5);
+        assert_eq!(inv.cursor.as_ref().unwrap().count, 4);
+        assert_eq!(inv.count_item("minecraft:stone"), 69); // +4 cursor = 73
+    }
+
+    #[test]
+    fn drag_never_swaps_onto_different_item() {
+        // Last drag slot count == remaining cursor used to
+        // fall into the click-swap arm: dirt landed on the
+        // cursor. Vanilla drag excludes that slot instead.
+        let mut inv = Inventory::new(0);
+        inv.cursor = Some(ItemStack::new("minecraft:stone", 10, 0));
+        inv.inventory[1] =
+            Some(ItemStack::new("minecraft:dirt", 7, 0));
+        let out = inv.apply_stack_request(&req(vec![
+            drag_move(5, info(CONTAINER_HOTBAR, 0)),
+            drag_move(5, info(CONTAINER_HOTBAR, 1)),
+        ]));
+        assert_eq!(inv.inventory[0].as_ref().unwrap().count, 5);
+        assert_eq!(inv.inventory[1].as_ref().unwrap().name,
+            "minecraft:dirt");
+        assert_eq!(inv.inventory[1].as_ref().unwrap().count, 7);
+        let cursor = inv.cursor.as_ref().unwrap();
+        assert_eq!(cursor.name, "minecraft:stone");
+        assert_eq!(cursor.count, 5);
+        assert!(out.notes.iter()
+            .any(|n| n.contains("drag onto different item")),
+            "{:?}", out.notes);
+        assert_eq!(inv.count_item("minecraft:stone"), 5); // +5 cursor
+        assert_eq!(inv.count_item("minecraft:dirt"), 7);
+    }
+
+    #[test]
+    fn drag_overdraw_caps_at_cursor() {
+        // Malicious/stale split summing past the cursor:
+        // slots fill in order, total never exceeds source.
+        let mut inv = Inventory::new(0);
+        inv.cursor = Some(ItemStack::new("minecraft:stone", 12, 0));
+        inv.apply_stack_request(&req(vec![
+            drag_move(10, info(CONTAINER_HOTBAR, 0)),
+            drag_move(10, info(CONTAINER_HOTBAR, 1)),
+            drag_move(10, info(CONTAINER_HOTBAR, 2)),
+        ]));
+        assert_eq!(inv.inventory[0].as_ref().unwrap().count, 10);
+        assert_eq!(inv.inventory[1].as_ref().unwrap().count, 2);
+        assert!(inv.inventory[2].is_none());
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.count_item("minecraft:stone"), 12);
     }
 
     #[test]
@@ -14773,7 +15038,7 @@ mod tests_bh_has_enchantments_probe {
         inv.enchantments
             .insert(0, vec![("sharpness".into(), 5)]);
         let template =
-            ItemStack::with_id("minecraft:diamond_sword".into(), 1, 0, 0);
+            ItemStack::with_id("minecraft:diamond_sword".to_string(), 1, 0, 0);
         assert!(!inv.has_enchantments(&template));
         assert!(!inv.has_enchant_damage_side_data(&template));
         assert!(inv.enchantments_of(&template).is_empty());

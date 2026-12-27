@@ -3422,7 +3422,7 @@ const BLUE_ICE_ORIGIN_SCAN_STRIDE: usize = 73;
 /// materialised all 512 candidates per origin chunk
 /// even when the anchor itself won).
 #[cfg(all(test, feature = "g1-tests"))]
-fn blue_ice_candidate_origins(
+pub(crate) fn blue_ice_candidate_origins(
     ocx: i32,
     ocz: i32,
     anchor: [i32; 3],

@@ -13830,6 +13830,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "g6-tests")]
     fn bh_decoration_spring_attempts() {
         use crate::live48::spring::{
             SpringConfig, SpringFluid,

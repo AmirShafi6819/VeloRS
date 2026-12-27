@@ -112,7 +112,7 @@
 //! runtime-id encoder behind
 //! block-network-ids-are-hashes=false.
 //!
-//! Full-key census (150 PROPERTIES, re-grepped this lane
+//! Full-key census (154 PROPERTIES, re-grepped this lane
 //! src/ outside this file, field + typed-getter uses):
 //! every key reaches a consumer except the five above.
 //! `flat-biome` / `checkerboard-biomes` are routed by
@@ -992,7 +992,7 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 27] = [
 /// sums to its whole (25 BDS = 14 parse-only + 5
 /// unconsumed + 6 wired/excluded; 35 gamerules = 6
 /// parse-only + 29 live, 7 veto disjoint from the
-/// census; 150 = 27 census + 123 excluded; 22
+/// census; 154 = 27 census + 127 excluded; 22
 /// restart = 1 BDS + 21 non-BDS, disjoint from the
 /// census), and every deliberately excluded key
 /// (wired BDS six, reverse-class five, difficulty,
@@ -1126,7 +1126,7 @@ const _: () = {
         true
     }
     // Literal counts named in the module census prose.
-    assert!(PROPERTIES.len() == 150);
+    assert!(PROPERTIES.len() == 154);
     assert!(BDS_KEYS.len() == 25);
     assert!(BDS_RESTART_KEYS.len() == 1);
     assert!(BDS_KEYS.len() - BDS_RESTART_KEYS.len() == 24);
@@ -1255,12 +1255,12 @@ const _: () = {
             - CONFIG_VETO_GAMERULE_KEYS.len()
             == 28
     );
-    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 123);
-    assert!(RESTART_PROPERTIES.len() == 23);
+    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 127);
+    assert!(RESTART_PROPERTIES.len() == 27);
     assert!(
         intersection_count(RESTART_PROPERTIES, &BDS_KEYS) == 1
     );
-    assert!(RESTART_PROPERTIES.len() - 1 == 22);
+    assert!(RESTART_PROPERTIES.len() - 1 == 26);
     assert!(disjoint(
         RESTART_PROPERTIES,
         &ALL_PARSE_ONLY_KEYS
@@ -1433,7 +1433,7 @@ const _: () = {
         );
         i += 1;
     }
-    // 150 PROPERTIES = 27 census + 123 excluded,
+    // 154 PROPERTIES = 27 census + 127 excluded,
     // counted elementwise over PROPERTIES itself, so
     // the census cannot trade a member for a
     // non-property or a duplicate and keep the sum.
@@ -1446,7 +1446,7 @@ const _: () = {
         i += 1;
     }
     assert!(in_census == 27);
-    assert!(PROPERTIES.len() - in_census == 123);
+    assert!(PROPERTIES.len() - in_census == 127);
     // The one BDS restart key is server-portv6 by
     // name (already pinned wired + restart above),
     // not merely some single BDS key.
@@ -2067,6 +2067,13 @@ pub struct Config {
     pub packet_log: bool,
     pub console_tty: bool,
     pub console_enabled: bool,
+    // -- RCON remote console (src/rcon.rs): off by
+    // default, loopback bind by default, listener built
+    // once at startup (restart-only keys).
+    pub rcon_enabled: bool,
+    pub rcon_port: u16,
+    pub rcon_password: String,
+    pub rcon_bind_address: String,
     // -- Network
     pub max_packet_size: usize,
     // -- World
@@ -2276,6 +2283,10 @@ impl Default for Config {
             packet_log: false,
             console_tty: true,
             console_enabled: true,
+            rcon_enabled: false,
+            rcon_port: 25575,
+            rcon_password: String::new(),
+            rcon_bind_address: "127.0.0.1".into(),
             max_packet_size: 1048576,
             initial_time_of_day: 6000,
             port: 19132,
@@ -2445,6 +2456,10 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Storage & logging", "entity-persistence", "Persist villagers, tamed/named/leashed/saddled and structure mobs in world snapshots (plain natural spawns still despawn)."),
     ("Storage & logging", "world-lock", "Refuse to start if another velors instance already holds this data directory (velors.lock); prevents two servers corrupting one world. The lock is taken once at startup; changing it needs a restart."),
     ("Storage & logging", "persistence-format", "both | nbt | kv. both (default) writes legacy KV text plus Velors-harmonized Bedrock NBT side by side (players/<name>-<uuid8>.txt + .nbt; worlds/<level>/level-state.nbt: time/weather/gamerules/spawn). Loads try NBT first, then KV, each only when the format allows it. NOTE: the KV snapshot set (containers/entities/block-edits) always writes even in nbt mode; it has no NBT form yet."),
+    ("Network", "enable-rcon", "Source RCON remote console (vanilla protocol, TCP). Default false: no socket opens. true also requires rcon.password (8+ chars) or RCON refuses to start; commands run as the trusted console and fire the server.remote_command plugin event. RCON is plaintext on the wire -- keep the loopback bind or put it behind a VPN/firewall. Needs a restart."),
+    ("Network", "rcon.port", "TCP port for RCON when enable-rcon=true (vanilla 25575). Needs a restart."),
+    ("Network", "rcon.password", "RCON password (required, 8+ chars, when enable-rcon=true). Never logged. Needs a restart."),
+    ("Network", "rcon.bind-address", "RCON bind address (default 127.0.0.1 loopback only; 0.0.0.0 exposes the plaintext remote console to the network). Needs a restart."),
     ("Network", "max-packet-size", "Largest accepted game packet in bytes; bigger packets are dropped (clamped 1024-67108864)."),
     ("Network", "server-port", "UDP port to listen on (BDS vanilla 19132; 0 falls back to 19132). Changing it needs a restart."),
     ("Network", "server-ip", "Bind address; empty = all interfaces (0.0.0.0). Needs a restart."),
@@ -2502,6 +2517,10 @@ pub const RESTART_PROPERTIES: &[&str] = &[
     // with its own config; pin + report instead.
     "console-enabled",
     "console-tty",
+    "enable-rcon",
+    "rcon.port",
+    "rcon.password",
+    "rcon.bind-address",
     "entity-threads",
     // Engine swap mid-world would mix two generators'
     // terrain in one world; pinned on /reload like the
@@ -3301,6 +3320,10 @@ impl Config {
             "packet-log" => effective.packet_log.to_string(),
             "console-tty" => effective.console_tty.to_string(),
             "console-enabled" => effective.console_enabled.to_string(),
+            "enable-rcon" => effective.rcon_enabled.to_string(),
+            "rcon.port" => effective.rcon_port.to_string(),
+            "rcon.password" => effective.rcon_password.clone(),
+            "rcon.bind-address" => effective.rcon_bind_address.clone(),
             "max-packet-size" => effective.max_packet_size.to_string(),
             "initial-time-of-day" => effective.initial_time_of_day.to_string(),
             "server-port" => effective.port.to_string(),
@@ -3555,6 +3578,15 @@ impl Config {
             "packet-log" => { self.packet_log = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
             "console-tty" => { self.console_tty = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
             "console-enabled" => { self.console_enabled = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
+            "enable-rcon" => { self.rcon_enabled = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
+            "rcon.port" => { self.rcon_port = v.parse().map_err(|_| bad(key, v, "u16"))?; }
+            "rcon.password" => { self.rcon_password = v.to_string(); }
+            "rcon.bind-address" => {
+                if v.parse::<std::net::IpAddr>().is_err() {
+                    return Err(bad(key, v, "IP address"));
+                }
+                self.rcon_bind_address = v.to_string();
+            }
             "max-packet-size" => { self.max_packet_size = v.parse().map_err(|_| bad(key, v, "usize"))?; }
             "initial-time-of-day" => { self.initial_time_of_day = v.parse().map_err(|_| bad(key, v, "i64"))?; }
             "server-port" => { self.port = v.parse().map_err(|_| bad(key, v, "u16"))?; }
@@ -4130,7 +4162,7 @@ impl Config {
         out.push_str("# non-default value below is named on load/reload, not dropped.\n");
         // One clamped snapshot for the whole file:
         // value_of(key) here re-cloned and re-clamped
-        // the entire Config for each of the 150 keys.
+        // the entire Config for each of the 154 keys.
         let (effective, bds) = self.effective_snapshot();
         let mut section = "";
         for (sec, key, comment) in PROPERTIES {
@@ -4644,6 +4676,12 @@ fn canonical_key(key: &str) -> String {
         "spawn-bonus-chest" => "bonus-chest".to_string(),
         "enable-command-block" =>
             "command-blocks-enabled".to_string(),
+        // rcon.* dotted keys: underscore/hyphen spellings
+        // (rcon_port folds to rcon-port above) name the
+        // same property.
+        "rcon-port" => "rcon.port".to_string(),
+        "rcon-password" => "rcon.password".to_string(),
+        "rcon-bind-address" => "rcon.bind-address".to_string(),
         "modules.generation" => "generation-enabled".to_string(),
         "generation-engine" | "generation.engine"
         | "world-generator" => "worldgenerator".to_string(),
@@ -5312,7 +5350,8 @@ impl Config {
             &mut sources,
         );
         for (_, key, _) in PROPERTIES {
-            let env = key.to_ascii_uppercase().replace('-', "_");
+            let env = key.to_ascii_uppercase().replace('-', "_")
+                .replace('.', "_"); // rcon.port -> VELORS_RCON_PORT
             apply_one(self, &env, key, &mut errors, &mut sources);
         }
         for (env, key) in [
@@ -5562,6 +5601,10 @@ impl Config {
         // process did not actually start with.
         fresh.console_enabled = self.console_enabled;
         fresh.console_tty = self.console_tty;
+        fresh.rcon_enabled = self.rcon_enabled;
+        fresh.rcon_port = self.rcon_port;
+        fresh.rcon_password = self.rcon_password.clone();
+        fresh.rcon_bind_address = self.rcon_bind_address.clone();
         fresh.initial_time_of_day = self.initial_time_of_day;
         fresh.plugins_enabled = self.plugins_enabled;
         fresh.world_lock = self.world_lock;
@@ -9427,6 +9470,11 @@ mod tests {
             ("worker-threads", "3", "4"),
             ("world-lock", "false", "true"),
             ("worldgenerator", "java", "bedrock"),
+            ("mobai", "java", "bedrock"),
+            ("enable-rcon", "true", "false"),
+            ("rcon.port", "25576", "25577"),
+            ("rcon.password", "running-password", "file-password"),
+            ("rcon.bind-address", "127.0.0.1", "127.0.0.2"),
         ];
         let mut table_keys: Vec<&str> =
             rows.iter().map(|(k, _, _)| *k).collect();
@@ -9809,7 +9857,7 @@ mod tests {
         }
         // Overlap with the parse-only census is
         // exactly the six forwarded-but-unenforced
-        // gamerules; census stays 27/150. Order here
+        // gamerules; census stays 27/154. Order here
         // is GAMERULE_PROPERTY_KEYS/PROPERTIES order
         // (function-command-limit precedes
         // spawn-radius there), not census order.
@@ -9997,7 +10045,7 @@ mod tests {
         // must still render as the effective canonical
         // value for every key, not just BDS/persistence:
         // the rendered file re-parses with no errors and
-        // to exactly the same value_of for all 150 keys.
+        // to exactly the same value_of for all 154 keys.
         let mut c = Config::default();
         c.server_ip = "localhost".into();
         c.log_level = "banana".into();

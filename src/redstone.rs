@@ -1494,6 +1494,35 @@ pub fn is_device(name: &str) -> bool {
         || short == "trapdoor" || short.ends_with("_fence_gate")
         || short == "fence_gate"
 }
+/// Device cells whose input current the plugin power
+/// gate ([`PowerGate`]) may cancel/rewrite: exactly
+/// the `is_device` kinds whose arm in
+/// `recompute_depth` acts on the gated `input` value.
+/// Excluded, because their arm recomputes or ignores
+/// that value and a gate verdict would be a lie:
+/// doors/trapdoors/fence gates (combined two-half
+/// input), powered/activator rails (the propagation
+/// set computed before the device loop), chain
+/// command blocks and mob heads (no input arm).
+/// Torches and diodes are not devices here either:
+/// their arms read the attachment / back-and-side
+/// inputs, not this cell's input. Wire cells feeding
+/// any of those still fire, and a directly-adjacent
+/// source powering an excluded kind with no wire
+/// between fires nothing -- named in the plugin
+/// catalog row.
+pub fn power_gate_device(short: &str, name: &str) -> bool {
+    is_device(name)
+        && !is_door(short)
+        && !short.ends_with("_trapdoor")
+        && short != "trapdoor"
+        && !short.ends_with("_fence_gate")
+        && short != "fence_gate"
+        && !matches!(short, "golden_rail" | "activator_rail"
+            | "chain_command_block" | "dragon_head"
+            | "piglin_head")
+}
+
 /// `Effect::Custom` payload for a command-block execution
 /// request (impulse rising edge, repeating every powered tick;
 /// chain blocks are triggered by their predecessor, not power,
@@ -2233,6 +2262,201 @@ impl Pending {
     }
 }
 
+/// One vanilla power-current change at one cell, as
+/// computed by the native graph in `recompute_depth`
+/// (plugin `block.redstone_change` funnel): a wire
+/// cell's current, or a device cell's input current
+/// where that input is the value its arm acts on.
+/// `old_current` is the last applied (gated) current,
+/// `new_current` the vanilla-computed current before
+/// any plugin gate. Only constructed when a gate is
+/// armed, and only when the two differ, so the
+/// no-listener path allocates nothing and a steady
+/// circuit fires nothing per tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PowerChange {
+    pub dim: i32,
+    pub pos: Pos,
+    /// Full Bedrock block name at the cell.
+    pub block: String,
+    pub old_current: i32,
+    pub new_current: i32,
+}
+
+/// Plugin gate over [`PowerChange`]s, threaded from
+/// the coordinator entry points (`*_gated`) down to
+/// the one funnel in `recompute_depth`. `Off` is the
+/// vanilla path exactly: no change records are built.
+/// `On` is called once per changed cell before the
+/// new current is applied (wire state/cache, weak
+/// power and device arms all read the gated value):
+/// `None` cancels the change (the cell keeps
+/// `old_current`), `Some(v)` applies `v` clamped to
+/// 0..=15 as the cell's current for this recompute.
+/// Neighbouring wire decay is NOT re-relaxed after a
+/// gate rewrite in the same recompute -- each wire
+/// cell is gated on its own vanilla current, so a
+/// plugin that wants a whole run held must cancel
+/// each cell it is offered (it is offered every
+/// changed cell). While the Velors bridge is attached
+/// the bridge owns the signal graph and no gate call
+/// happens at all (named in the plugin catalog row).
+pub enum PowerGate<'a> {
+    Off,
+    On(&'a mut dyn FnMut(&PowerChange) -> Option<i32>),
+}
+
+impl PowerGate<'_> {
+    /// Shorter-lived reborrow for recursive calls.
+    pub fn reborrow(&mut self) -> PowerGate<'_> {
+        match self {
+            PowerGate::Off => PowerGate::Off,
+            PowerGate::On(f) => PowerGate::On(&mut **f),
+        }
+    }
+    pub fn is_armed(&self) -> bool {
+        matches!(self, PowerGate::On(_))
+    }
+    /// Final current for one change: vanilla when
+    /// `Off` or unchanged, else the gate's verdict
+    /// (`None` = keep old, `Some` clamped 0..=15).
+    fn apply(&mut self, dim: i32, pos: Pos, block: &str,
+             old_current: i32, new_current: i32) -> i32 {
+        if old_current == new_current {
+            return new_current;
+        }
+        match self {
+            PowerGate::Off => new_current,
+            PowerGate::On(f) => {
+                let change = PowerChange {
+                    dim, pos, block: block.to_string(),
+                    old_current, new_current,
+                };
+                f(&change)
+                    .map(|v| v.clamp(0, 15))
+                    .unwrap_or(old_current)
+            }
+        }
+    }
+}
+
+/// One block a piston move will carry, peeked before
+/// any world write (lane 51): source cell + full
+/// Bedrock block name as it sits there now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PistonMovedBlock {
+    pub pos: Pos,
+    pub block: String,
+}
+
+/// Peeked piston move offered to the plugin gate
+/// ([`PistonGate`]) before the move is applied:
+/// `blocks` is the exact moved set `collect_push`
+/// computed (vanilla 12-block limit, sticky pull,
+/// slime/honey adhesion all already resolved), in
+/// collect order. Empty for a head extending into
+/// air / a breakable cell, a plain retract, or a
+/// sticky retract whose pull is jammed or absent.
+/// A jammed extension (immovable / over the limit)
+/// never builds a plan: vanilla does not move, so
+/// no gate call happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PistonMovePlan {
+    pub dim: i32,
+    pub pos: Pos,
+    /// Piston facing id 0..=5 (not the pull travel
+    /// direction), matching the moving-block cue.
+    pub facing: i64,
+    pub extending: bool,
+    pub sticky: bool,
+    pub blocks: Vec<PistonMovedBlock>,
+}
+
+/// Plugin gate over piston moves, threaded from
+/// `tick_gated` down to `fire_due_piston_moves` /
+/// `piston_set_gated` -- the only production move
+/// path (every other entry only schedules via the
+/// delay queue). `Off` is the vanilla path exactly:
+/// no plan is built. `On` is called once per move
+/// that will actually happen, after the moved set
+/// is peeked and before any world write (head,
+/// carried blocks, breakable destruction, sound,
+/// moving-block descriptors): `None` cancels the
+/// whole move (piston keeps its current state, no
+/// block moves, no descriptor/cue/after, and the
+/// blocked-extension retry is NOT armed -- the next
+/// recompute at a changed power level re-offers it,
+/// so a cancelling handler is not re-fired every
+/// 2 ticks while power merely stays on);
+/// `Some(kept)` applies the move carrying only the
+/// kept source cells, validated by
+/// [`validate_piston_kept`]. While the bridge is
+/// attached+ready it owns piston timing and no gate
+/// call happens at all (same named limit as
+/// [`PowerGate`]).
+pub enum PistonGate<'a> {
+    Off,
+    On(&'a mut dyn FnMut(&PistonMovePlan) -> Option<Vec<Pos>>),
+}
+
+impl PistonGate<'_> {
+    /// Shorter-lived reborrow for recursive calls.
+    pub fn reborrow(&mut self) -> PistonGate<'_> {
+        match self {
+            PistonGate::Off => PistonGate::Off,
+            PistonGate::On(f) => PistonGate::On(&mut **f),
+        }
+    }
+    pub fn is_armed(&self) -> bool {
+        matches!(self, PistonGate::On(_))
+    }
+}
+
+/// Validate a gate `blocks` rewrite: `kept` may
+/// only drop cells from the peeked plan (invented
+/// or duplicate cells are dropped, plan order is
+/// kept), and the kept set must be destination-
+/// closed -- every kept block's destination is
+/// either vacated by another kept block or was
+/// already clearable (air/fluid/replaceable/a
+/// breakable the move destroys/the retracting
+/// head cell), never a plan block that stays put,
+/// which the carried block would overwrite. An
+/// extending head cell that holds a plan block
+/// must likewise be vacated. A rewrite that
+/// breaks either rule is ignored whole and the
+/// vanilla plan applies (the handler that wants
+/// no move at all cancels instead). Breakable
+/// cells are destroyed only where a kept block (or
+/// the extending head) actually lands.
+pub fn validate_piston_kept(
+    plan: &[Pos], kept: &[Pos], travel: Pos,
+    head_cell: Option<Pos>,
+) -> Vec<Pos> {
+    let kept: Vec<Pos> = plan.iter().copied()
+        .filter(|p| kept.contains(p)).collect();
+    let closed = kept.iter().all(|p| {
+        let dest = add(*p, travel);
+        !plan.contains(&dest) || kept.contains(&dest)
+    }) && head_cell.map_or(true, |h| {
+        !plan.contains(&h) || kept.contains(&h)
+    });
+    if closed { kept } else { plan.to_vec() }
+}
+
+/// Outcome of one gated piston move: `Blocked` is
+/// the vanilla no-move (already in target state,
+/// jammed extension) whose powered retry the delay
+/// scheduler arms; `Cancelled` is the plugin gate
+/// refusing a move that would have happened, which
+/// must not arm that retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PistonSetOutcome {
+    Applied,
+    Blocked,
+    Cancelled,
+}
+
 pub struct RedstoneEngine {
     /// Last computed wire power per cell.
     wire_power: HashMap<(i32, Pos), i32>,
@@ -2655,6 +2879,17 @@ impl RedstoneEngine {
                      effects: &mut Vec<Effect>)
         -> Option<LeverEdge>
     {
+        self.set_lever_gated(world, dim, pos, on, now,
+                             effects, &mut PowerGate::Off)
+    }
+    /// [`Self::set_lever`] with a plugin power gate
+    /// (see [`PowerGate`]).
+    pub fn set_lever_gated(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, on: bool, now: u64,
+        effects: &mut Vec<Effect>, gate: &mut PowerGate<'_>)
+        -> Option<LeverEdge>
+    {
         let view = world.block(dim, pos);
         if view.short() != "lever" {
             return None;
@@ -2678,7 +2913,9 @@ impl RedstoneEngine {
         }
         let attached = lever_attached(pos, &view);
         world.set_block(dim, pos, &lever_with_state(&view, on));
-        self.on_block_changed(world, dim, pos, now, effects);
+        self.on_block_changed_gated(world, dim, pos, now,
+                                    effects,
+                                    &mut gate.reborrow());
         Some(LeverEdge { dim, pos, on, attached, tick: now })
     }
     /// Edge-triggered lever toggle: [`Self::set_lever`]
@@ -2689,12 +2926,24 @@ impl RedstoneEngine {
                         effects: &mut Vec<Effect>)
         -> Option<LeverEdge>
     {
+        self.toggle_lever_gated(world, dim, pos, now,
+                                effects,
+                                &mut PowerGate::Off)
+    }
+    /// [`Self::toggle_lever`] with a plugin power gate.
+    pub fn toggle_lever_gated(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, now: u64, effects: &mut Vec<Effect>,
+        gate: &mut PowerGate<'_>)
+        -> Option<LeverEdge>
+    {
         let view = world.block(dim, pos);
         if view.short() != "lever" {
             return None;
         }
-        self.set_lever(world, dim, pos, !lever_on(&view),
-                       now, effects)
+        self.set_lever_gated(world, dim, pos,
+                             !lever_on(&view), now, effects,
+                             &mut gate.reborrow())
     }
 
     /// External source change: button press (with pulse length),
@@ -2743,6 +2992,15 @@ impl RedstoneEngine {
     pub fn set_source(&mut self, world: &mut dyn BlockWorld, dim: i32,
                       pos: Pos, signal: i32, pulse_ticks: u64, now: u64,
                       effects: &mut Vec<Effect>) {
+        self.set_source_gated(world, dim, pos, signal,
+                              pulse_ticks, now, effects,
+                              &mut PowerGate::Off)
+    }
+    /// [`Self::set_source`] with a plugin power gate.
+    pub fn set_source_gated(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, signal: i32, pulse_ticks: u64, now: u64,
+        effects: &mut Vec<Effect>, gate: &mut PowerGate<'_>) {
         let view = world.block(dim, pos);
         // BH wave29: clamp once, up front -- a
         // negative signal is a clear everywhere
@@ -2784,7 +3042,8 @@ impl RedstoneEngine {
             if out != view {
                 world.set_block(dim, pos, &out);
             }
-            self.recompute(world, dim, pos, now, effects);
+            self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
             return;
         }
         // BH wave30 identity: a non-owner cell
@@ -2812,7 +3071,8 @@ impl RedstoneEngine {
             self.pending.retain(|pd| !(
                 pd.kind == PendingKind::SourceOff
                     && pd.dim == dim && pd.pos == pos));
-            self.recompute(world, dim, pos, now, effects);
+            self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
             return;
         }
         // Target re-hit (BH wave23): Velors
@@ -2975,7 +3235,8 @@ impl RedstoneEngine {
                 world.set_block(dim, pos, &out);
             }
         }
-        self.recompute(world, dim, pos, now, effects);
+        self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
     }
 
     /// Pressure-plate occupancy report from the entity tick.
@@ -2985,6 +3246,15 @@ impl RedstoneEngine {
     pub fn plate_update(&mut self, world: &mut dyn BlockWorld,
                         dim: i32, pos: Pos, entities: i32, living: i32,
                         now: u64, effects: &mut Vec<Effect>) {
+        self.plate_update_gated(world, dim, pos, entities,
+                                living, now, effects,
+                                &mut PowerGate::Off)
+    }
+    /// [`Self::plate_update`] with a plugin power gate.
+    pub fn plate_update_gated(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, entities: i32, living: i32, now: u64,
+        effects: &mut Vec<Effect>, gate: &mut PowerGate<'_>) {
         let view = world.block(dim, pos);
         let s = view.short();
         if !s.ends_with("_pressure_plate") {
@@ -2998,7 +3268,8 @@ impl RedstoneEngine {
             self.plate_until.remove(&(dim, pos));
             self.plate_last_report.remove(&(dim, pos));
             if stale > 0 {
-                self.recompute(world, dim, pos, now, effects);
+                self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
             }
             return;
         }
@@ -3033,7 +3304,8 @@ impl RedstoneEngine {
                 if signal != prev {
                     self.write_signal_state(world, dim, pos,
                                             &view, signal);
-                    self.recompute(world, dim, pos, now, effects);
+                    self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
                 }
             }
         } else if (prev > 0
@@ -3062,7 +3334,8 @@ impl RedstoneEngine {
             self.plate_signal.insert((dim, pos), 0);
             self.plate_last_report.remove(&(dim, pos));
             self.write_signal_state(world, dim, pos, &view, 0);
-            self.recompute(world, dim, pos, now, effects);
+            self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
         }
     }
 
@@ -3196,6 +3469,18 @@ impl RedstoneEngine {
         pos: Pos, now: u64, effects: &mut Vec<Effect>)
         -> usize
     {
+        self.on_container_changed_gated(
+            world, dim, pos, now, effects,
+            &mut PowerGate::Off)
+    }
+    /// [`Self::on_container_changed`] with a plugin
+    /// power gate.
+    pub fn on_container_changed_gated(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, now: u64, effects: &mut Vec<Effect>,
+        gate: &mut PowerGate<'_>)
+        -> usize
+    {
         self.last_now = now;
         // The four-velorstal-side comparator walk (direct reader, or
         // reader through one conductor) is owned by
@@ -3220,7 +3505,8 @@ impl RedstoneEngine {
         }
         let count = targets.len();
         for t in targets {
-            self.recompute(world, dim, t, now, effects);
+            self.recompute_gated(world, dim, t, now, effects,
+                             &mut gate.reborrow());
         }
         count
     }
@@ -3235,7 +3521,7 @@ impl RedstoneEngine {
     /// and recompute nothing.
     fn poll_comparator_inputs(
         &mut self, world: &mut dyn BlockWorld, now: u64,
-        effects: &mut Vec<Effect>)
+        effects: &mut Vec<Effect>, gate: &mut PowerGate<'_>)
     {
         if self.comparator_analog.is_empty() {
             return;
@@ -3264,7 +3550,8 @@ impl RedstoneEngine {
             }
         }
         for (dim, pos) in changed {
-            self.recompute(world, dim, pos, now, effects);
+            self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
         }
     }
 
@@ -3321,6 +3608,16 @@ impl RedstoneEngine {
     pub fn on_block_changed(&mut self, world: &mut dyn BlockWorld,
                             dim: i32, pos: Pos, now: u64,
                             effects: &mut Vec<Effect>) {
+        self.on_block_changed_gated(world, dim, pos, now,
+                                    effects,
+                                    &mut PowerGate::Off)
+    }
+    /// [`Self::on_block_changed`] with a plugin power
+    /// gate.
+    pub fn on_block_changed_gated(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, now: u64, effects: &mut Vec<Effect>,
+        gate: &mut PowerGate<'_>) {
         self.last_now = now;
         // Comparator contents tracking (BH wave7):
         // a block placed/changed here may be the
@@ -3495,16 +3792,32 @@ impl RedstoneEngine {
                         due: now.saturating_add(2), dim, pos: op,
                         kind: PendingKind::ObserverOff, value: 0, aux: 0,
                     });
-                    self.recompute(world, dim, op, now, effects);
+                    self.recompute_gated(world, dim, op, now, effects,
+                                     &mut gate.reborrow());
                 }
             }
         }
-        self.recompute(world, dim, pos, now, effects);
+        self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
     }
 
     /// Per-tick: fire due device outputs, plate expiry, daylight.
     pub fn tick(&mut self, world: &mut dyn BlockWorld, now: u64,
                 ctx: &TickCtx, effects: &mut Vec<Effect>) {
+        self.tick_gated(world, now, ctx, effects,
+                        &mut PowerGate::Off,
+                        &mut PistonGate::Off)
+    }
+    /// [`Self::tick`] with plugin power + piston
+    /// gates. While the Velors bridge is ready the
+    /// attached tick runs and neither gate is called
+    /// (bridge owns the graph; see [`PowerGate`] /
+    /// [`PistonGate`]).
+    pub fn tick_gated(&mut self, world: &mut dyn BlockWorld,
+                      now: u64, ctx: &TickCtx,
+                      effects: &mut Vec<Effect>,
+                      gate: &mut PowerGate<'_>,
+                      piston_gate: &mut PistonGate<'_>) {
         self.last_now = now;
         // Landed moving-block descriptors expire: the
         // coordinator had its chance to claim them.
@@ -3544,8 +3857,9 @@ impl RedstoneEngine {
                                      .short()) {
                         self.torch_on.remove(&(p.dim, p.pos));
                         self.torch_want.remove(&(p.dim, p.pos));
-                        self.recompute(world, p.dim, p.pos,
-                                       now, effects);
+                        self.recompute_gated(world, p.dim, p.pos, now,
+                                       effects,
+                                       &mut gate.reborrow());
                         continue;
                     }
                     let want = p.value != 0;
@@ -3610,7 +3924,8 @@ impl RedstoneEngine {
                                 .insert((p.dim, p.pos), true);
                         }
                     }
-                    self.recompute(world, p.dim, p.pos, now, effects);
+                    self.recompute_gated(world, p.dim, p.pos, now, effects,
+                                     &mut gate.reborrow());
                 }
                 PendingKind::DiodeOutput => {
                     let view = world.block(p.dim, p.pos);
@@ -3627,8 +3942,9 @@ impl RedstoneEngine {
                         self.diode_out.remove(&(p.dim, p.pos));
                         self.repeater_want
                             .remove(&(p.dim, p.pos));
-                        self.recompute(world, p.dim, p.pos, now,
-                                       effects);
+                        self.recompute_gated(world, p.dim, p.pos, now,
+                                       effects,
+                                       &mut gate.reborrow());
                         continue;
                     }
                     // A repeater locked after this output was
@@ -3656,8 +3972,9 @@ impl RedstoneEngine {
                             .get(&(p.dim, p.pos)).copied()
                             == Some(true)
                     {
-                        self.recompute(world, p.dim, p.pos, now,
-                                       effects);
+                        self.recompute_gated(world, p.dim, p.pos, now,
+                                       effects,
+                                       &mut gate.reborrow());
                         continue;
                     }
                     // Bedrock diode outputs: repeater is a
@@ -3692,7 +4009,8 @@ impl RedstoneEngine {
                                           (p.value > 0) as i64));
                         }
                     }
-                    self.recompute(world, p.dim, p.pos, now, effects);
+                    self.recompute_gated(world, p.dim, p.pos, now, effects,
+                                     &mut gate.reborrow());
                 }
                 PendingKind::DispenseFire => {
                     // Fires even if power dropped meanwhile
@@ -3725,7 +4043,8 @@ impl RedstoneEngine {
                         world.set_block(p.dim, p.pos,
                             &view.clone().with_int("powered_bit", 0));
                     }
-                    self.recompute(world, p.dim, p.pos, now, effects);
+                    self.recompute_gated(world, p.dim, p.pos, now, effects,
+                                     &mut gate.reborrow());
                 }
                 PendingKind::SourceOff => {
                     // A later re-press extended the pulse.
@@ -3805,7 +4124,8 @@ impl RedstoneEngine {
                             world.set_block(p.dim, p.pos, &out);
                         }
                     }
-                    self.recompute(world, p.dim, p.pos, now, effects);
+                    self.recompute_gated(world, p.dim, p.pos, now, effects,
+                                     &mut gate.reborrow());
                 }
             }
         }
@@ -3852,7 +4172,8 @@ impl RedstoneEngine {
                 self.plate_signal.remove(&(dim, pos));
                 self.plate_until.remove(&(dim, pos));
             }
-            self.recompute(world, dim, pos, now, effects);
+            self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
         }
         // Daylight detectors refresh every 20 ticks.
         if now.saturating_sub(self.last_daylight_check) >= 20
@@ -3873,19 +4194,23 @@ impl RedstoneEngine {
                 if view.int("redstone_signal", -1) != signal as i64 {
                     self.write_signal_state(world, dim, pos, &view,
                                             signal);
-                    self.recompute(world, dim, pos, now, effects);
+                    self.recompute_gated(world, dim, pos, now, effects,
+                             &mut gate.reborrow());
                 }
             }
         }
         // Comparator container/analog inputs that
         // changed with no block notify (BH wave7).
-        self.poll_comparator_inputs(world, now, effects);
+        self.poll_comparator_inputs(world, now, effects,
+                                    &mut gate.reborrow());
         // Piston moves due this tick fire last (PISTON_DELAY
         // SS3.4): diode/torch/source/plate/daylight work due
         // at `now` recomputes first and queues any reversal
         // due now+2; the move itself still fires at `now`.
         // NOT in tick_velors: Velors owns timing there.
-        self.fire_due_piston_moves(world, now, effects);
+        self.fire_due_piston_moves(world, now, effects,
+                                   &mut gate.reborrow(),
+                                   &mut piston_gate.reborrow());
     }
 }
 
@@ -3899,6 +4224,13 @@ impl RedstoneEngine {
     /// `on_block_changed` / `tick` / `set_source`.
     pub fn recompute(&mut self, world: &mut dyn BlockWorld, dim: i32,
                      seed: Pos, now: u64, effects: &mut Vec<Effect>) {
+        self.recompute_gated(world, dim, seed, now, effects,
+                             &mut PowerGate::Off)
+    }
+    fn recompute_gated(&mut self, world: &mut dyn BlockWorld,
+                       dim: i32, seed: Pos, now: u64,
+                       effects: &mut Vec<Effect>,
+                       gate: &mut PowerGate<'_>) {
         self.last_now = now;
         // BH-lane8: attached, "recompute" is a Velors
         // neighbour update at the seed; the signal graph,
@@ -3910,7 +4242,8 @@ impl RedstoneEngine {
                 return;
             }
         }
-        self.recompute_depth(world, dim, seed, now, effects, 0);
+        self.recompute_depth(world, dim, seed, now, effects,
+                             0, &mut gate.reborrow());
     }
 
     /// Attached per-tick work that is NOT Velors's scheduled
@@ -4039,7 +4372,8 @@ impl RedstoneEngine {
         // changed with no block notify (BH wave7):
         // recompute routes to the Velors neighbour
         // update while attached.
-        self.poll_comparator_inputs(world, now, effects);
+        self.poll_comparator_inputs(world, now, effects,
+                                    &mut PowerGate::Off);
         // Repeating command blocks fire while Velors says
         // they are powered.
         if !self.repeat_command_blocks.is_empty() {
@@ -4102,7 +4436,7 @@ impl RedstoneEngine {
 
     fn recompute_depth(&mut self, world: &mut dyn BlockWorld, dim: i32,
                        seed: Pos, now: u64, effects: &mut Vec<Effect>,
-                       depth: u32) {
+                       depth: u32, gate: &mut PowerGate<'_>) {
         if depth > 4 { return; }
         // --- collect network ---
         let mut nodes: HashSet<Pos> = HashSet::new();
@@ -4442,6 +4776,34 @@ impl RedstoneEngine {
                 }
             }
         }
+        // Plugin power gate, wire funnel
+        // (`block.redstone_change`): every wire cell
+        // whose vanilla current differs from its last
+        // applied current is offered once, before weak
+        // power, wire state/cache and device inputs
+        // read the map, so a cancel/rewrite is what
+        // the rest of this recompute sees. Armed only:
+        // with no listeners this block is skipped and
+        // the vanilla map is untouched. Sorted so a
+        // plugin sees a deterministic cell order.
+        // Neighbour decay is not re-relaxed after a
+        // rewrite (see [`PowerGate`]).
+        if gate.is_armed() {
+            wires.sort_unstable();
+            for p in &wires {
+                let vanilla = wire[p];
+                let old = self.wire_power
+                    .get(&(dim, *p)).copied()
+                    .unwrap_or_else(|| {
+                        Self::state_signal(&views[p])
+                    });
+                let gated = gate.apply(
+                    dim, *p, &views[p].name, old, vanilla);
+                if gated != vanilla {
+                    wire.insert(*p, gated);
+                }
+            }
+        }
         for p in &solids {
             let mut best_weak = 0;
             for d in DIRS6 {
@@ -4563,6 +4925,22 @@ impl RedstoneEngine {
                                 &wire, &strong, &weak, now)
             };
             let prev = self.prev_input(dim, *p, short);
+            // Plugin power gate, device funnel: a
+            // device whose input current changed is
+            // offered once before its arm runs and
+            // before `input_power` records the value,
+            // so cancel = the arm sees the previous
+            // input (no edge, no level change) and a
+            // rewrite is the strength the arm acts on.
+            // Only kinds whose arm acts on `input`
+            // ([`power_gate_device`]); armed only.
+            let input = if gate.is_armed()
+                && power_gate_device(short, &view.name)
+            {
+                gate.apply(dim, *p, &view.name, prev, input)
+            } else {
+                input
+            };
             if is_device(&view.name) || is_torch(short)
                 || is_repeater(short) || is_comparator(short) {
                 self.input_power.insert((dim, *p), input);
@@ -6708,7 +7086,9 @@ impl RedstoneEngine {
     /// reversal queues due now+2. Re-checking power at fire
     /// time would break short pulses (PISTON_DELAY SS3.5).
     fn fire_due_piston_moves(&mut self, world: &mut dyn BlockWorld,
-                             now: u64, effects: &mut Vec<Effect>) {
+                             now: u64, effects: &mut Vec<Effect>,
+                             gate: &mut PowerGate<'_>,
+                             piston_gate: &mut PistonGate<'_>) {
         for mv in self.piston_delay.drain_due(now) {
             let view = world.block(mv.dim, mv.pos);
             if !is_piston(&view.name)
@@ -6718,17 +7098,32 @@ impl RedstoneEngine {
                                         &view) == mv.extend {
                 continue;
             }
-            if self.piston_set(world, mv.dim, mv.pos, &view,
-                               mv.extend, effects) {
-                self.recompute(world, mv.dim, mv.pos, now,
-                               effects);
-            } else if mv.extend
-                && self.input_power(mv.dim, mv.pos) > 0 {
-                // Blocked but still powered: fresh retry.
-                // Coalesces onto any reversal already queued.
-                self.piston_delay.request(
-                    mv.dim, mv.pos, mv.sticky, mv.facing,
-                    true, false, now);
+            match self.piston_set_gated(
+                world, mv.dim, mv.pos, &view, mv.extend,
+                effects, &mut piston_gate.reborrow())
+            {
+                PistonSetOutcome::Applied => {
+                    self.recompute_gated(
+                        world, mv.dim, mv.pos, now, effects,
+                        &mut gate.reborrow());
+                }
+                PistonSetOutcome::Blocked if mv.extend
+                    && self.input_power(mv.dim, mv.pos) > 0 =>
+                {
+                    // Blocked but still powered: fresh
+                    // retry. Coalesces onto any reversal
+                    // already queued.
+                    self.piston_delay.request(
+                        mv.dim, mv.pos, mv.sticky, mv.facing,
+                        true, false, now);
+                }
+                // Cancelled by the plugin gate: no retry
+                // is armed, so steady power does not
+                // re-fire the handler every 2 ticks; the
+                // piston keeps its state and the next
+                // recompute (power/neighbour change)
+                // re-requests level-driven as usual.
+                _ => {}
             }
         }
     }
@@ -6820,6 +7215,26 @@ impl RedstoneEngine {
     pub fn piston_set(&mut self, world: &mut dyn BlockWorld, dim: i32,
                       pos: Pos, view: &BlockView, extend: bool,
                       effects: &mut Vec<Effect>) -> bool {
+        self.piston_set_gated(world, dim, pos, view, extend,
+                              effects, &mut PistonGate::Off)
+            == PistonSetOutcome::Applied
+    }
+
+    /// [`Self::piston_set`] with the plugin piston
+    /// gate (lane 51): the moved set is peeked with
+    /// `collect_push` and offered to the gate before
+    /// ANY world write, so cancel leaves the world,
+    /// the extended cache, descriptors and effects
+    /// exactly as they were, and a validated `blocks`
+    /// subset is what `apply_moves` then carries.
+    /// Gate `Off` builds no plan and is the vanilla
+    /// path byte for byte.
+    pub fn piston_set_gated(
+        &mut self, world: &mut dyn BlockWorld, dim: i32,
+        pos: Pos, view: &BlockView, extend: bool,
+        effects: &mut Vec<Effect>,
+        gate: &mut PistonGate<'_>,
+    ) -> PistonSetOutcome {
         let facing = piston_facing(view);
         let dir = dir_from_facing_int(facing);
         let sticky = piston_sticky(view);
@@ -6833,12 +7248,21 @@ impl RedstoneEngine {
                 // Already extended (reload / direct call):
                 // sync the cache, do not push through the head.
                 self.piston_extended.insert((dim, pos), true);
-                return false;
+                return PistonSetOutcome::Blocked;
             }
             let Some((moved, destroyed)) =
-                self.collect_push(world, dim, pos, head_pos, dir)
+                self.collect_push(world, dim, pos, head_pos,
+                                  dir, None)
             else {
-                return false; // blocked / immovable / >12
+                // Blocked / immovable / >12: vanilla
+                // does not move, so no gate call.
+                return PistonSetOutcome::Blocked;
+            };
+            let Some((moved, destroyed)) = self.gate_piston_move(
+                world, dim, pos, facing, true, sticky,
+                moved, destroyed, dir, Some(head_pos), gate)
+            else {
+                return PistonSetOutcome::Cancelled;
             };
             let mut changed: Vec<Pos> = Vec::new();
             self.destroy_breakable(world, dim, &destroyed,
@@ -6862,13 +7286,57 @@ impl RedstoneEngine {
                 dim, pos, name: "tile.piston.out",
             });
             Self::emit_changed(dim, &changed, effects);
-            true
+            PistonSetOutcome::Applied
         } else {
+            // Peek the sticky pull BEFORE the head
+            // comes off: `collect_push` treats the own
+            // head cell as vacating, so the peeked set
+            // is exactly what the old remove-then-
+            // collect order computed. A mismatched arm
+            // is NOT vacating: it stays and jams the
+            // pull, as before. A jammed/absent pull
+            // peeks empty and the retract itself still
+            // happens, as before.
             let head = world.block(dim, head_pos);
+            let vacating = piston_head_matches(view, &head)
+                .then_some(head_pos);
+            let (moved, destroyed) = if sticky {
+                let target =
+                    add(pos, (dir.0 * 2, dir.1 * 2, dir.2 * 2));
+                let tv = world.block(dim, target);
+                if piston_pullable(tv.short()) {
+                    match self.collect_push(
+                        world, dim, pos, target,
+                        opposite(dir), vacating)
+                    {
+                        // Pull only if the branch actually
+                        // includes the target and fits.
+                        // Breakable cells a pulled branch
+                        // moves into break with drops,
+                        // exactly as on extension.
+                        Some((moved, destroyed))
+                            if moved.contains(&target) =>
+                        {
+                            (moved, destroyed)
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    }
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let Some((moved, destroyed)) = self.gate_piston_move(
+                world, dim, pos, facing, false, sticky,
+                moved, destroyed, opposite(dir), None, gate)
+            else {
+                return PistonSetOutcome::Cancelled;
+            };
             // Only this piston's own arm comes off: a
             // mismatched arm in front belongs to another
             // piston (or a structure) and stays -- and
-            // blocks the sticky pull below via
+            // blocks the sticky pull above via
             // collect_push's immovable destination.
             let mut changed: Vec<Pos> = Vec::new();
             if piston_head_matches(view, &head) {
@@ -6890,41 +7358,68 @@ impl RedstoneEngine {
             effects.push(Effect::Sound {
                 dim, pos, name: "tile.piston.in",
             });
-            if sticky {
-                let target = add(pos, (dir.0 * 2, dir.1 * 2, dir.2 * 2));
-                let tv = world.block(dim, target);
-                if piston_pullable(tv.short()) {
-                    if let Some((moved, destroyed)) =
-                        self.collect_push(world, dim, pos, target,
-                                          opposite(dir)) {
-                        // Pull only if the branch actually includes
-                        // the target and fits. Breakable cells a
-                        // pulled branch moves into break with
-                        // drops, exactly as on extension.
-                        if moved.contains(&target) {
-                            self.destroy_breakable(
-                                world, dim, &destroyed,
-                                &mut changed, effects);
-                            self.apply_moves(
-                                world, dim, pos, facing, false,
-                                &moved, opposite(dir),
-                                &mut changed, effects);
-                        }
-                    }
-                }
+            if !moved.is_empty() {
+                self.destroy_breakable(
+                    world, dim, &destroyed,
+                    &mut changed, effects);
+                self.apply_moves(
+                    world, dim, pos, facing, false,
+                    &moved, opposite(dir),
+                    &mut changed, effects);
             }
             Self::push_changed(&mut changed, pos);
             Self::emit_changed(dim, &changed, effects);
-            true
+            PistonSetOutcome::Applied
         }
+    }
+
+    /// Offer one peeked move to the gate and resolve
+    /// the final moved/destroyed sets. `None` =
+    /// cancelled (caller writes nothing). Gate `Off`
+    /// returns the peek untouched and builds no plan.
+    #[allow(clippy::too_many_arguments)]
+    fn gate_piston_move(
+        &self, world: &dyn BlockWorld, dim: i32, pos: Pos,
+        facing: i64, extending: bool, sticky: bool,
+        moved: Vec<Pos>, destroyed: Vec<Pos>, travel: Pos,
+        head_cell: Option<Pos>, gate: &mut PistonGate<'_>,
+    ) -> Option<(Vec<Pos>, Vec<Pos>)> {
+        let PistonGate::On(f) = gate else {
+            return Some((moved, destroyed));
+        };
+        let plan = PistonMovePlan {
+            dim, pos, facing, extending, sticky,
+            blocks: moved.iter().map(|p| PistonMovedBlock {
+                pos: *p,
+                block: world.block(dim, *p).name,
+            }).collect(),
+        };
+        let kept = f(&plan)?;
+        let kept = validate_piston_kept(
+            &moved, &kept, travel, head_cell);
+        // Destroy only the breakable cells a kept
+        // block (or the extending head) lands on; a
+        // cell the rewrite spared keeps its block.
+        let destroyed: Vec<Pos> = destroyed.into_iter()
+            .filter(|d| {
+                head_cell == Some(*d)
+                    || kept.iter()
+                        .any(|p| add(*p, travel) == *d)
+            }).collect();
+        Some((kept, destroyed))
     }
 
     /// Collect blocks that must move when pushing from `start`
     /// along `dir` (piston at `piston_pos` excluded). None = cannot
     /// move (immovable or >12). Breakable cells in the path are
-    /// returned as destroyed.
+    /// returned as destroyed. `vacating` is a cell the
+    /// move itself clears before carried blocks land
+    /// (the retracting piston's own head cell, peeked
+    /// before removal for the plugin gate): it counts
+    /// as already clear wherever the walk reaches it.
     fn collect_push(&self, world: &dyn BlockWorld, dim: i32,
-                    piston_pos: Pos, start: Pos, dir: Pos)
+                    piston_pos: Pos, start: Pos, dir: Pos,
+                    vacating: Option<Pos>)
         -> Option<(Vec<Pos>, Vec<Pos>)> {
         let mut moved: Vec<Pos> = Vec::new();
         let mut moved_set: HashSet<Pos> = HashSet::new();
@@ -6941,7 +7436,8 @@ impl RedstoneEngine {
         work.push_back((start, false));
         while let Some((p, via_adhesion)) = work.pop_front() {
             if moved_set.contains(&p)
-                || destroyed.contains(&p) {
+                || destroyed.contains(&p)
+                || vacating == Some(p) {
                 continue;
             }
             if p == piston_pos {
@@ -7454,6 +7950,128 @@ mod tests {
     }
 
     #[test]
+    fn power_gate_cancel_mutate_and_steady_silence() {
+        // block.redstone_change funnel: cancel keeps
+        // the old current everywhere it is offered.
+        let mut w = TestWorld::default();
+        w.floor(63);
+        let mut rs = RedstoneEngine::new();
+        let mut fx = Vec::new();
+        w.putv((0, 64, 0), lever(true));
+        for x in 1..=3 {
+            w.put((x, 64, 0), "minecraft:redstone_wire");
+        }
+        w.put((4, 64, 0), "minecraft:redstone_lamp");
+        let mut seen: Vec<PowerChange> = Vec::new();
+        {
+            let mut f = |c: &PowerChange| {
+                seen.push(c.clone());
+                None
+            };
+            rs.on_block_changed_gated(
+                &mut w, 0, (0, 64, 0), 0, &mut fx,
+                &mut PowerGate::On(&mut f));
+        }
+        // Every changed wire offered once, sorted,
+        // old 0 -> vanilla decay; the lamp is never
+        // offered because gated wire feeds it 0.
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].pos, (1, 64, 0));
+        assert_eq!((seen[0].old_current,
+                    seen[0].new_current), (0, 15));
+        assert_eq!(seen[2].new_current, 13);
+        assert_eq!(rs.wire_power(0, (1, 64, 0)), 0);
+        assert_eq!(w.name((4, 64, 0)),
+                   "minecraft:redstone_lamp");
+
+        // Mutate: wire current rewritten to 7 is the
+        // state/cache value and what the lamp reads.
+        let mut seen: Vec<PowerChange> = Vec::new();
+        {
+            let mut f = |c: &PowerChange| {
+                seen.push(c.clone());
+                if c.block == "minecraft:redstone_wire" {
+                    Some(7)
+                } else {
+                    Some(c.new_current)
+                }
+            };
+            rs.on_block_changed_gated(
+                &mut w, 0, (0, 64, 0), 10, &mut fx,
+                &mut PowerGate::On(&mut f));
+        }
+        assert_eq!(rs.wire_power(0, (3, 64, 0)), 7);
+        assert_eq!(w.block(0, (3, 64, 0))
+            .int("redstone_signal", 0), 7);
+        assert_eq!(rs.input_power(0, (4, 64, 0)), 7);
+        assert_eq!(w.name((4, 64, 0)),
+                   "minecraft:lit_redstone_lamp");
+        assert!(seen.iter().any(|c|
+            c.block == "minecraft:redstone_lamp"
+            && c.old_current == 0 && c.new_current == 7));
+
+        // Steady circuit, allow-all gate: a recompute
+        // with no vanilla change offers nothing (no
+        // per-tick spam). Fresh engine so old == new.
+        let mut rs = RedstoneEngine::new();
+        rs.on_block_changed(&mut w, 0, (0, 64, 0), 20,
+                            &mut fx);
+        let mut seen: Vec<PowerChange> = Vec::new();
+        {
+            let mut f = |c: &PowerChange| {
+                seen.push(c.clone());
+                Some(c.new_current)
+            };
+            rs.on_block_changed_gated(
+                &mut w, 0, (0, 64, 0), 30, &mut fx,
+                &mut PowerGate::On(&mut f));
+        }
+        assert!(seen.is_empty(), "{seen:?}");
+
+        // Device funnel with no wire between: lever
+        // directly beside a lamp, cancel = unlit.
+        let mut w = TestWorld::default();
+        w.floor(63);
+        let mut rs = RedstoneEngine::new();
+        w.putv((0, 64, 0), lever(true));
+        w.put((1, 64, 0), "minecraft:redstone_lamp");
+        let mut seen: Vec<PowerChange> = Vec::new();
+        {
+            let mut f = |c: &PowerChange| {
+                seen.push(c.clone());
+                None
+            };
+            rs.on_block_changed_gated(
+                &mut w, 0, (0, 64, 0), 0, &mut fx,
+                &mut PowerGate::On(&mut f));
+        }
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].block,
+                   "minecraft:redstone_lamp");
+        assert_eq!(rs.input_power(0, (1, 64, 0)), 0);
+        assert_eq!(w.name((1, 64, 0)),
+                   "minecraft:redstone_lamp");
+
+        // Excluded kinds: arm ignores/recomputes the
+        // cell input, so no gate verdict is offered.
+        assert!(power_gate_device(
+            "redstone_lamp", "minecraft:redstone_lamp"));
+        assert!(power_gate_device(
+            "piston", "minecraft:piston"));
+        for (short, name) in [
+            ("oak_door", "minecraft:oak_door"),
+            ("golden_rail", "minecraft:golden_rail"),
+            ("chain_command_block",
+             "minecraft:chain_command_block"),
+            ("redstone_torch", "minecraft:redstone_torch"),
+            ("repeater", "minecraft:repeater"),
+        ] {
+            assert!(!power_gate_device(short, name),
+                    "{short}");
+        }
+    }
+
+    #[test]
     fn wire_decay_buckets_long_run_and_slope_cut() {
         // Long straight run: 15 at the lever, then
         // -1 per wire, dead from the 16th wire on.
@@ -7677,6 +8295,172 @@ mod tests {
         let view3 = w3.block(0, (0, 64, 0));
         assert!(!rs3.piston_set(&mut w3, 0, (0, 64, 0), &view3,
                                 true, &mut fx));
+    }
+
+    #[test]
+    fn lane51_piston_gate_cancel_and_blocks_rewrite() {
+        // Extend cancel: plan carries the real moved
+        // set, nothing is written, no descriptor.
+        let mut w = TestWorld::default();
+        w.floor(63);
+        let mut rs = RedstoneEngine::new();
+        let mut fx = Vec::new();
+        w.putv((1, 64, 0),
+               BlockView::new("minecraft:sticky_piston")
+                   .with_int("facing_direction", 5));
+        w.put((2, 64, 0), "minecraft:stone");
+        w.put((3, 64, 0), "minecraft:dirt");
+        let view = w.block(0, (1, 64, 0));
+        let mut plans: Vec<PistonMovePlan> = Vec::new();
+        let outcome = {
+            let mut gate_fn = |plan: &PistonMovePlan|
+                -> Option<Vec<Pos>> {
+                plans.push(plan.clone());
+                None // cancel
+            };
+            rs.piston_set_gated(
+                &mut w, 0, (1, 64, 0), &view, true, &mut fx,
+                &mut PistonGate::On(&mut gate_fn))
+        };
+        assert_eq!(outcome, PistonSetOutcome::Cancelled);
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].extending && plans[0].sticky);
+        assert_eq!(plans[0].blocks, vec![
+            PistonMovedBlock { pos: (2, 64, 0),
+                block: "minecraft:stone".to_string() },
+            PistonMovedBlock { pos: (3, 64, 0),
+                block: "minecraft:dirt".to_string() },
+        ]);
+        assert_eq!(w.name((2, 64, 0)), "minecraft:stone");
+        assert_eq!(w.name((3, 64, 0)), "minecraft:dirt");
+        assert!(!rs.is_piston_extended(0, (1, 64, 0)));
+        assert!(rs.take_moving_block_syncs(0).is_empty());
+        assert!(fx.is_empty());
+
+        // Valid rewrite: drop the dirt (destination-
+        // closed: stone lands on dirt's vacated cell
+        // only if dirt also moves -- so keep stone
+        // alone is invalid; keep both is vanilla).
+        // Use a slime-adhesion branch instead: stone
+        // in front, dirt stuck on top of a slime
+        // beside the line can be left behind.
+        let mut w = TestWorld::default();
+        w.floor(63);
+        let mut rs = RedstoneEngine::new();
+        w.putv((1, 64, 0), BlockView::new("minecraft:piston")
+            .with_int("facing_direction", 5));
+        w.put((2, 64, 0), "minecraft:slime_block");
+        w.put((2, 65, 0), "minecraft:dirt");
+        w.put((2, 63, 0), "minecraft:obsidian");
+        let view = w.block(0, (1, 64, 0));
+        let outcome = {
+            // Keep only the slime: dirt stays behind.
+            let mut gate_fn = |plan: &PistonMovePlan|
+                -> Option<Vec<Pos>> {
+                Some(plan.blocks.iter()
+                    .filter(|b| b.block
+                        == "minecraft:slime_block")
+                    .map(|b| b.pos).collect())
+            };
+            rs.piston_set_gated(
+                &mut w, 0, (1, 64, 0), &view, true, &mut fx,
+                &mut PistonGate::On(&mut gate_fn))
+        };
+        assert_eq!(outcome, PistonSetOutcome::Applied);
+        assert_eq!(w.name((3, 64, 0)),
+                   "minecraft:slime_block");
+        assert_eq!(w.name((2, 65, 0)), "minecraft:dirt");
+        assert_eq!(w.name((3, 65, 0)), "minecraft:air");
+        assert!(rs.is_piston_extended(0, (1, 64, 0)));
+
+        // Invalid rewrite (kept stone would land on
+        // the staying dirt) is ignored whole: the
+        // vanilla plan applies.
+        let mut w = TestWorld::default();
+        w.floor(63);
+        let mut rs = RedstoneEngine::new();
+        w.putv((1, 64, 0), BlockView::new("minecraft:piston")
+            .with_int("facing_direction", 5));
+        w.put((2, 64, 0), "minecraft:stone");
+        w.put((3, 64, 0), "minecraft:dirt");
+        let view = w.block(0, (1, 64, 0));
+        let outcome = {
+            let mut gate_fn = |_plan: &PistonMovePlan|
+                -> Option<Vec<Pos>> {
+                Some(vec![(2, 64, 0), (99, 64, 0)])
+            };
+            rs.piston_set_gated(
+                &mut w, 0, (1, 64, 0), &view, true, &mut fx,
+                &mut PistonGate::On(&mut gate_fn))
+        };
+        assert_eq!(outcome, PistonSetOutcome::Applied);
+        assert_eq!(w.name((3, 64, 0)), "minecraft:stone");
+        assert_eq!(w.name((4, 64, 0)), "minecraft:dirt");
+
+        // Retract cancel: head stays, pull not
+        // applied; then empty-kept retract pulls
+        // nothing but still retracts.
+        let mut w = TestWorld::default();
+        w.floor(63);
+        let mut rs = RedstoneEngine::new();
+        w.putv((1, 64, 0),
+               BlockView::new("minecraft:sticky_piston")
+                   .with_int("facing_direction", 5));
+        w.put((2, 64, 0), "minecraft:stone");
+        let view = w.block(0, (1, 64, 0));
+        assert!(rs.piston_set(&mut w, 0, (1, 64, 0), &view,
+                              true, &mut fx));
+        assert_eq!(w.name((3, 64, 0)), "minecraft:stone");
+        let mut plans: Vec<PistonMovePlan> = Vec::new();
+        let outcome = {
+            let mut gate_fn = |plan: &PistonMovePlan|
+                -> Option<Vec<Pos>> {
+                plans.push(plan.clone());
+                None
+            };
+            rs.piston_set_gated(
+                &mut w, 0, (1, 64, 0), &view, false, &mut fx,
+                &mut PistonGate::On(&mut gate_fn))
+        };
+        assert_eq!(outcome, PistonSetOutcome::Cancelled);
+        assert_eq!(plans[0].blocks, vec![
+            PistonMovedBlock { pos: (3, 64, 0),
+                block: "minecraft:stone".to_string() },
+        ]);
+        assert!(rs.is_piston_extended(0, (1, 64, 0)));
+        assert_eq!(w.name((3, 64, 0)), "minecraft:stone");
+        let outcome = {
+            let mut gate_fn = |_plan: &PistonMovePlan|
+                -> Option<Vec<Pos>> { Some(Vec::new()) };
+            rs.piston_set_gated(
+                &mut w, 0, (1, 64, 0), &view, false, &mut fx,
+                &mut PistonGate::On(&mut gate_fn))
+        };
+        assert_eq!(outcome, PistonSetOutcome::Applied);
+        assert!(!rs.is_piston_extended(0, (1, 64, 0)));
+        assert_eq!(w.name((2, 64, 0)), "minecraft:air");
+        assert_eq!(w.name((3, 64, 0)), "minecraft:stone");
+
+        // Jammed extension never offers a plan.
+        let mut w = TestWorld::default();
+        let mut rs = RedstoneEngine::new();
+        w.putv((1, 64, 0), BlockView::new("minecraft:piston")
+            .with_int("facing_direction", 5));
+        w.put((2, 64, 0), "minecraft:obsidian");
+        let view = w.block(0, (1, 64, 0));
+        let mut calls = 0;
+        let outcome = {
+            let mut gate_fn = |_plan: &PistonMovePlan|
+                -> Option<Vec<Pos>> {
+                calls += 1;
+                Some(Vec::new())
+            };
+            rs.piston_set_gated(
+                &mut w, 0, (1, 64, 0), &view, true, &mut fx,
+                &mut PistonGate::On(&mut gate_fn))
+        };
+        assert_eq!(outcome, PistonSetOutcome::Blocked);
+        assert_eq!(calls, 0);
     }
 
     #[test]

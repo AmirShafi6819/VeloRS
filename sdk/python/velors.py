@@ -22,6 +22,7 @@ stdout is the protocol channel; print() is redirected to the server
 log (stderr) automatically. Full API: docs/PLUGINS.md.
 """
 
+import base64 as _base64
 import json
 import sys
 import threading
@@ -49,6 +50,11 @@ def command(name, description="", usage="", aliases=None, permission=None,
     return deco
 
 
+def packet_bytes(event):
+    """Raw bytes of a server.data_packet_receive/_send event."""
+    return _base64.b64decode(event.data["packet_base64"])
+
+
 class Player:
     def __init__(self, plugin, data):
         self._plugin = plugin
@@ -63,6 +69,19 @@ class Player:
     def send_message(self, message):
         return self._plugin.host_call(
             "player.send_message", player=self.name, message=message)
+
+    def send_raw_packet(self, packet):
+        """Send one raw Bedrock packet (bytes, header included).
+
+        Needs [capabilities] packet_send = true and the
+        packet id in [packets] send = [...]. Session/auth
+        ids are refused by the server; 64 KiB cap,
+        rate-limited. Target must be in Play phase.
+        """
+        return self._plugin.host_call(
+            "player.send_packet", player=self.name,
+            packet_base64=_base64.b64encode(bytes(packet))
+                .decode("ascii"))
 
     def send_title(self, title, subtitle=""):
         return self._plugin.host_call(
@@ -81,6 +100,35 @@ class Player:
     def kick(self, reason="Kicked by a plugin"):
         return self._plugin.host_call(
             "player.kick", player=self.name, reason=reason)
+
+    def _entity_ref(self, entity):
+        if isinstance(entity, Player):
+            return entity.id or entity.name
+        return entity
+
+    def hide_entity(self, entity):
+        """Hide `entity` (runtime id, player name or Player)
+        from this player only (vanish). Queued; the
+        player.hide_entity before event can cancel it."""
+        return self._plugin.host_call(
+            "player.hide_entity", player=self.name,
+            entity=self._entity_ref(entity))
+
+    def show_entity(self, entity):
+        """Undo hide_entity for this player."""
+        return self._plugin.host_call(
+            "player.show_entity", player=self.name,
+            entity=self._entity_ref(entity))
+
+    def can_see(self, entity):
+        return bool(self._plugin.host_call(
+            "player.can_see", player=self.name,
+            entity=self._entity_ref(entity)).get("can_see"))
+
+    def hidden_entities(self):
+        return self._plugin.host_call(
+            "player.hidden_entities", player=self.name
+        ).get("hidden_entities", [])
 
     def has_permission(self, node):
         return bool(self._plugin.host_call(
@@ -194,6 +242,20 @@ class Inventory:
 
     def set_item(self, slot, item, count=1):
         return self._plugin.host_call("inventory.set_item", player=self.player, slot=slot, item=item, count=count)
+
+    def get_item(self, slot):
+        """Full item in one slot (0-35 inv, 36-39 armor, 40 offhand)
+        or None: {item,count,meta,damage?,enchants?,custom_name?,
+        patterns?,nbt?|nbt_b64?,bundle?,shulker?,...}."""
+        return self._plugin.host_call("inventory.get_item", player=self.player, slot=slot)["item"]
+
+    def set_full_item(self, slot, stack):
+        """Place a full stack dict as read by get_item/get_contents
+        (None clears). Validated server-side; invalid stacks are
+        refused whole, never partially placed."""
+        if stack is None:
+            return self.set_item(slot, "", 0)
+        return self._plugin.host_call("inventory.set_full_item", player=self.player, slot=slot, **stack)
 
     def add_item(self, item, count=1):
         return self._plugin.host_call("player.give", player=self.player, item=item, count=count)
@@ -491,6 +553,17 @@ class Plugin:
 
     def broadcast(self, message):
         return self.host_call("broadcast", message=message)
+
+    def broadcast_raw_packet(self, packet, recipients=None):
+        """Raw packet to all Play-phase players (or the
+        given recipient names/Players). Same opt-in rules
+        as Player.send_raw_packet."""
+        args = {"packet_base64":
+                _base64.b64encode(bytes(packet)).decode("ascii")}
+        if recipients is not None:
+            args["recipients"] = [
+                getattr(r, "name", r) for r in recipients]
+        return self.host_call("packet.broadcast", **args)
 
     def server_info(self):
         return self.host_call("server.info")
