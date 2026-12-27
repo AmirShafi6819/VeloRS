@@ -4135,6 +4135,12 @@ pub struct Mob {
     pub home: DVec3,
     pub burst: i32,
     pub charge: i32,
+    /// BUGFIX #4: Warden sonic boom charge-up deadline (tick),
+    /// 0 = not charging. Set when the attack begins, cleared
+    /// once the boom actually fires; lets the ~60-tick vanilla
+    /// telegraph (and its SONIC_BOOM metadata flag) run before
+    /// damage/particles/sound, instead of firing instantly.
+    pub warden_sonic_charge_until: u64,
     pub xp_value: i32,
     pub fall_distance: f64,
     pub in_love: bool,
@@ -4563,7 +4569,8 @@ impl Mob {
             held_block: None, barter_loot: None,
             piglin: PiglinState::default(), door_progress: 0,
             enter_block: None, enter_block_suppressed: false,
-            home: position, burst: 0, charge: 0, xp_value,
+            home: position, burst: 0, charge: 0,
+            warden_sonic_charge_until: 0, xp_value,
             fall_distance: 0.0, in_love: false, climbing: false,
             admire_until: 0, look_target: None, hop_cooldown: 0,
             air_ticks: 0, despawn_idle: 0, despawn_gate_until: 0,
@@ -5651,6 +5658,12 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     // flag (bit 94) to clients, so the admire pose never played.
     if e.short == "piglin" && e.admire_until != 0 && !e.dead {
         flags2 |= 1 << (94 - 64);
+    }
+    // BUGFIX #4: Warden sonic boom charge telegraph (bit 107),
+    // driven by the same warden_sonic_charge_until deadline that
+    // gates the actual boom (see mob_ai_inner's warden block).
+    if e.short == "warden" && e.warden_sonic_charge_until != 0 && !e.dead {
+        flags2 |= 1 << (107 - 64);
     }
     enc(92, 7, &move |w| { w.varint(flags2); });
     enc(38, 3, &|w| { w.lef32(meta_scale as f32); }); // SCALE
@@ -17265,55 +17278,71 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
             // reach but in range (vanilla: bypasses armor/shield,
             // approximated as plain damage here).
             if e.short == "warden" {
-                // mob_hostile warden_tick_decision (sonic;
-                // anger decay already applied earlier this
-                // tick, decision recomputes it identically).
-                let sees = line_of_sight(
-                    world, e.dimension, pos, target.position);
-                let decision = crate::mob_hostile::
-                    warden_tick_decision(
-                        now, e.brain.anger, tdist, sees,
-                        e.shoot_cooldown);
-                if decision.sonic_boom
-                    && crate::mob_hostile::warden_sonic_in_range(
-                        pos.into(), target.position.into())
-                    && crate::mob_hostile::warden_prefers_boom(
-                        tdist, tdist <= reach,
-                        e.shoot_cooldown <= 0)
-                {
-                e.shoot_cooldown = decision.next_shoot_cooldown;
-                for pp in crate::mob_hostile::warden_sonic_particles(
-                    pos.into(),
-                    crate::mob_hostile::Vec3::new(
-                        target.position[0],
-                        target.position[1] + 1.62,
-                        target.position[2]))
-                {
-                    events.push(EntityEvent::Particle {
-                        name: "minecraft:sonic_explosion".into(),
-                        position: pp.components(), dimension: e.dimension,
-                    });
-                }
-                if let Some(s) = sound_event(e, "sonic_boom", 3.0, None) {
-                    events.push(s);
-                }
-                match target.target_ref {
-                    TargetRef::Player(pid) => events.push(
-                        EntityEvent::PlayerDamage {
-                            player_id: pid, amount: decision.sonic_damage,
-                            cause: "warden".into(),
-                            knockback_from: Some(pos),
-                            knockback_strength: 0.6 }),
-                    TargetRef::Mob(mid) => events.push(
-                        EntityEvent::MobDamage {
-                            target_id: mid, amount: decision.sonic_damage,
-                            source: Some(TargetRef::Mob(e.runtime_id)),
-                            cause: "warden".into(),
-                            knockback: knockback_toward(
-                                pos, target.position, 0.6) }),
+                // BUGFIX #4: two-phase telegraph. While not yet
+                // charging, only decide whether to START the
+                // ~60-tick charge (no particles/sound/damage
+                // yet); the SONIC_BOOM metadata flag (bit 107,
+                // see mob_metadata_bytes) is driven by
+                // `warden_sonic_charge_until != 0` so other
+                // clients see the telegraph. Once the charge
+                // elapses, fire the actual boom below.
+                if e.warden_sonic_charge_until == 0 {
+                    // mob_hostile warden_tick_decision (sonic;
+                    // anger decay already applied earlier this
+                    // tick, decision recomputes it identically).
+                    let sees = line_of_sight(
+                        world, e.dimension, pos, target.position);
+                    let decision = crate::mob_hostile::
+                        warden_tick_decision(
+                            now, e.brain.anger, tdist, sees,
+                            e.shoot_cooldown);
+                    if decision.sonic_boom
+                        && crate::mob_hostile::warden_sonic_in_range(
+                            pos.into(), target.position.into())
+                        && crate::mob_hostile::warden_prefers_boom(
+                            tdist, tdist <= reach,
+                            e.shoot_cooldown <= 0)
+                    {
+                        e.shoot_cooldown = decision.next_shoot_cooldown;
+                        e.warden_sonic_charge_until = now
+                            + crate::mob_hostile::WARDEN_SONIC_DURATION as u64;
+                    }
+                } else if now >= e.warden_sonic_charge_until {
+                    e.warden_sonic_charge_until = 0;
+                    for pp in crate::mob_hostile::warden_sonic_particles(
+                        pos.into(),
+                        crate::mob_hostile::Vec3::new(
+                            target.position[0],
+                            target.position[1] + 1.62,
+                            target.position[2]))
+                    {
+                        events.push(EntityEvent::Particle {
+                            name: "minecraft:sonic_explosion".into(),
+                            position: pp.components(), dimension: e.dimension,
+                        });
+                    }
+                    if let Some(s) = sound_event(e, "sonic_boom", 3.0, None) {
+                        events.push(s);
+                    }
+                    match target.target_ref {
+                        TargetRef::Player(pid) => events.push(
+                            EntityEvent::PlayerDamage {
+                                player_id: pid,
+                                amount: crate::mob_hostile::WARDEN_SONIC_DAMAGE,
+                                cause: "warden".into(),
+                                knockback_from: Some(pos),
+                                knockback_strength: 0.6 }),
+                        TargetRef::Mob(mid) => events.push(
+                            EntityEvent::MobDamage {
+                                target_id: mid,
+                                amount: crate::mob_hostile::WARDEN_SONIC_DAMAGE,
+                                source: Some(TargetRef::Mob(e.runtime_id)),
+                                cause: "warden".into(),
+                                knockback: knockback_toward(
+                                    pos, target.position, 0.6) }),
+                    }
                 }
             }
-                }
             // melee family (zombie/spider/enderman/slime/hoglin/
             // piglin/silverfish/endermite/wolf/golem/bee/phantom)
             if e.short == "enderman" && tdist > 20.0 && e.rng.chance(0.02) {
