@@ -1,25 +1,25 @@
 # server.properties reference
 
-Synced with the property table in `src/config.rs` (`PROPERTIES`, 142 keys;
+Synced with the property table in `src/config.rs` (`PROPERTIES`, 154 keys;
 the same table renders a fresh default file and drives the parser).
-All 142 parse, render, take a `VELORS_<KEY>` env override and reload, but
+All 154 parse, render, take a `VELORS_<KEY>` env override and reload, but
 not all are fully consumed. The census pinned in `src/config.rs` is
-**27/142 not fully live**: `PARSE_ONLY_KEYS` (**22** — warn/wire/log-only,
+**26/154 not fully live**: `PARSE_ONLY_KEYS` (**21** — warn/wire/log-only,
 enforcement not wired: `online-mode`, `hardcore`, the five wire-only BDS
 keys `server-authoritative-movement`,
 `server-authoritative-block-breaking`, `disable-player-interaction`,
 `texturepack-required` (no packs are sent) and
 `block-network-ids-are-hashes` (`false` only flips the advertised byte;
 the encoder always produces hash ids),
-9 log-only BDS keys, plus six gamerule properties forwarded to clients
+9 log-only BDS keys, plus five gamerule properties forwarded to clients
 but not enforced by the server — `do-entity-drops`,
-`command-block-output`, `send-command-feedback`, `spawn-radius`,
+`command-block-output`, `spawn-radius`,
 `max-command-chain-length`, `function-command-limit`) plus
 `BDS_UNCONSUMED_KEYS` (**5** stored/typed-only
 with zero consumers: the three `content-log-*` keys, `disable-persona`,
-`disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**27**); a
-non-default value for any of the 27 is named at startup/`/reload`. The other
-115/142 sit outside that list, but 3 of them are still only scan gates (the
+`disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**26**); a
+non-default value for any of the 26 is named at startup/`/reload`. The other
+128/154 sit outside that list, but 3 of them are still only scan gates (the
 datapack / resource-pack / behavior-pack toggles, which only gate a
 startup/reload folder count — pack loading/sending is a later phase),
 `client-side-chunk-generation-enabled` is wire + ratio-gate only, and
@@ -137,7 +137,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `show-coordinates` | `true` | Show coordinates to players (gamerule showcoordinates; Bedrock 1.21 default true — older rendered files may still pin `false`). |
 | `show-death-messages` | `true` | Broadcast death messages (gamerule showdeathmessages). |
 | `command-block-output` | `true` | Command blocks report output (gamerule commandblockoutput, forwarded to clients). **Not enforced yet;** non-default is named at startup/`/reload`. |
-| `send-command-feedback` | `true` | Commands send feedback to the sender (gamerule sendcommandfeedback, forwarded to clients). **Not enforced yet;** non-default is named at startup/`/reload`. |
+| `send-command-feedback` | `true` | Commands send feedback to the sender (gamerule sendcommandfeedback, forwarded to clients). When `false`, successful command feedback is suppressed for the executing player; error messages, `/say`-style broadcasts and command effects are still delivered. Startup: on an existing world the persisted gamerule wins over this key until `/reload` re-seeds it. |
 | `do-insomnia` | `true` | Phantoms spawn for sleepless players (gamerule doinsomnia). |
 | `do-daylight-cycle` | `true` | Time of day advances (gamerule dodaylightcycle). |
 | `do-weather-cycle` | `true` | Weather changes on its own (gamerule doweathercycle). |
@@ -244,7 +244,7 @@ until `/reload` re-seeds them (see the census note at the top).
 The last 25 rows are the BDS keys (`BDS_KEYS` in `src/config.rs`, at BDS
 vanilla defaults) so a pasted BDS file parses here. Only 6/25 are fully
 live; 5 more are wire-only (value sent in StartGame, enforcement still
-parse-only, counted in the 22 `PARSE_ONLY_KEYS`), 9 are log-only and 5
+parse-only, counted in the 21 `PARSE_ONLY_KEYS`), 9 are log-only and 5
 stored/typed-only (`BDS_UNCONSUMED_KEYS`), labelled per row. Of the 25, only `server-portv6` needs a restart; the other 24 apply
 on `/reload` (for the dead ones, that means the parsed value reloads —
 nothing consumes it).
