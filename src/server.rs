@@ -51,7 +51,10 @@ use crate::redstone::{
     RedstoneEngine,
 };
 use crate::registry::{air_hash, registry, StateValue};
-use crate::resource_pack::{ResourcePack, Transfer};
+use crate::resource_pack::{
+    parse_client_response, Outcome, ResourcePackManager, Transfer,
+    PACK_TRANSFER_TIMEOUT,
+};
 use crate::structures;
 use crate::villager::{
     bedrock_trade_price, HeroDiscount, PoiEviction, PoiManager,
@@ -9968,7 +9971,7 @@ struct Game {
     // Bind timed use to the server's hand, including same-slot
     // replacements. Never trust a client-supplied stack id.
     timed_hand: HashMap<SocketAddr, (usize, i64, i16)>,
-    resource_pack: Option<ResourcePack>,
+    resource_pack: Option<ResourcePackManager>,
     pack_transfers: HashMap<SocketAddr, Transfer>,
     /// Attached elytra-boost rockets per player:
     /// (rocket actor id, `velors_gameplay::fireworks`
@@ -11737,13 +11740,27 @@ impl Game {
             }
         }
         let resource_pack = if cfg.resource_packs_enabled {
-            ResourcePack::load(&cfg.data_dir).unwrap_or_else(|e| {
-                log_line(format!("[!] ignoring server.mcpack: {e}"));
+            ResourcePackManager::load(
+                &cfg.data_dir,
+                cfg.texturepack_required,
+            )
+            .unwrap_or_else(|e| {
+                log_line(format!(
+                    "[!] ignoring resource packs: {e}"
+                ));
                 None
             })
         } else {
             None
         };
+        if let Some(mgr) = resource_pack.as_ref() {
+            log_line(format!(
+                "[+] resource packs: {} pack(s), {} KiB{}",
+                mgr.pack_count(),
+                mgr.total_bytes() / 1024,
+                if mgr.forced() { " (required)" } else { "" },
+            ));
+        }
         // Lane 12: main world records inline chunk
         // evictions for world.chunk_unload dispatch;
         // extra multiworld Worlds stay silent.
@@ -21074,37 +21091,75 @@ impl Game {
                 let Some(player) = self.players.get(&addr)
                     .filter(|p| p.phase == PlayerStateKind::Packs)
                 else { return };
-                if let (Some(pack), Some(state)) = (
-                    &self.resource_pack, self.pack_transfers.get_mut(&addr),
-                ) {
-                    if let Some(data) = pack.chunk(state, payload) {
-                        player.send_packet(data);
+                let Some(mgr) = self.resource_pack.as_ref() else {
+                    return;
+                };
+                let Some(state) =
+                    self.pack_transfers.get_mut(&addr)
+                else {
+                    return;
+                };
+                if let Outcome::Send(packets) =
+                    mgr.chunk(state, payload)
+                {
+                    for pkt in packets {
+                        player.send_packet(pkt);
                     }
                 }
             }
             PK_RESOURCE_PACK_CLIENT_RESPONSE => {
-                let Some(&status) = payload.first() else { return };
-                // A duplicate COMPLETED must never resend StartGame.
+                // A duplicate COMPLETED must never resend StartGame:
+                // the phase guard plus pack_transfers removal covers it.
                 let Some(player) = self.players.get(&addr)
                     .filter(|p| p.phase == PlayerStateKind::Packs)
                 else { return };
+                let protocol = player.adapter.as_ref()
+                    .map(|a| a.protocol()).unwrap_or(PROTOCOL_VERSION);
+                let Some(resp) =
+                    parse_client_response(protocol, payload)
+                else {
+                    return;
+                };
+                let status = resp.status;
                 let pack_id = self.resource_pack.as_ref()
-                    .filter(|_| self.pack_transfers.contains_key(&addr))
-                    .map(|p| p.id.clone());
-                if status == 4 {
+                    .and_then(|m| m.event_pack_id());
+                let mut to_send: Vec<Vec<u8>> = Vec::new();
+                let mut complete = false;
+                let mut disconnect_msg: Option<&'static str> = None;
+                if let Some(mgr) = self.resource_pack.as_ref() {
+                    if let Some(state) =
+                        self.pack_transfers.get_mut(&addr)
+                    {
+                        match mgr.response(state, &resp, protocol) {
+                            Outcome::Send(packets) => to_send = packets,
+                            Outcome::Complete => complete = true,
+                            Outcome::Disconnect(msg) => {
+                                disconnect_msg = Some(msg)
+                            }
+                            Outcome::Ignore => {}
+                        }
+                    }
+                } else {
+                    match status {
+                        4 => complete = true,
+                        3 => to_send.push(
+                            multiprotocol::resource_pack_stack_packet_for(
+                                protocol,
+                            ),
+                        ),
+                        _ => {}
+                    }
+                }
+                if !to_send.is_empty() {
+                    if let Some(player) = self.players.get(&addr) {
+                        for pkt in to_send {
+                            player.send_packet(pkt);
+                        }
+                    }
+                }
+                if complete {
                     self.pack_transfers.remove(&addr);
                     self.send_pre_spawn(addr);
-                } else if let (Some(pack), Some(state)) = (
-                    &self.resource_pack, self.pack_transfers.get_mut(&addr),
-                ) {
-                    if let Some(reply) = pack.response(state, payload) {
-                        player.send_packet(reply);
-                    }
-                } else if status == 3 {
-                    let protocol = player.adapter.as_ref()
-                        .map(|a| a.protocol()).unwrap_or(PROTOCOL_VERSION);
-                    player.send_packet(
-                        multiprotocol::resource_pack_stack_packet_for(protocol));
                 }
                 self.fire_next_wave_after(
                     "player.resource_pack_status", json!({
@@ -21112,6 +21167,9 @@ impl Game {
                         "status": status,
                         "pack_id": pack_id,
                     }));
+                if let Some(msg) = disconnect_msg {
+                    self.disconnect(addr, msg);
+                }
             }
             PK_EMOTE => {
                 // BH wave2 EVENT_WIRING emote: validate the
@@ -21692,11 +21750,9 @@ impl Game {
             .as_ref()
             .map(|a| a.protocol())
             .unwrap_or(PROTOCOL_VERSION);
-        if let Some(pack) = self.resource_pack.as_ref()
-            .filter(|_| protocol == PROTOCOL_VERSION)
-        {
-            self.pack_transfers.insert(addr, Transfer::Offered);
-            player.send_packet(pack.info());
+        if let Some(pack) = self.resource_pack.as_ref() {
+            self.pack_transfers.insert(addr, Transfer::offered());
+            player.send_packet(pack.info_packet(protocol));
         } else {
             player.send_packet(
                 multiprotocol::resource_packs_info_packet_for(protocol));
@@ -56059,9 +56115,40 @@ impl Game {
         }
     }
 
+    /// Expire resource-pack transfers that stopped making
+    /// progress (client closed / stalled) and drop states left
+    /// behind after the phase moved on. Never fires on healthy
+    /// downloads: valid responses and chunks refresh activity.
+    fn tick_resource_pack_transfers(&mut self) {
+        if self.pack_transfers.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut stale = Vec::new();
+        let mut expired = Vec::new();
+        for (&addr, state) in &self.pack_transfers {
+            let in_packs = self.players.get(&addr).map(|p| {
+                p.phase == PlayerStateKind::Packs
+            }).unwrap_or(false);
+            if !in_packs {
+                stale.push(addr);
+            } else if state.is_expired(now, PACK_TRANSFER_TIMEOUT) {
+                expired.push(addr);
+            }
+        }
+        for addr in stale {
+            self.pack_transfers.remove(&addr);
+        }
+        for addr in expired {
+            self.pack_transfers.remove(&addr);
+            self.disconnect(addr, "Resource pack download timed out");
+        }
+    }
+
     fn tick_sessions(&mut self) {
         self.tick_join_packets();
         self.tick_dimension_packets();
+        self.tick_resource_pack_transfers();
         // Idle physics + 15s timeout + idle-timeout kick.
         let now_ms = (monotonic_now() * 1000.0) as u64;
         let addrs: Vec<SocketAddr> = self.players.keys().copied().collect();

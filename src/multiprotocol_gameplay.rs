@@ -2225,7 +2225,9 @@ pub fn translate_outbound<'a>(
         // Join packets already encoded per protocol, and
         // packets whose shape is version-stable here.
         PK_PLAY_STATUS | PK_DISCONNECT | PK_RESOURCE_PACKS_INFO
-        | PK_RESOURCE_PACK_STACK | PK_START_GAME
+        | PK_RESOURCE_PACK_STACK
+        | PK_RESOURCE_PACK_DATA_INFO | PK_RESOURCE_PACK_CHUNK_DATA
+        | PK_START_GAME
         | PK_CHUNK_RADIUS_UPDATED | PK_NETWORK_SETTINGS
         | PK_ITEM_REGISTRY | 337 => Some(std::borrow::Cow::Borrowed(packet)),
         PK_CREATIVE_CONTENT => {
@@ -3806,6 +3808,7 @@ pub fn translate_inbound(
         // Join handshake passes byte-identical.
         PK_REQUEST_NETWORK_SETTINGS | PK_LOGIN
         | PK_RESOURCE_PACK_CLIENT_RESPONSE
+        | PK_RESOURCE_PACK_CHUNK_REQUEST
         | PK_REQUEST_CHUNK_RADIUS
         | PK_SET_LOCAL_PLAYER_AS_INITIALIZED
         | PK_CLIENT_CACHE_STATUS | PK_NETWORK_STACK_LATENCY

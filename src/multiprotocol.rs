@@ -323,6 +323,7 @@ pub fn inbound_allowed(adapter: &SessionAdapter, packet_id: u64) -> bool {
         PK_REQUEST_NETWORK_SETTINGS
             | PK_LOGIN
             | PK_RESOURCE_PACK_CLIENT_RESPONSE
+            | PK_RESOURCE_PACK_CHUNK_REQUEST
             | PK_REQUEST_CHUNK_RADIUS
             | PK_SET_LOCAL_PLAYER_AS_INITIALIZED
             | PK_CLIENT_CACHE_STATUS
@@ -387,35 +388,94 @@ pub fn inbound_allowed(adapter: &SessionAdapter, packet_id: u64) -> bool {
 //   844..=1001, le32 >=2168; default-spawn y is varuint <944
 //   and zigzag varint >=944.
 
+/// One resource pack entry to advertise in ResourcePacksInfo.
+pub struct PackWire<'a> {
+    pub uuid: &'a [u8; 16],
+    pub id: &'a str,
+    pub version: &'a str,
+    pub size: u64,
+}
+
 /// ResourcePacksInfo (id 6) with no packs, in this protocol's
-/// shape. Native delegates to the existing encoder.
+/// shape.
 pub fn resource_packs_info_packet_for(protocol: u32) -> Vec<u8> {
-    if protocol == NATIVE_PROTOCOL {
-        return crate::packets::resource_packs_info_packet();
-    }
+    resource_packs_info_packet_with(protocol, false, &[])
+}
+
+/// ResourcePacksInfo (id 6) with `packs` in this protocol's shape.
+/// Native 766 is byte-identical to the legacy single-pack encoder.
+pub fn resource_packs_info_packet_with(
+    protocol: u32,
+    forced: bool,
+    packs: &[PackWire<'_>],
+) -> Vec<u8> {
     let mut w = Writer::new();
     w.packet(PK_RESOURCE_PACKS_INFO);
-    w.bool(false); // resource pack required
+    w.bool(forced); // resource pack required
     w.bool(false); // has addon packs
     w.bool(false); // has scripts
+    // Entry shape per family:
+    // - 685/686: uuid/version as strings, no addon bool.
+    // - 712..=748: uuid/version as strings, addon bool.
+    // - >=766: raw 16-byte uuid, addon bool and CDN url (or
+    //   inline url at 748, CDN count below 748).
+    fn write_entry(
+        w: &mut Writer,
+        p: &PackWire<'_>,
+        addon_bool: bool,
+        cdn: bool,
+    ) {
+        w.string(p.id);
+        w.string(p.version);
+        w.le64(p.size);
+        w.string(""); // content key
+        w.string(""); // sub pack
+        w.string(""); // content id
+        w.bool(false); // scripting
+        if addon_bool {
+            w.bool(false); // addon
+        }
+        w.bool(false); // raytracing
+        if cdn {
+            w.string(""); // cdn url
+        }
+    }
     match protocol {
         685 | 686 | 712 => {
             w.bool(false); // force server packs enabled
             w.le16(0); // behaviour packs
-            w.le16(0); // resource packs
+            w.le16(packs.len() as u16); // resource packs
+            let addon = protocol == 712;
+            for p in packs {
+                write_entry(&mut w, p, addon, false);
+            }
             w.varuint(0); // CDN urls
         }
         729 => {
-            w.le16(0); // resource packs
+            w.le16(packs.len() as u16); // resource packs
+            for p in packs {
+                write_entry(&mut w, p, true, false);
+            }
             w.varuint(0); // CDN urls
         }
         748 => {
-            w.le16(0); // resource packs
+            w.le16(packs.len() as u16); // resource packs
+            for p in packs {
+                write_entry(&mut w, p, true, true);
+            }
         }
-        776 | 786 | 800 => {
+        766 | 776 | 786 | 800 => {
             w.bytes(&[0u8; 16]); // world template uuid (nil)
             w.string(""); // world template version
-            w.le16(0); // resource packs
+            w.le16(packs.len() as u16); // resource packs
+            for p in packs {
+                w.uuid(p.uuid);
+                w.string(p.version);
+                w.le64(p.size);
+                w.string("").string("").string("");
+                w.bool(false).bool(false).bool(false);
+                w.string("");
+            }
         }
         2168 | 2169 | 2193 | 2225 => {
             w.bool(false); // force disable vibrant visuals
@@ -424,14 +484,30 @@ pub fn resource_packs_info_packet_for(protocol: u32) -> Vec<u8> {
             // >=2168 the pack list count is a varuint, not
             // the le16 of 818..=1001: one trailing byte here
             // leaves the packet malformed for those clients.
-            w.varuint(0); // resource packs
+            w.varuint(packs.len() as u64);
+            for p in packs {
+                w.uuid(p.uuid);
+                w.string(p.version);
+                w.le64(p.size);
+                w.string("").string("").string("");
+                w.bool(false).bool(false).bool(false);
+                w.string("");
+            }
         }
         _ => {
             // 818..=1001
             w.bool(false); // force disable vibrant visuals
             w.bytes(&[0u8; 16]); // world template uuid (nil)
             w.string(""); // world template version
-            w.le16(0); // resource packs
+            w.le16(packs.len() as u16); // resource packs
+            for p in packs {
+                w.uuid(p.uuid);
+                w.string(p.version);
+                w.le64(p.size);
+                w.string("").string("").string("");
+                w.bool(false).bool(false).bool(false);
+                w.string("");
+            }
         }
     }
     w.finish()
@@ -440,15 +516,28 @@ pub fn resource_packs_info_packet_for(protocol: u32) -> Vec<u8> {
 /// ResourcePackStack (id 7) with no packs, in this protocol's
 /// shape; base-game version is the client's own version.
 pub fn resource_pack_stack_packet_for(protocol: u32) -> Vec<u8> {
-    if protocol == NATIVE_PROTOCOL {
-        return crate::packets::resource_pack_stack_packet();
-    }
+    resource_pack_stack_packet_with(protocol, false, &[])
+}
+
+/// ResourcePackStack (id 7) with `(id, version)` entries in
+/// application order (dependencies first). Native 766 is
+/// byte-identical to the legacy single-pack encoder.
+pub fn resource_pack_stack_packet_with(
+    protocol: u32,
+    forced: bool,
+    packs: &[(&str, &str)],
+) -> Vec<u8> {
     let mut w = Writer::new();
     w.packet(PK_RESOURCE_PACK_STACK);
-    w.bool(false); // texture pack required
-    w.varuint(0); // addon list
+    w.bool(forced); // texture pack required
     if protocol < 898 {
-        w.varuint(0); // texture pack list (dropped at 898)
+        w.varuint(0); // addon list
+    }
+    w.varuint(packs.len() as u64); // resource pack list
+    for (id, version) in packs {
+        w.string(id);
+        w.string(version);
+        w.string(""); // sub pack name
     }
     w.string(game_version(protocol).unwrap_or(config::MINECRAFT_VERSION));
     w.bytes(&experiments_bytes());

@@ -457,11 +457,32 @@ fn join_client(server: SocketAddr, protocol: u32) -> Client {
         protocol,
         c.play_statuses()
     );
-    c.send_batch(&[packet(0x08, &[3, 0, 0])]);
-    c.wait_until("ResourcePackStack", |c| {
-        c.has_packet(PK_RESOURCE_PACK_STACK)
-    });
-    c.send_batch(&[packet(0x08, &[4, 0, 0])]);
+    if protocol >= 2168 {
+        // >=2168 ResourcePackClientResponse: varuint wire status
+        // (legacy - 1) + status-name string, no pack list except
+        // for downloading.
+        let mut have_all = Vec::new();
+        varuint(2, &mut have_all);
+        let name = b"downloadingfinished";
+        varuint(name.len() as u64, &mut have_all);
+        have_all.extend_from_slice(name);
+        c.send_batch(&[packet(0x08, &have_all)]);
+        c.wait_until("ResourcePackStack", |c| {
+            c.has_packet(PK_RESOURCE_PACK_STACK)
+        });
+        let mut completed = Vec::new();
+        varuint(3, &mut completed);
+        let name = b"resourcepackstackfinished";
+        varuint(name.len() as u64, &mut completed);
+        completed.extend_from_slice(name);
+        c.send_batch(&[packet(0x08, &completed)]);
+    } else {
+        c.send_batch(&[packet(0x08, &[3, 0, 0])]);
+        c.wait_until("ResourcePackStack", |c| {
+            c.has_packet(PK_RESOURCE_PACK_STACK)
+        });
+        c.send_batch(&[packet(0x08, &[4, 0, 0])]);
+    }
     c.wait_until("StartGame", |c| c.has_packet(PK_START_GAME));
     let mut radius_payload = Vec::new();
     varuint(4, &mut radius_payload); // zigzag radius 2
