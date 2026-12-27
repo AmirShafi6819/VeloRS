@@ -66206,6 +66206,205 @@ struct CmdCtx<'a> {
     sender: SocketAddr,
 }
 
+/// Reserved executor id for a command block's own command run.
+/// Real player/mob runtime ids are assigned small and sequential
+/// (see e.g. `CmdCtx::snapshot`'s `p.runtime_id()`), so an id this
+/// far from zero can never collide with and borrow a real
+/// entity's identity -- `Exec::sender` falls back to
+/// `EntityRef::new_player(sender_id, ...)` on an unmatched id,
+/// and that fallback must stay unmatched here, not accidentally
+/// alias whichever player happened to hold this runtime id.
+const COMMAND_BLOCK_SENDER_ID: u64 = u64::MAX - 100;
+
+/// Command-block command context. World access is identical to a
+/// real player's (`CmdCtx`, reused by delegation below -- block
+/// reads/writes, structure placement, biome queries all behave
+/// exactly as they do for a player-issued command, maximum
+/// compatibility with the existing executor). Only `snapshot()`
+/// differs: a command block runs with full permission
+/// unconditionally in vanilla, never gated by any player's op
+/// status, so this injects its own synthetic, always-operator
+/// sender instead of resolving one from a `SocketAddr`.
+struct CmdBlockCtx<'a> {
+    inner: CmdCtx<'a>,
+    pos: BlockPos,
+    dimension: i32,
+    /// The block's `CustomName` NBT when set, else Bedrock's
+    /// vanilla unnamed-command-block executor label.
+    display_name: String,
+}
+
+impl CommandWorld for CmdBlockCtx<'_> {
+    fn block_name(&mut self, pos: BlockPos, dimension: i32) -> String {
+        self.inner.block_name(pos, dimension)
+    }
+    fn block_runtime(&mut self, pos: BlockPos, dimension: i32) -> i32 {
+        self.inner.block_runtime(pos, dimension)
+    }
+    fn set_block(
+        &mut self,
+        pos: BlockPos,
+        dimension: i32,
+        name: &str,
+        states: &[(String, String)],
+    ) -> i32 {
+        self.inner.set_block(pos, dimension, name, states)
+    }
+    fn set_block_runtime(
+        &mut self,
+        pos: BlockPos,
+        dimension: i32,
+        name: &str,
+        runtime_id: i32,
+    ) -> i32 {
+        self.inner.set_block_runtime(pos, dimension, name, runtime_id)
+    }
+    fn surface_height(&mut self, x: i32, z: i32, dimension: i32) -> i32 {
+        self.inner.surface_height(x, z, dimension)
+    }
+    fn biome_at(&mut self, x: i32, z: i32, dimension: i32) -> Option<String> {
+        self.inner.biome_at(x, z, dimension)
+    }
+    fn locate_structure(
+        &mut self,
+        structure: &str,
+        from: Vec3,
+        dimension: i32,
+    ) -> Option<BlockPos> {
+        self.inner.locate_structure(structure, from, dimension)
+    }
+    fn place_structure(
+        &mut self,
+        structure: &str,
+        pos: BlockPos,
+        dimension: i32,
+    ) -> Result<usize, String> {
+        self.inner.place_structure(structure, pos, dimension)
+    }
+    fn place_feature(
+        &mut self,
+        feature: &str,
+        pos: BlockPos,
+        dimension: i32,
+    ) -> Result<usize, String> {
+        self.inner.place_feature(feature, pos, dimension)
+    }
+}
+
+impl CommandContext for CmdBlockCtx<'_> {
+    fn snapshot(&mut self) -> ContextSnapshot {
+        let mut snap = self.inner.snapshot();
+        snap.sender_id = COMMAND_BLOCK_SENDER_ID;
+        let position: Vec3 = (
+            self.pos.0 as f32,
+            self.pos.1 as f32 + 0.5,
+            self.pos.2 as f32,
+        );
+        let mut sender = EntityRef::new_player(
+            COMMAND_BLOCK_SENDER_ID,
+            self.display_name.clone(),
+            position,
+        );
+        sender.is_player = false;
+        sender.kind = "minecraft:command_block".into();
+        sender.dimension = self.dimension;
+        // The one deliberate exception to "an unknown executor id
+        // keeps its own default" (see `Exec::sender`): a command
+        // block's default permission IS operator, unconditionally,
+        // matching vanilla.
+        sender.op = true;
+        snap.entities.push(sender);
+        snap
+    }
+}
+
+impl Game {
+    /// Run a command block's stored command as its always-operator
+    /// executor (see `CmdBlockCtx`), then write the vanilla
+    /// LastOutput/SuccessCount feedback NBT back into the block
+    /// entity and resync it, exactly like a player submitting the
+    /// edit GUI. `entity.command_text` empty is a silent no-op
+    /// (vanilla: an unconfigured command block does nothing,
+    /// not an error). Caller decides WHEN to call this (redstone
+    /// edge for impulse, every powered tick for repeating, chain
+    /// propagation) -- not implemented yet, so nothing currently
+    /// calls this; it is wired to the GUI write path and compiles
+    /// standalone, verified by `cargo check`.
+    #[allow(dead_code)]
+    fn run_command_block(&mut self, pos: BlockPos, dimension: i32) {
+        let cpos = containers::BlockPos::new(dimension, pos.0, pos.1, pos.2);
+        let (command, display_name) = {
+            let Some(entity) = self.containers.get(&cpos) else { return; };
+            if entity.kind != ContainerKind::CommandBlock {
+                return;
+            }
+            let command = entity.command_text.trim().to_string();
+            if command.is_empty() {
+                return;
+            }
+            let display_name = entity.custom_name.clone()
+                .unwrap_or_else(|| "@".to_string());
+            (command, display_name)
+        };
+        // Unused by CmdBlockCtx::snapshot (sender_id/op are
+        // overridden there), but CmdCtx's field is a SocketAddr;
+        // any value works since nothing keys off it for a block.
+        let dummy_addr: SocketAddr = ([0, 0, 0, 0], 0).into();
+        let mut ctx = CmdBlockCtx {
+            inner: CmdCtx { game: self, sender: dummy_addr },
+            pos,
+            dimension,
+            display_name,
+        };
+        let result = commands::execute_command(&mut ctx, &command);
+        for effect in &result.effects {
+            // DropItem/Particle fall back to the ISSUING PLAYER's
+            // dimension when none is implied by the effect itself
+            // (see `apply_command_effect`); a command block has no
+            // player to fall back to, so that lookup would default
+            // to overworld and misplace the effect for a Nether/
+            // End block. Handle these two with the block's own
+            // known-correct dimension; everything else is
+            // dimension-agnostic (keyed by a real target id) or
+            // has no player fallback, so it is unaffected and can
+            // go through the normal path unchanged.
+            match effect {
+                Effect::DropItem { stack, position } => {
+                    self.spawn_item_entity(
+                        stack.clone(),
+                        [position.0 as f64, position.1 as f64, position.2 as f64],
+                        [0.0, 0.0, 0.0],
+                        10,
+                        dimension,
+                    );
+                }
+                Effect::Particle { name, position, .. } => {
+                    self.broadcast(
+                        spawn_particle_effect_packet(name, *position),
+                        None,
+                        Some(dimension),
+                    );
+                }
+                _ => {
+                    self.apply_command_effect(dummy_addr, effect.clone());
+                }
+            }
+        }
+        let last_output = result.messages.iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(entity) = self.containers.get_mut(&cpos) {
+            if entity.kind == ContainerKind::CommandBlock {
+                entity.command_last_output = last_output;
+                entity.command_success_count = if result.success { 1 } else { 0 };
+                entity.dirty = true;
+            }
+        }
+        self.send_block_actor_data(dimension, pos);
+    }
+}
+
 impl CommandWorld for CmdCtx<'_> {
     fn block_name(&mut self, pos: BlockPos, dimension: i32) -> String {
         self.game.world.block_name(pos.0, pos.1, pos.2, dimension)
