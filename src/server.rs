@@ -1174,6 +1174,8 @@ pub(crate) fn entity_portal_destination(
         }
         _ => None,
     }
+}
+
 /// Candidate columns tried per `spawnradius` scatter before
 /// falling back to the exact lifted world spawn. Bounds the
 /// chunk-generation cost of a large radius in ocean/void
