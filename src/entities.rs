@@ -8237,6 +8237,15 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
             cause: "death".into(),
         });
     }
+    // BUGFIX #7: fire the vanilla death-sequence event once;
+    // tick_corpse below keeps the corpse around for
+    // duration::DRAGON_DEATH (~10s) instead of the generic
+    // 1s corpse delay so the sequence has time to play.
+    if e.short == "ender_dragon" {
+        events.push(EntityEvent::ActorEvent {
+            id: e.runtime_id, event: 37, data: 0,
+        });
+    }
     e.dead = true;
     // Corpse state: RemoveMob is deferred DEATH_TICKS ticks
     // (see tick_corpse). Instant only for crystal/despawn.
@@ -8261,7 +8270,16 @@ fn tick_corpse(e: &mut Mob, world: Option<&dyn BlockAccess>)
     -> Vec<EntityEvent>
 {
     let mut events = Vec::new();
-    if !e.dead || e.death_ticks >= DEATH_TICKS {
+    // BUGFIX #7: Ender Dragon keeps its multi-second vanilla
+    // death sequence (duration::DRAGON_DEATH, ~10s) before
+    // removal instead of the generic 1s corpse delay; every
+    // other mob is unaffected.
+    let corpse_ticks = if e.short == "ender_dragon" {
+        crate::animations::duration::DRAGON_DEATH as u32
+    } else {
+        DEATH_TICKS
+    };
+    if !e.dead || e.death_ticks >= corpse_ticks {
         return events;
     }
     e.age += 1;
@@ -8294,7 +8312,7 @@ fn tick_corpse(e: &mut Mob, world: Option<&dyn BlockAccess>)
             });
         }
     }
-    if e.death_ticks >= DEATH_TICKS {
+    if e.death_ticks >= corpse_ticks {
         // Vanilla death poof at corpse expiry.
         events.push(EntityEvent::Particle {
             name: "minecraft:basic_smoke_particle".into(),
