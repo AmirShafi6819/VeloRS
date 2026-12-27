@@ -109,7 +109,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `mob-ai-enabled` | `true` | Mob AI ticking. Off = mobs freeze (no movement, targeting or attacks). |
 | `mob-spawning-enabled` | `true` | Natural mob spawning (also gated by gamerule domobspawning). |
 | `lighting-enabled` | `true` | Light-level calculation for spawning. Off = everywhere counts as full daylight. |
-| `weather-enabled` | `true` | Weather system. Off = weather locked to clear, /weather refused. |
+| `weather-enabled` | `true` | Weather system with vanilla rain/thunder/clearWeatherTime timers and LevelEvent sync. Off = weather locked to clear, `/weather` and plugin `world.set_weather` refused. |
 | `autosave-enabled` | `true` | Periodic autosave snapshot to worlds/<level-name>/. |
 | `entities-enabled` | `true` | Item/projectile/XP-orb entity ticking (mob AI has its own toggle). |
 | `nether-enabled` | `true` | Nether dimension. Off = nether chunks generate as void. |
@@ -144,7 +144,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `send-command-feedback` | `true` | Commands send feedback to the sender (gamerule sendcommandfeedback, forwarded to clients). When `false`, successful command feedback is suppressed for the executing player; error messages, `/say`-style broadcasts and command effects are still delivered. Startup: on an existing world the persisted gamerule wins over this key until `/reload` re-seeds it. |
 | `do-insomnia` | `true` | Phantoms spawn for sleepless players (gamerule doinsomnia). |
 | `do-daylight-cycle` | `true` | Time of day advances (gamerule dodaylightcycle). |
-| `do-weather-cycle` | `true` | Weather changes on its own (gamerule doweathercycle). |
+| `do-weather-cycle` | `true` | Automatic vanilla rain/thunder timers run (gamerule doweathercycle; not a fixed interval). Sleeping while raining with doweathercycle clears weather and both timers. |
 | `do-fire-tick` | `true` | Fire spreads and burns out (gamerule dofiretick). |
 | `immediate-respawn` | `false` | Skip the death screen (gamerule doimmediaterespawn). **Enforced** on the death path; in a hardcore world the automatic respawn switches the player to spectator. |
 | `do-limited-crafting` | `false` | Only craft unlocked recipes (gamerule dolimitedcrafting; Bedrock default false). |
@@ -163,7 +163,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `random-tick-speed` | `1` | Random block ticks per chunk section (gamerule randomtickspeed; this config key is clamped 0-4096; the live gamerule accepts negative ints which disable random ticks and caps at 4096; effective cap 1000 in the tick engine, so 1001-4096 run as 1000). Startup: persisted gamerule wins on an existing world; `/reload` re-seeds. |
 | `spawn-radius` | `5` | World-spawn scatter radius (gamerule spawnradius, forwarded to clients; Bedrock default 5, not Java 10; clamped 0-128). **Enforced live:** fresh joins, dead-save resets and world-spawn respawns scatter within floor(world spawn) ± radius onto full-support ground (bounded retries, fallback to the lifted exact spawn); radius 0 is the exact lifted spawn and draws no RNG; bed/anchor spawn points stay exact. |
 | `max-command-chain-length` | `65536` | Max chained commands (gamerule maxcommandchainlength, forwarded to clients). **Not enforced yet:** no command-chain cap reads it. |
-| `weather-cycle-interval-ticks` | `12000` | Ticks between automatic weather changes (12000 = 10 minutes). |
+| `weather-cycle-interval-ticks` | `12000` | Legacy compatibility key (minimum 20): still parsed/round-tripped, but no longer drives the weather cycle; vanilla rain/thunder/clearWeatherTime timers replaced the fixed interval. |
 | `allow-flight` | `true` | Allow flight-like movement; false tightens movement correction for survival players. |
 | `chat-enabled` | `true` | Player chat messages are broadcast (commands still work when off). |
 | `command-blocks-enabled` | `true` | Operator interaction with command blocks (gamerule commandblocksenabled, forwarded to clients; Bedrock default true). **Interaction-gate only:** false blocks operator interaction, but command-block execution is not wired yet, so true does not make command blocks run. |

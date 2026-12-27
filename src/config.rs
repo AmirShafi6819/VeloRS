@@ -2066,6 +2066,9 @@ pub struct Config {
     pub random_tick_speed: i64,
     pub spawn_radius: i64,
     pub max_command_chain_length: i64,
+    /// Legacy compatibility key (clamped minimum 20, still
+    /// listed/round-tripped); the live cycle uses vanilla
+    /// rain/thunder/clearWeatherTime timers instead.
     pub weather_cycle_interval_ticks: u64,
     pub allow_flight: bool,
     pub chat_enabled: bool,
@@ -2404,7 +2407,7 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Modules (modular toggles)", "mob-ai-enabled", "Mob AI ticking. Off = mobs freeze (no movement, targeting or attacks)."),
     ("Modules (modular toggles)", "mob-spawning-enabled", "Natural mob spawning (also gated by gamerule domobspawning). Double-gated (this key AND the gamerule): false here always blocks, true can be vetoed by the persisted gamerule at startup on an existing world; /reload re-seeds from this file."),
     ("Modules (modular toggles)", "lighting-enabled", "Light-level calculation for spawning. Off = everywhere counts as full daylight."),
-    ("Modules (modular toggles)", "weather-enabled", "Weather system. Off = weather locked to clear, /weather refused."),
+    ("Modules (modular toggles)", "weather-enabled", "Weather system with vanilla rain/thunder/clearWeatherTime timers and LevelEvent sync. Off = weather locked to clear, /weather and plugin world.set_weather refused."),
     ("Modules (modular toggles)", "autosave-enabled", "Periodic autosave snapshot to worlds/<level-name>/."),
     ("Modules (modular toggles)", "entities-enabled", "Item/projectile/XP-orb entity ticking (mob AI has its own toggle)."),
     ("Modules (modular toggles)", "nether-enabled", "Nether dimension. Off = nether chunks generate as void."),
@@ -2435,7 +2438,7 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Gameplay", "send-command-feedback", "Commands send feedback to the sender (gamerule sendcommandfeedback, forwarded to clients). When false, successful command feedback is suppressed for the executing player while error messages, /say-/me broadcasts and command effects still run. Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
     ("Gameplay", "do-insomnia", "Phantoms spawn for sleepless players (gamerule doinsomnia). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
     ("Gameplay", "do-daylight-cycle", "Time of day advances (gamerule dodaylightcycle). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
-    ("Gameplay", "do-weather-cycle", "Weather changes on its own (gamerule doweathercycle). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
+    ("Gameplay", "do-weather-cycle", "Automatic vanilla rain/thunder timers run (gamerule doweathercycle; rain/thunder durations 12000..=24000 / 3600..=15600, clear delays 12000..=180000, not a fixed interval). Sleeping while raining with doweathercycle clears weather and both timers. Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
     ("Gameplay", "do-fire-tick", "Fire spreads and burns out (gamerule dofiretick). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
     ("Gameplay", "immediate-respawn", "Skip the death screen (gamerule doimmediaterespawn). Enforced on the death path; in a hardcore world the automatic respawn switches the player to spectator. Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
     ("Gameplay", "do-limited-crafting", "Only craft unlocked recipes (gamerule dolimitedcrafting; Bedrock default false). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
@@ -2455,7 +2458,7 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Gameplay", "random-tick-speed", "Random block ticks per chunk section (gamerule randomtickspeed; this config key is clamped 0-4096; the live gamerule accepts negative ints which disable random ticks and caps at 4096). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file. Effective cap is 1000 in the tick engine, so 1001-4096 run as 1000."),
     ("Gameplay", "spawn-radius", "World-spawn scatter radius (gamerule spawnradius, forwarded to clients; Bedrock default 5, not Java 10; clamped 0-128). Enforced live: fresh joins, dead-save resets and world-spawn respawns scatter within floor(world spawn) +/- radius onto full-support ground; radius 0 preserves the exact lifted spawn and draws no RNG; bed/anchor spawn points stay exact. Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
     ("Gameplay", "max-command-chain-length", "Max chained commands (gamerule maxcommandchainlength, forwarded to clients). NOT enforced yet: no command-chain cap reads it (warned by name when non-default). Startup: on an existing world the persisted gamerule wins over this key; /reload re-seeds it from this file."),
-    ("Gameplay", "weather-cycle-interval-ticks", "Ticks between automatic weather changes (12000 = 10 minutes; minimum 20)."),
+    ("Gameplay", "weather-cycle-interval-ticks", "Legacy compatibility key (minimum 20): still parsed/round-tripped, but no longer drives the weather cycle -- vanilla rain/thunder/clearWeatherTime timers replaced the fixed interval."),
     ("Gameplay", "allow-flight", "Allow flight-like movement; false tightens movement correction for survival players."),
     ("Gameplay", "chat-enabled", "Player chat messages are broadcast (commands still work when off)."),
     ("Gameplay", "command-blocks-enabled", "Operator interaction with command blocks (gamerule commandblocksenabled, forwarded to clients; Bedrock default true). Interaction-gate only: false blocks operator interaction, but command-block execution is NOT wired yet (the redstone trigger has no server consumer), so true does not make command blocks run. Startup: the persisted gamerule is wire-only here, interaction reads this key; /reload re-seeds the gamerule from this file."),
