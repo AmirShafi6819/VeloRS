@@ -913,6 +913,47 @@ mod tests {
     }
 
     #[test]
+    fn start_game_carries_new_bool_gamerules_for_every_version() {
+        let player = PlayerState::default();
+        let world = WorldState {
+            gamerules: vec![
+                (
+                    "projectilescanbreakblocks".to_string(),
+                    GameRuleValue::Bool(true),
+                ),
+                (
+                    "tntexplosiondropdecay".to_string(),
+                    GameRuleValue::Bool(false),
+                ),
+            ],
+            ..WorldState::default()
+        };
+        for (protocol, _) in SUPPORTED {
+            let pkt = start_game_packet_for(
+                *protocol,
+                &player,
+                &world,
+                &StartGameConfig::default(),
+            );
+            assert_eq!(
+                pkt[0],
+                PK_START_GAME as u8,
+                "protocol {protocol}"
+            );
+            for name in [
+                "projectilescanbreakblocks",
+                "tntexplosiondropdecay",
+            ] {
+                assert!(
+                    pkt.windows(name.len())
+                        .any(|w| w == name.as_bytes()),
+                    "protocol {protocol} missing {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn start_game_family_deltas_have_exact_lengths() {
         // Same player/world/config, no gamerules: length deltas
         // are exactly the family fields (version strings are

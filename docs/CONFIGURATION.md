@@ -1,25 +1,24 @@
 # server.properties reference
 
-Synced with the property table in `src/config.rs` (`PROPERTIES`, 154 keys;
+Synced with the property table in `src/config.rs` (`PROPERTIES`, 156 keys;
 the same table renders a fresh default file and drives the parser).
-All 154 parse, render, take a `VELORS_<KEY>` env override and reload, but
+All 156 parse, render, take a `VELORS_<KEY>` env override and reload, but
 not all are fully consumed. The census pinned in `src/config.rs` is
-**25/154 not fully live**: `PARSE_ONLY_KEYS` (**20** — warn/wire/log-only,
-enforcement not wired: `online-mode`, `hardcore`, the five wire-only BDS
+**23/156 not fully live**: `PARSE_ONLY_KEYS` (**18** — warn/wire/log-only,
+enforcement not wired: `online-mode`, the five wire-only BDS
 keys `server-authoritative-movement`,
 `server-authoritative-block-breaking`, `disable-player-interaction`,
 `texturepack-required` (no packs are sent) and
 `block-network-ids-are-hashes` (`false` only flips the advertised byte;
 the encoder always produces hash ids),
-9 log-only BDS keys, plus four gamerule properties forwarded to clients
-but not enforced by the server — `do-entity-drops`,
-`command-block-output`,
+9 log-only BDS keys, plus three gamerule properties forwarded to clients
+but not enforced by the server — `command-block-output`,
 `max-command-chain-length`, `function-command-limit`) plus
 `BDS_UNCONSUMED_KEYS` (**5** stored/typed-only
 with zero consumers: the three `content-log-*` keys, `disable-persona`,
-`disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**25**); a
-non-default value for any of the 25 is named at startup/`/reload`. The other
-129/154 sit outside that list, but 3 of them are still only scan gates (the
+`disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**23**); a
+non-default value for any of the 23 is named at startup/`/reload`. The other
+133/156 sit outside that list, but 3 of them are still only scan gates (the
 datapack / resource-pack / behavior-pack toggles, which only gate a
 startup/reload folder count — pack loading/sending is a later phase),
 `client-side-chunk-generation-enabled` is wire + ratio-gate only, and
@@ -29,13 +28,14 @@ run). Those five stay out of the census on purpose: they default `true`
 and `false` is the honoured direction, so census membership would warn
 the working value and stay silent on the default; their limit is
 labelled per row instead. Separate from that census:
-`difficulty` and the 35 gamerule properties
+`difficulty`, `hardcore` and the 37 gamerule properties
 (`GAMERULE_PROPERTY_KEYS` in `src/config.rs`) are enforced, but at
 startup on an existing world the persisted `level-state.nbt` wins over
-the file (gamerules are NBT-only; difficulty also falls back to the KV
-snapshot), so editing them and restarting does not apply them — config
-seeds a fresh world and `/reload` re-seeds them from the file, stomping
-any runtime `/gamerule` change. Seven are double-gated
+the file (gamerules and hardcore are NBT-only; difficulty also falls
+back to the KV snapshot), so editing them and restarting does not apply
+them — config seeds a fresh world and `/reload` re-seeds gamerules from
+the file, stomping any runtime `/gamerule` change (hardcore is a locked
+world flag and is not changed by `/reload`). Seven are double-gated
 (`pvp`, `fall-damage`, `fire-damage`, `drowning-damage`,
 `freeze-damage`, `show-death-messages`, `mob-spawning-enabled`):
 `false` in the file always blocks, `true` can still be vetoed by the
@@ -43,8 +43,10 @@ persisted gamerule at startup. The
 25 BDS keys in the Network table below are labelled live / wire-only /
 log-only / stored-only per row; do not read "parses" as "wired". An existing `server.properties` is never overwritten
 on startup, so a file rendered by an older build can lag: the copy in
-this repo currently has 108 keys, missing 34 (`bonus-chest`, the eight
-gamerule properties `do-limited-crafting` …
+this repo currently has 115 keys, missing 41 (`flat-biome`,
+`checkerboard-biomes`, `flat-decoration`, `flat-lakes`, `mobai`,
+`bonus-chest`, the ten gamerule properties `tnt-explosion-drop-decay`,
+`projectiles-can-break-blocks`, `do-limited-crafting` …
 `players-sleeping-percentage`, and all 25 BDS keys — absent keys fall
 back to their defaults), and still pins `show-coordinates=false`,
 overriding the current Bedrock default `true`. Delete/regenerate it or add
@@ -85,7 +87,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `gamemode` | `survival` | Default game mode: survival\|creative\|adventure\|spectator (or 0-3). |
 | `force-gamemode` | `false` | Force the default gamemode on every join, ignoring the saved one. |
 | `difficulty` | `easy` | peaceful\|easy\|normal\|hard (or 0-3). Peaceful also stops hostile spawning. Startup: on an existing world the persisted world state wins over this key; `/reload` re-seeds it from this file. |
-| `hardcore` | `false` | Hardcore flag sent to clients (death handling is not hardcore yet). |
+| `hardcore` | `false` | Hardcore world flag (sent to clients and persisted in `level-state.nbt`). On an existing NBT world the persisted flag wins over this key. **Enforced:** locks difficulty to Hard (including `/difficulty`), disables bed/anchor respawns, and uses the hardcore death flow (Spectate World or immediate respawn to spectator). |
 | `bonus-chest` **(restart)** | `false` | **Live.** Place a bonus chest (starter loot + torches) near spawn when a NEW world is created; existing worlds are never retro-fitted. Not a real BDS `server.properties` key — in vanilla Bedrock this is a world-creation toggle (default off) carried in LevelSettings; this is velors' BDS-style spelling of it. The fresh-world stamp is wired and the LevelSettings bool sent to clients is sourced from the persisted creation fact, so flipping the key on an existing world does not advertise a chest that was never stamped. |
 | `view-distance` | `6` (Android `4`) | Chunk radius sent to clients (clamped 2-32). Higher = more RAM/bandwidth. |
 | `simulation-distance` | `4` | Chunk radius around players where mobs tick / spawn (clamped 2-12; BDS tick-distance, vanilla range 4-12, min kept at 2 for phone perf). tick-distance is accepted as an alias. |
@@ -131,18 +133,20 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `mob-griefing` | `true` | Mobs may modify blocks, e.g. creeper explosions (gamerule mobgriefing). |
 | `do-mob-loot` | `true` | Mobs drop loot on death (gamerule domobloot). |
 | `do-tile-drops` | `true` | Blocks drop items when broken (gamerule dotiledrops). |
-| `do-entity-drops` | `true` | Non-mob entities drop items (gamerule doentitydrops, forwarded to clients). **Not enforced yet:** entity drops are not gated by it; non-default is named at startup/`/reload`. |
+| `do-entity-drops` | `true` | Non-mob entities drop items (gamerule doentitydrops, forwarded to clients). **Enforced live:** drops from item frames, armor stands, minecarts/boats, hanging entities and destroyed vehicles are gated by the live rule (mob loot is gamerule domobloot). |
 | `tnt-explodes` | `true` | TNT can explode (gamerule tntexplodes). |
+| `tnt-explosion-drop-decay` | `false` | TNT block drops decay randomly by distance like other explosions (gamerule tntexplosiondropdecay; Bedrock default false). **Enforced live:** when false TNT explosions drop every destroyed block (still gated by dotiledrops); when true TNT explosions use the normal decay. |
+| `projectiles-can-break-blocks` | `true` | Impact projectiles break chorus flowers, pointed dripstone and decorated pots (gamerule projectilescanbreakblocks; Bedrock default true). **Enforced live** in the projectile hit path. |
 | `respawn-blocks-explode` | `true` | Beds/anchors explode in wrong dimensions (gamerule respawnblocksexplode). |
 | `show-coordinates` | `true` | Show coordinates to players (gamerule showcoordinates; Bedrock 1.21 default true — older rendered files may still pin `false`). |
-| `show-death-messages` | `true` | Broadcast death messages (gamerule showdeathmessages). |
+| `show-death-messages` | `true` | Broadcast death messages (gamerule showdeathmessages); also gates the owner-only message when a tamed pet dies. |
 | `command-block-output` | `true` | Command blocks report output (gamerule commandblockoutput, forwarded to clients). **Not enforced yet;** non-default is named at startup/`/reload`. |
 | `send-command-feedback` | `true` | Commands send feedback to the sender (gamerule sendcommandfeedback, forwarded to clients). When `false`, successful command feedback is suppressed for the executing player; error messages, `/say`-style broadcasts and command effects are still delivered. Startup: on an existing world the persisted gamerule wins over this key until `/reload` re-seeds it. |
 | `do-insomnia` | `true` | Phantoms spawn for sleepless players (gamerule doinsomnia). |
 | `do-daylight-cycle` | `true` | Time of day advances (gamerule dodaylightcycle). |
 | `do-weather-cycle` | `true` | Weather changes on its own (gamerule doweathercycle). |
 | `do-fire-tick` | `true` | Fire spreads and burns out (gamerule dofiretick). |
-| `immediate-respawn` | `false` | Skip the death screen (gamerule doimmediaterespawn). |
+| `immediate-respawn` | `false` | Skip the death screen (gamerule doimmediaterespawn). **Enforced** on the death path; in a hardcore world the automatic respawn switches the player to spectator. |
 | `do-limited-crafting` | `false` | Only craft unlocked recipes (gamerule dolimitedcrafting; Bedrock default false). |
 | `recipes-unlock` | `true` | Recipes unlock as items are collected (gamerule recipesunlock; Bedrock default true). |
 | `show-border-effect` | `true` | Border blocks show red particles (gamerule showbordereffect; Bedrock default true). |
@@ -156,7 +160,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `spawn-npcs` | `true` | Natural spawning includes villagers/NPCs. |
 | `natural-spawn-interval-ticks` | `20` | Ticks between natural-spawn attempts (20 = once per second). |
 | `mob-cap-multiplier` | `1` (Android `0.7`) | Scales how many mobs natural spawning may add per attempt (0.1-10). Only values below 1 reduce spawning; above 1 does not increase it yet (2-10 spawn exactly like 1). |
-| `random-tick-speed` | `1` | Random block ticks per chunk section (gamerule randomtickspeed; clamped 0-4096, effective cap 1000 in the tick engine, so 1001-4096 run as 1000). Startup: persisted gamerule wins on an existing world; `/reload` re-seeds. |
+| `random-tick-speed` | `1` | Random block ticks per chunk section (gamerule randomtickspeed; this config key is clamped 0-4096; the live gamerule accepts negative ints which disable random ticks and caps at 4096; effective cap 1000 in the tick engine, so 1001-4096 run as 1000). Startup: persisted gamerule wins on an existing world; `/reload` re-seeds. |
 | `spawn-radius` | `5` | World-spawn scatter radius (gamerule spawnradius, forwarded to clients; Bedrock default 5, not Java 10; clamped 0-128). **Enforced live:** fresh joins, dead-save resets and world-spawn respawns scatter within floor(world spawn) ± radius onto full-support ground (bounded retries, fallback to the lifted exact spawn); radius 0 is the exact lifted spawn and draws no RNG; bed/anchor spawn points stay exact. |
 | `max-command-chain-length` | `65536` | Max chained commands (gamerule maxcommandchainlength, forwarded to clients). **Not enforced yet:** no command-chain cap reads it. |
 | `weather-cycle-interval-ticks` | `12000` | Ticks between automatic weather changes (12000 = 10 minutes). |
@@ -165,7 +169,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `command-blocks-enabled` | `true` | Operator interaction with command blocks (gamerule commandblocksenabled, forwarded to clients; Bedrock default true). **Interaction-gate only:** false blocks operator interaction, but command-block execution is not wired yet, so true does not make command blocks run. |
 | `entity-visibility-distance` | `96` (Android `64`) | Distance in blocks at which mobs are shown to players (hidden beyond +16). |
 | `item-despawn-seconds` | `300` | Seconds before dropped items despawn (vanilla 300; 0 = never; clamped to at most 86400). |
-## Gamerules (all 35 Bedrock rules)
+## Gamerules (all 37 Bedrock rules)
 
 Every Bedrock gamerule has a `server.properties` property at its vanilla
 default (asserted by `bh_config_bedrock_gamerule_defaults_complete` in
@@ -189,6 +193,8 @@ until `/reload` re-seeds them (see the census note at the top).
 | `dotiledrops` | `do-tile-drops` | `true` |
 | `doentitydrops` | `do-entity-drops` | `true` |
 | `tntexplodes` | `tnt-explodes` | `true` |
+| `tntexplosiondropdecay` | `tnt-explosion-drop-decay` | `false` |
+| `projectilescanbreakblocks` | `projectiles-can-break-blocks` | `true` |
 | `respawnblocksexplode` | `respawn-blocks-explode` | `true` |
 | `showcoordinates` | `show-coordinates` | `true` |
 | `showdeathmessages` | `show-death-messages` | `true` |
@@ -244,7 +250,7 @@ until `/reload` re-seeds them (see the census note at the top).
 The last 25 rows are the BDS keys (`BDS_KEYS` in `src/config.rs`, at BDS
 vanilla defaults) so a pasted BDS file parses here. Only 6/25 are fully
 live; 5 more are wire-only (value sent in StartGame, enforcement still
-parse-only, counted in the 20 `PARSE_ONLY_KEYS`), 9 are log-only and 5
+parse-only, counted in the 18 `PARSE_ONLY_KEYS`), 9 are log-only and 5
 stored/typed-only (`BDS_UNCONSUMED_KEYS`), labelled per row. Of the 25, only `server-portv6` needs a restart; the other 24 apply
 on `/reload` (for the dead ones, that means the parsed value reloads —
 nothing consumes it).

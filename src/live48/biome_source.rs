@@ -5,7 +5,7 @@
 //! `checkerboard-biomes` keys through this module at
 //! parse/load and stores them canonical (both out of
 //! the parse-only census: `config::PARSE_ONLY_KEYS`
-//! is 20 keys, `ALL_PARSE_ONLY_KEYS` 25, neither key
+//! is 18 keys, `ALL_PARSE_ONLY_KEYS` 23, neither key
 //! in either list), and `server::World`
 //! routes both into production chunk generation
 //! (below), so a non-default value changes generated
@@ -14463,21 +14463,21 @@ mod tests {
             !census.contains("\"flat-biome\"")
                 && !census.contains("\"checkerboard-biomes\""),
             "flat-biome/checkerboard-biomes stay out of              PARSE_ONLY_KEYS while server-routed");
-        // Census sizes 20/25, and neither key in the
-        // 25-key union either.
+        // Census sizes 18/23, and neither key in the
+        // 23-key union either.
         assert!(
             CONFIG.contains(concat!(
                 "pub const PARSE_ONLY_",
-                "KEYS: [&str; 20]"))
+                "KEYS: [&str; 18]"))
                 && CONFIG.contains(concat!(
                     "pub const ALL_PARSE_ONLY_",
-                    "KEYS: [&str; 25]")),
-            "config parse-only census is 20/25");
+                    "KEYS: [&str; 23]")),
+            "config parse-only census is 18/23");
         // End at the array's own `];`, not at
         // GAMERULE_PROPERTY_KEYS: a const-assert census
         // block quoting many keys sits between the two
         // declarations, and slicing to the latter counted
-        // those quoted keys too (58, not 25).
+        // those quoted keys too (58, not 23).
         let all_census = body(
             CONFIG,
             concat!("pub const ALL_PARSE_ONLY_", "KEYS"),
@@ -14488,7 +14488,7 @@ mod tests {
                 && !all_census
                     .contains("\"checkerboard-biomes\""),
             "flat-biome/checkerboard-biomes stay out of              ALL_PARSE_ONLY_KEYS while server-routed");
-        // Declaration size alone could keep 20/25 while
+        // Declaration size alone could keep 18/23 while
         // duplicating one key, dropping another, or
         // breaking the union: count the quoted entries
         // actually listed, require uniqueness, and
@@ -14505,13 +14505,13 @@ mod tests {
         let all_census_keys = quoted_keys(all_census);
         assert_eq!(
             census_keys.len(),
-            20,
-            "PARSE_ONLY_KEYS lists 20 keys: {census_keys:?}"
+            18,
+            "PARSE_ONLY_KEYS lists 18 keys: {census_keys:?}"
         );
         assert_eq!(
             all_census_keys.len(),
-            25,
-            "ALL_PARSE_ONLY_KEYS lists 25 keys: \
+            23,
+            "ALL_PARSE_ONLY_KEYS lists 23 keys: \
              {all_census_keys:?}"
         );
         for (label, keys) in [
@@ -14534,19 +14534,18 @@ mod tests {
                  PARSE_ONLY_KEYS key {key}"
             );
         }
-        // Exact union, in order, fully literal: all 25
+        // Exact union, in order, fully literal: all 23
         // keys named here, not derived from census_keys.
-        // Deriving the 20-key prefix from the census
+        // Deriving the 18-key prefix from the census
         // itself would let PARSE_ONLY_KEYS swap, drop,
         // or reorder a key and still pass sizes +
         // no-duplicates + subset + exact-extras; this
         // fails on any swap, drop, addition, or reorder
         // in either list until updated in the same
-        // change. First 20 = PARSE_ONLY_KEYS, last five
+        // change. First 18 = PARSE_ONLY_KEYS, last five
         // = the ALL-only extras.
         let expected_parse_only = [
             "online-mode",
-            "hardcore",
             "server-authoritative-movement",
             "player-movement-score-threshold",
             "player-movement-action-direction-threshold",
@@ -14561,19 +14560,17 @@ mod tests {
             "script-debugger-auto-attach",
             "texturepack-required",
             "block-network-ids-are-hashes",
-            "do-entity-drops",
             "command-block-output",
             "max-command-chain-length",
             "function-command-limit",
         ];
         assert_eq!(
             census_keys, expected_parse_only,
-            "PARSE_ONLY_KEYS is exactly these 20 keys, \
+            "PARSE_ONLY_KEYS is exactly these 18 keys, \
              in order"
         );
         let expected_union = [
             "online-mode",
-            "hardcore",
             "server-authoritative-movement",
             "player-movement-score-threshold",
             "player-movement-action-direction-threshold",
@@ -14588,7 +14585,6 @@ mod tests {
             "script-debugger-auto-attach",
             "texturepack-required",
             "block-network-ids-are-hashes",
-            "do-entity-drops",
             "command-block-output",
             "max-command-chain-length",
             "function-command-limit",
@@ -14600,16 +14596,16 @@ mod tests {
         ];
         assert_eq!(
             all_census_keys, expected_union,
-            "ALL_PARSE_ONLY_KEYS is exactly these 25 \
-             keys (20 parse-only + five extras), in order"
+            "ALL_PARSE_ONLY_KEYS is exactly these 23 \
+             keys (18 parse-only + five extras), in order"
         );
         // The five ALL-only extras are exactly the
         // zero-consumer census, in order: naming them
         // only in expected_union would let
         // BDS_UNCONSUMED_KEYS swap, drop, or reorder a
         // key while ALL_PARSE_ONLY_KEYS still matched
-        // the literal 25, silently breaking the
-        // documented 20 + 5 union. Pin the source list
+        // the literal 23, silently breaking the
+        // documented 18 + 5 union. Pin the source list
         // itself, its declared size, and the
         // flat/checkerboard absence there too
         // (server-routed keys belong in neither census).
@@ -14643,7 +14639,7 @@ mod tests {
              ALL-only extras, in order"
         );
         assert_eq!(
-            &all_census_keys[20..],
+            &all_census_keys[18..],
             unconsumed_keys.as_slice(),
             "ALL_PARSE_ONLY_KEYS tail is \
              BDS_UNCONSUMED_KEYS, in order"
@@ -14653,7 +14649,7 @@ mod tests {
         // ALL_PARSE_ONLY_KEYS above: the zero-consumer
         // list itself repeats no key, and no key sits
         // in both source lists (a cross-list repeat
-        // would double-count in the 25-key union
+        // would double-count in the 23-key union
         // warning even if each list looked clean
         // alone). The exact-literal pins above imply
         // this today; this names the defect directly
@@ -14679,16 +14675,16 @@ mod tests {
         // otherwise divergent compiled definition could
         // drift from the quoted lists undetected. Pin
         // the actual consts to the same literal order,
-        // plus the 20-prefix / 5-tail / chained-union
+        // plus the 18-prefix / 5-tail / chained-union
         // shape consumers iterate.
-        assert_eq!(crate::config::PARSE_ONLY_KEYS.len(), 20);
+        assert_eq!(crate::config::PARSE_ONLY_KEYS.len(), 18);
         assert_eq!(crate::config::BDS_UNCONSUMED_KEYS.len(), 5);
-        assert_eq!(crate::config::ALL_PARSE_ONLY_KEYS.len(), 25);
+        assert_eq!(crate::config::ALL_PARSE_ONLY_KEYS.len(), 23);
         assert_eq!(
             crate::config::PARSE_ONLY_KEYS.as_slice(),
             expected_parse_only.as_slice(),
             "compiled PARSE_ONLY_KEYS matches the \
-             literal 20, in order"
+             literal 18, in order"
         );
         assert_eq!(
             crate::config::BDS_UNCONSUMED_KEYS.as_slice(),
@@ -14700,10 +14696,10 @@ mod tests {
             crate::config::ALL_PARSE_ONLY_KEYS.as_slice(),
             expected_union.as_slice(),
             "compiled ALL_PARSE_ONLY_KEYS matches the \
-             literal 25, in order"
+             literal 23, in order"
         );
         assert_eq!(
-            &all_census_keys[..20],
+            &all_census_keys[..18],
             census_keys.as_slice(),
             "ALL_PARSE_ONLY_KEYS prefix is \
              PARSE_ONLY_KEYS, in order"
@@ -14721,7 +14717,7 @@ mod tests {
         // Explicit compiled exclusion, by key constant
         // and by literal: exact-literal equality above
         // implies it today, but naming the server-routed
-        // keys here keeps the 20/25 census honest if
+        // keys here keeps the 18/23 census honest if
         // those literals are ever loosened -- neither
         // flat nor checkerboard may re-enter any census
         // list (parse-only, unconsumed, or the union)
@@ -14746,7 +14742,7 @@ mod tests {
             crate::config::ALL_PARSE_ONLY_KEYS.len()
                 - crate::config::PARSE_ONLY_KEYS.len(),
             5,
-            "25-key union is the 20 parse-only keys \
+            "23-key union is the 18 parse-only keys \
              plus exactly five extras");
         for (label, keys) in [
             (

@@ -357,7 +357,7 @@ pub static COMMAND_ENUMS: &[(&str, &[&str])] = &[
     ("TimeQueryType", &["daytime", "gametime", "day"]),
     ("Weather", &["clear", "rain", "thunder"]),
     ("Difficulty", &["peaceful", "easy", "normal", "hard", "0", "1", "2", "3"]),
-    ("GameRule", &["commandblockoutput", "dodaylightcycle", "doentitydrops", "dofiretick", "doimmediaterespawn", "doinsomnia", "domobloot", "domobspawning", "dotiledrops", "doweathercycle", "drowningdamage", "falldamage", "firedamage", "freezedamage", "keepinventory", "maxcommandchainlength", "mobgriefing", "naturalregeneration", "pvp", "randomtickspeed", "respawnblocksexplode", "sendcommandfeedback", "showcoordinates", "showdeathmessages", "spawnradius", "tntexplodes", "dolimitedcrafting", "commandblocksenabled", "functioncommandlimit", "playerssleepingpercentage", "recipesunlock", "showbordereffect", "showdaysplayed", "showrecipemessages", "showtags"]),
+    ("GameRule", &["commandblockoutput", "dodaylightcycle", "doentitydrops", "dofiretick", "doimmediaterespawn", "doinsomnia", "domobloot", "domobspawning", "dotiledrops", "doweathercycle", "drowningdamage", "falldamage", "firedamage", "freezedamage", "keepinventory", "maxcommandchainlength", "mobgriefing", "naturalregeneration", "projectilescanbreakblocks", "pvp", "randomtickspeed", "respawnblocksexplode", "sendcommandfeedback", "showcoordinates", "showdeathmessages", "spawnradius", "tntexplodes", "tntexplosiondropdecay", "dolimitedcrafting", "commandblocksenabled", "functioncommandlimit", "playerssleepingpercentage", "recipesunlock", "showbordereffect", "showdaysplayed", "showrecipemessages", "showtags"]),
     ("Boolean", &["true", "false"]),
     // All 36 names packets::effect_id knows (ids 1..=36);
     // trial_omen/raid_omen/wind_charged/weaving/oozing/
@@ -558,13 +558,11 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
     ("damage", "partial: Bedrock /damage <target> <amount:int> [cause:DamageCause] and /damage <target> <amount:int> <cause> entity <damager> run live and are now the advertised AvailableCommands overloads (int amount, DamageCause enum validated, default cause none); still partial because a named damager is validated (exactly one entity) but not attributed yet (Effect::Damage has no damager channel, disclosed in the reply)"),
     ("title", "partial: Bedrock /title <player> clear|reset, /title <player> title|subtitle|actionbar <titleText>, and /title <player> times <fadeIn> <stay> <fadeOut> (int ticks) run live and are now the advertised AvailableCommands overloads (no optional text after clear/reset/times); still partial because Bedrock plain title text that looks like JSON is flattened like /titleraw instead of shown literally, and negative times are an honest error instead of being treated as 0"),
 ];
-/// Bedrock gamerules missing from packets::default_gamerules (26);
-/// defaults are the Bedrock 1.21.50 vanilla values (W109). Velors
-/// (Java) gamerule.rs only queries/sets by name, so the table is the
-/// Bedrock harmonization. Integrator: packets::default_gamerules
-/// should also carry these so StartGame syncs them before any set;
-/// until then /gamerule query falls back here and set emits
-/// Effect::SetGameRule, which the server stores + broadcasts.
+/// Legacy Bedrock gamerule fallback table: `packets::default_gamerules`
+/// now carries all 37 Bedrock rules (including these nine) with the
+/// same Bedrock 1.21.50 vanilla defaults (W109), so StartGame syncs
+/// them before any set. `/gamerule` query falls back here and set
+/// emits Effect::SetGameRule, which the server stores + broadcasts.
 pub static BEDROCK_EXTRA_GAMERULES: &[(&str, bool, i64)] = &[
     // (name, is_bool, default: bool as 0/1 or int value)
     ("dolimitedcrafting", true, 0),
@@ -612,8 +610,10 @@ pub fn all_default_gamerules() -> Vec<(String, GameRuleValue)> {
 /// Vanilla value range for int gamerules, if bounded.
 pub fn gamerule_int_range(rule: &str) -> Option<(i64, i64)> {
     match rule {
-        // Bedrock caps: randomtickspeed 0..=4096, spawnradius 0..=128.
-        "randomtickspeed" => Some((0, 4096)),
+        // Bedrock caps: randomtickspeed accepts negative ints
+        // (<= 0 disables random ticks) and caps at 4096;
+        // spawnradius 0..=128.
+        "randomtickspeed" => Some((i32::MIN as i64, 4096)),
         "spawnradius" => Some((0, 128)),
         "maxcommandchainlength" | "functioncommandlimit" => Some((0, i64::MAX)),
         // playerssleepingpercentage is unclamped in vanilla:
@@ -1157,6 +1157,8 @@ pub struct ContextSnapshot {
     pub total_ticks: i64,
     pub weather: String,
     pub difficulty: i32,
+    /// Hardcore worlds lock difficulty to Hard.
+    pub hardcore: bool,
     pub gamerules: Vec<(String, GameRuleValue)>,
     pub world_spawn: Vec3,
     pub default_gamemode: i32,
@@ -1215,6 +1217,7 @@ impl Default for ContextSnapshot {
             total_ticks: 0,
             weather: "clear".into(),
             difficulty: 1,
+            hardcore: false,
             gamerules: all_default_gamerules(),
             world_spawn: (8.5, 4.0, 8.5),
             default_gamemode: 0,
@@ -4666,6 +4669,9 @@ impl Exec {
                     self.snap.difficulty
                 )
             ));
+        }
+        if self.snap.hardcore {
+            return err("Difficulty is locked to Hard in hardcore worlds");
         }
         let Some(level) = (c.args.len() == 1)
             .then(|| {
@@ -14926,13 +14932,17 @@ mod tests {
             if rule == "dolimitedcrafting" && *value == GameRuleValue::Bool(true)));
         let r = mock.run("/gamerule dolimitedcrafting 1");
         assert!(!r.success);
-        // Int caps: randomtickspeed 0..=4096, spawnradius 0..=128.
-        assert_eq!(gamerule_int_range("randomtickspeed"), Some((0, 4096)));
+        // Int caps: randomtickspeed i32 range..=4096 (negative
+        // disables ticks per vanilla), spawnradius 0..=128.
+        assert_eq!(gamerule_int_range("randomtickspeed"),
+                   Some((i32::MIN as i64, 4096)));
         assert_eq!(gamerule_int_range("spawnradius"), Some((0, 128)));
         for (line, want) in [
             ("/gamerule randomtickspeed 4096", true),
             ("/gamerule randomtickspeed 4097", false),
-            ("/gamerule randomtickspeed -1", false),
+            ("/gamerule randomtickspeed -1", true),
+            ("/gamerule randomtickspeed -2147483648", true),
+            ("/gamerule randomtickspeed -2147483649", false),
             ("/gamerule spawnradius 128", true),
             ("/gamerule spawnradius 129", false),
             ("/gamerule spawnradius -1", false),
@@ -14940,10 +14950,58 @@ mod tests {
             let r = mock.run(line);
             assert_eq!(r.success, want, "{} -> {:?}", line, r.messages);
         }
+        let r = mock.run("/gamerule randomtickspeed -1");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "randomtickspeed" && *value == GameRuleValue::Int(-1)));
         let r = mock.run("/gamerule commandblocksenabled false");
         assert!(r.success);
-        // 26 packets defaults + 9 Bedrock extras = all 35 Bedrock rules.
-        assert_eq!(all_default_gamerules().len(), 35);
+        let r = mock.run("/gamerule commandblockoutput false");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "commandblockoutput" && *value == GameRuleValue::Bool(false)),
+            "{:?}", r.messages);
+        let r = mock.run("/gamerule sendcommandfeedback false");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "sendcommandfeedback" && *value == GameRuleValue::Bool(false)),
+            "{:?}", r.messages);
+        let r = mock.run("/gamerule maxcommandchainlength 100");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "maxcommandchainlength" && *value == GameRuleValue::Int(100)),
+            "{:?}", r.messages);
+        for line in ["/gamerule maxcommandchainlength -1",
+                     "/gamerule functioncommandlimit -1"] {
+            let r = mock.run(line);
+            assert!(!r.success && r.effects.is_empty(),
+                    "{} -> {:?}", line, r.messages);
+        }
+        let r = mock.run("/gamerule functioncommandlimit 500");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "functioncommandlimit" && *value == GameRuleValue::Int(500)),
+            "{:?}", r.messages);
+        // packets::default_gamerules carries all 37 Bedrock rules.
+        assert_eq!(all_default_gamerules().len(), 37);
+        // New bool rules query/set through the same command path.
+        for (name, default) in [("tntexplosiondropdecay", false),
+                                ("projectilescanbreakblocks", true)] {
+            let r = mock.run(&format!("/gamerule {name}"));
+            assert!(r.messages[0].1
+                        .contains(&format!("{name} = {default}")),
+                    "{name}: {:?}", r.messages);
+            let flipped = !default;
+            let r = mock.run(&format!("/gamerule {name} {flipped}"));
+            assert!(matches!(&r.effects[0],
+                Effect::SetGameRule { rule, value }
+                    if rule == name
+                        && *value == GameRuleValue::Bool(flipped)),
+                "{name}: {:?}", r.messages);
+            let r = mock.run(&format!("/gamerule {name} 1"));
+            assert!(!r.success, "{name} rejects non-bool: {:?}", r.messages);
+        }
+        // Hardcore locks difficulty.
+        mock.snap.hardcore = true;
+        let r = mock.run("/difficulty peaceful");
+        assert!(!r.success && r.effects.is_empty(),
+                "{:?}", r.messages);
+        mock.snap.hardcore = false;
         // Locate: Bedrock syntax + names
         for line in ["/locate village", "/locate buriedtreasure",
                      "/locate temple", "/locate structure trial_chambers"] {

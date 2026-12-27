@@ -2077,6 +2077,14 @@ impl Default for TickConfig {
     }
 }
 
+/// Effective per-section random tick count for the live
+/// `randomtickspeed` gamerule value. Vanilla: <= 0 disables
+/// random ticks, values above 4096 are capped at 4096 by the
+/// command, and the tick engine's effective ceiling is 1000.
+pub fn effective_random_tick_speed(raw: i64) -> i32 {
+    raw.clamp(0, 1000) as i32
+}
+
 /// Per-tick environment the coordinator supplies.
 #[derive(Clone, Copy, Debug)]
 pub struct TickCtx {
@@ -8032,6 +8040,17 @@ mod tests_bonemeal_composter {
 #[cfg(all(test, feature = "core-tests"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamerule_random_tick_speed_effective_clamp() {
+        assert_eq!(effective_random_tick_speed(i64::MIN), 0);
+        assert_eq!(effective_random_tick_speed(-1), 0);
+        assert_eq!(effective_random_tick_speed(0), 0);
+        assert_eq!(effective_random_tick_speed(1), 1);
+        assert_eq!(effective_random_tick_speed(1000), 1000);
+        assert_eq!(effective_random_tick_speed(1001), 1000);
+        assert_eq!(effective_random_tick_speed(4096), 1000);
+    }
 
     // Shared by the sibling test modules below (BH wave3
     // dedup: tests_bh_lane12's near-identical local `W` was

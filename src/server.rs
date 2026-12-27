@@ -9686,6 +9686,9 @@ struct Game {
     total_ticks: u64,
     weather: String,
     difficulty: i32,
+    /// Effective hardcore flag for this world (locked from the
+    /// persisted world state once created; config seeds new worlds).
+    hardcore: bool,
     gamerules: Vec<(String, GameRuleValue)>,
     world_spawn: Vec3,
     // command state (Python _init_command_state)
@@ -10340,9 +10343,9 @@ fn log_bds_snapshot(cfg: &Config, when: &str) {
     // Parse-only / unconsumed naming comes from config.rs
     // (semantic comparison against vanilla defaults), so
     // every changed-but-not-live key is named individually
-    // at startup and on reload -- including online-mode and
-    // hardcore, which the old hand-rolled grouped list
-    // missed. Two lines, never merged: parse-only keys may
+    // at startup and on reload -- including online-mode,
+    // which the old hand-rolled grouped list missed.
+    // Two lines, never merged: parse-only keys may
     // ride the wire but are not enforced; unconsumed keys
     // have zero consumers and no effect at all. The lists
     // shrink by different events (enforcement landing vs
@@ -10404,6 +10407,48 @@ fn log_bds_snapshot(cfg: &Config, when: &str) {
 }
 
 /// Gamerules initialised from server.properties gameplay toggles.
+/// Validate/clamp a persisted gamerule value against the known
+/// rule table. Returns None for unknown rule names (preserved on
+/// disk for forward compatibility, never broadcast to clients).
+fn known_gamerule_name(name: &str) -> bool {
+    crate::commands::gamerule_default(name).is_some()
+}
+
+/// TNT minecarts cannot be ignited while `tntexplodes` is off
+/// (powered activator rail or collision detonation). A cart
+/// already primed while the rule was on still counts down and
+/// explodes after activation.
+fn tnt_cart_ignition_allowed(
+    tnt_explodes: bool, would_ignite: bool,
+) -> bool {
+    tnt_explodes && would_ignite
+}
+
+fn normalize_known_gamerule(
+    name: &str, value: GameRuleValue,
+) -> Option<GameRuleValue> {
+    use GameRuleValue::{Bool, Int};
+    let default = crate::commands::gamerule_default(name)?;
+    match default {
+        Bool(_) => Some(Bool(match value {
+            Bool(b) => b,
+            Int(i) => i != 0,
+        })),
+        Int(_) => {
+            let mut i = match value {
+                Int(i) => i,
+                Bool(b) => i64::from(b),
+            };
+            if let Some((lo, hi)) =
+                crate::commands::gamerule_int_range(name)
+            {
+                i = i.clamp(lo, hi);
+            }
+            Some(Int(i))
+        }
+    }
+}
+
 fn gamerules_from_config(cfg: &Config) -> Vec<(String, GameRuleValue)> {
     let mut rules = default_gamerules();
     let set = |rules: &mut Vec<(String, GameRuleValue)>,
@@ -10425,6 +10470,10 @@ fn gamerules_from_config(cfg: &Config) -> Vec<(String, GameRuleValue)> {
     set(&mut rules, "dotiledrops", Bool(cfg.do_tile_drops));
     set(&mut rules, "doentitydrops", Bool(cfg.do_entity_drops));
     set(&mut rules, "tntexplodes", Bool(cfg.tnt_explodes));
+    set(&mut rules, "tntexplosiondropdecay",
+        Bool(cfg.tnt_explosion_drop_decay));
+    set(&mut rules, "projectilescanbreakblocks",
+        Bool(cfg.projectiles_can_break_blocks));
     set(&mut rules, "respawnblocksexplode",
         Bool(cfg.respawn_blocks_explode));
     set(&mut rules, "showcoordinates", Bool(cfg.show_coordinates));
@@ -10444,7 +10493,7 @@ fn gamerules_from_config(cfg: &Config) -> Vec<(String, GameRuleValue)> {
         Int(cfg.max_command_chain_length));
     // Bedrock gamerules added to Config in the BH audit
     // (config.rs fields / commands.rs BEDROCK_EXTRA_GAMERULES);
-    // default_gamerules already carries all 35 names, so these
+    // default_gamerules already carries all 37 names, so these
     // sets land. commandblocksenabled predates that audit but
     // was likewise never forwarded.
     set(&mut rules, "commandblocksenabled",
@@ -11094,6 +11143,7 @@ impl Game {
              mut init_weather, mut init_difficulty) = (
             cfg.initial_time_of_day.rem_euclid(24000),
             0u64, "clear".to_string(), cfg.difficulty);
+        let mut init_hardcore = cfg.hardcore;
         let mut world_spawn = world.spawn_point();
         if let Some((rec, from_nbt)) = loaded_state {
             init_time_of_day = rec.day_time.rem_euclid(24000);
@@ -11107,6 +11157,9 @@ impl Game {
             };
             init_difficulty = rec.difficulty.clamp(0, 3);
             if from_nbt {
+                // Persisted hardcore flag is the world's locked
+                // creation setting; it wins over the config key.
+                init_hardcore = rec.hardcore;
                 world_spawn = (
                     rec.spawn[0] as f32 + 0.5,
                     rec.spawn[1] as f32,
@@ -11121,10 +11174,14 @@ impl Game {
                     })).collect();
             }
             log_line(format!(
-                "[save] loaded world state ({}): day-time={} total-ticks={} weather={} difficulty={}",
+                "[save] loaded world state ({}): day-time={} total-ticks={} weather={} difficulty={} hardcore={}",
                 if from_nbt { "nbt" } else { "kv" },
                 init_time_of_day, init_total_ticks,
-                init_weather, init_difficulty));
+                init_weather, init_difficulty, init_hardcore));
+        }
+        if init_hardcore {
+            // Hardcore worlds are locked to Hard difficulty.
+            init_difficulty = 3;
         }
         // Imported main: level.dat time applies on a
         // fresh velors state (a saved level-state above
@@ -11763,9 +11820,14 @@ impl Game {
             total_ticks: init_total_ticks,
             weather: init_weather,
             difficulty: init_difficulty,
+            hardcore: init_hardcore,
             gamerules: {
                 let mut rules = gamerules_from_config(&cfg);
                 for (name, value) in loaded_gamerules {
+                    let value = normalize_known_gamerule(
+                        &name, value.clone(),
+                    )
+                    .unwrap_or(value);
                     if let Some(e) = rules.iter_mut()
                         .find(|(n, _)| *n == name)
                     {
@@ -17484,9 +17546,9 @@ impl Game {
                  their negotiated compression (no mid-game \
                  toggle)");
         }
-        // online-mode/hardcore are parse-only but not part
-        // of BdsSettings, so a reload flipping only one of
-        // them must still name it (log_bds_snapshot prints
+        // online-mode is parse-only but not part of
+        // BdsSettings, so a reload flipping only it must
+        // still name it (log_bds_snapshot prints
         // the parse-only/unconsumed lines). Keyed on the
         // changed list, not the fresh non-default set, so
         // flipping a key back to its vanilla default is
@@ -17535,8 +17597,16 @@ impl Game {
         // World generation toggles + chunk cache flush.
         self.world.apply_config(&fresh);
         // Gameplay state derived from config.
+        // Keep persisted unknown rules across reload (they are
+        // never broadcast, but saving must not drop them).
+        let unknown_old: Vec<(String, GameRuleValue)> = self.gamerules
+            .iter()
+            .filter(|(n, _)| !known_gamerule_name(n))
+            .cloned()
+            .collect();
         self.gamerules = gamerules_from_config(&fresh);
-        self.difficulty = fresh.difficulty;
+        self.gamerules.extend(unknown_old);
+        self.difficulty = if self.hardcore { 3 } else { fresh.difficulty };
         self.default_gamemode = fresh.gamemode;
         self.whitelist_enabled = fresh.white_list;
         self.whitelist = config::read_name_list(
@@ -17619,7 +17689,7 @@ impl Game {
             }
         }
         // Tell clients the new gamerules/difficulty.
-        let pkt = game_rules_changed_packet(&self.gamerules);
+        let pkt = game_rules_changed_packet(&self.wire_gamerules());
         self.broadcast(pkt, None, None);
         self.broadcast(
             set_difficulty_packet(self.difficulty as u64), None, None);
@@ -19861,7 +19931,7 @@ impl Game {
                 seed: cfg.world_seed,
                 gamemode: self.default_gamemode,
                 difficulty: self.difficulty,
-                hardcore: cfg.hardcore,
+                hardcore: self.hardcore,
                 spawn: [
                     self.world_spawn.0.floor() as i32,
                     self.world_spawn.1.floor() as i32,
@@ -20011,6 +20081,16 @@ impl Game {
             .unwrap_or(default)
     }
 
+    /// Gamerules safe to send to clients: known rules only.
+    /// Persisted unknown rules stay in `self.gamerules` for
+    /// forward-compatible saves but are never broadcast.
+    fn wire_gamerules(&self) -> Vec<(String, GameRuleValue)> {
+        self.gamerules.iter()
+            .filter(|(n, _)| known_gamerule_name(n))
+            .cloned()
+            .collect()
+    }
+
     fn world_state(&self) -> WorldState {
         WorldState {
             seed: self.config().world_seed,
@@ -20020,8 +20100,8 @@ impl Game {
             spawn: self.world_spawn,
             time_of_day: self.time_of_day,
             weather: self.weather.clone(),
-            hardcore: self.config().hardcore,
-            gamerules: self.gamerules.clone(),
+            hardcore: self.hardcore,
+            gamerules: self.wire_gamerules(),
             world_name: self.config().server_name.clone(),
         }
     }
@@ -22559,7 +22639,10 @@ mod chunk_stream_tests {
         assert_eq!(
             parse_only_keys_changed(
                 &changed(&["motd", "hardcore", "online-mode"])),
-            vec!["hardcore", "online-mode"]);
+            vec!["online-mode"]);
+        // hardcore is enforced now, so it left the census.
+        assert!(parse_only_keys_changed(&changed(&["hardcore"]))
+                .is_empty());
         // Unconsumed BDS keys are named too.
         assert_eq!(
             parse_only_keys_changed(
@@ -34037,8 +34120,12 @@ impl Game {
                     mob.displayed_item.clone()));
             }
         }
+        let drop_items = self.gamerule_bool("doentitydrops", true);
         for (id, short, position, displayed) in popped {
             self.remove_mob(dim, id);
+            if !drop_items {
+                continue;
+            }
             let item = match short.as_str() {
                 "painting" => "minecraft:painting",
                 "glow_item_frame" => "minecraft:glow_item_frame",
@@ -35278,6 +35365,13 @@ impl Game {
         else {
             return;
         };
+        // Vehicle contents are non-mob entity drops
+        // (doEntityDrops). The container record is removed
+        // either way so a destroyed cart can never leave a
+        // stale inventory behind.
+        if !self.gamerule_bool("doentitydrops", true) {
+            return;
+        }
         for stack in e.slots.iter().flatten()
             .filter(|s| !s.is_empty())
         {
@@ -35669,8 +35763,10 @@ impl Game {
                 }
                 let pos = mob.position;
                 self.remove_mob(dim, vehicle_id);
-                let griefing =
-                    self.gamerule_bool("tntexplodes", true);
+                // Once primed, the blast breaks blocks like
+                // primed TNT (mobGriefing does not gate TNT,
+                // and tntexplodes only gates ignition).
+                let griefing = true;
                 // Velors minecarts::tnt_explosion_power
                 // (single owner): the blast gains with the
                 // cart's speed; the flat local 4.0 is deleted.
@@ -35679,7 +35775,7 @@ impl Game {
                 let power = velors_gameplay::minecarts::
                     tnt_explosion_power(speed_sqr, self.rng.f64());
                 self.explode_kind(pos, power, dim, griefing,
-                    None, Some("entity.explode"),
+                    true, None, Some("entity.explode"),
                     Some(vehicle_id));
                 return;
             }
@@ -35860,11 +35956,21 @@ impl Game {
                                 input_fwd = 0.0;
                             }
                             carts::ActivatorAction::PrimeTnt => {
-                                if let Some(m) = self.dims[idx]
-                                    .find_mob_mut(vehicle_id)
-                                {
-                                    if m.fuse <= 0 {
-                                        m.fuse = i64::from(carts::TNT_PRIME_FUSE);
+                                // tntexplodes=false: TNT minecarts
+                                // cannot be ignited (activator rail
+                                // included).
+                                if tnt_cart_ignition_allowed(
+                                    self.gamerule_bool(
+                                        "tntexplodes", true),
+                                    true,
+                                ) {
+                                    if let Some(m) = self.dims[idx]
+                                        .find_mob_mut(vehicle_id)
+                                    {
+                                        if m.fuse <= 0 {
+                                            m.fuse = i64::from(
+                                                carts::TNT_PRIME_FUSE);
+                                        }
                                     }
                                 }
                             }
@@ -36175,20 +36281,24 @@ impl Game {
             && mob.fuse <= 0
         {
             let speed_sqr = vel[0] * vel[0] + vel[2] * vel[2];
-            if velors_gameplay::minecarts::
-                tnt_ignites_by_collision(
-                    mv.hit_x || mv.hit_z, speed_sqr)
-            {
+            let would_ignite =
+                velors_gameplay::minecarts::
+                    tnt_ignites_by_collision(
+                        mv.hit_x || mv.hit_z, speed_sqr);
+            if tnt_cart_ignition_allowed(
+                self.gamerule_bool("tntexplodes", true),
+                would_ignite,
+            ) {
                 for rider in riders.clone() {
                     self.dismount_vehicle(rider, false);
                 }
                 self.remove_mob(dim, vehicle_id);
-                let griefing =
-                    self.gamerule_bool("tntexplodes", true);
+                // Ignited blast: blocks break like primed TNT.
+                let griefing = true;
                 let power = velors_gameplay::minecarts::
                     tnt_explosion_power(speed_sqr, self.rng.f64());
                 self.explode_kind(pos, power, dim, griefing,
-                    None, Some("entity.explode"),
+                    true, None, Some("entity.explode"),
                     Some(vehicle_id));
                 return;
             }
@@ -36728,11 +36838,14 @@ impl Game {
                 return false;
             }
         }
-        // Command blocks: operators only, and only when enabled.
+        // Command blocks: operators only, and only when enabled
+        // (config veto AND live commandblocksenabled gamerule).
         let block = world.block_name(
             pos.0, pos.1, pos.2, player.dimension);
+        let blocks_enabled = cfg.command_blocks_enabled
+            && self.gamerule_bool("commandblocksenabled", true);
         if block.contains("command_block")
-            && (!cfg.command_blocks_enabled || !player.state.op) {
+            && (!blocks_enabled || !player.state.op) {
             return false;
         }
         let reach = inventory::gameplay::block_reach_tolerance(player.state.gamemode) as f32;
@@ -39567,7 +39680,7 @@ impl Game {
                             self.explode_kind(
                                 [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5,
                                  pos.2 as f64 + 0.5],
-                                5.0, dim, true, None,
+                                5.0, dim, true, false, None,
                                 Some("block.explode"), None);
                             }
                         } else {
@@ -40179,7 +40292,7 @@ impl Game {
                             [pos.0 as f64 + 0.5,
                              pos.1 as f64 + 0.5,
                              pos.2 as f64 + 0.5],
-                            5.0, dim, true, None,
+                            5.0, dim, true, false, None,
                             Some("block.explode"), None);
                     }
                 }
@@ -46614,7 +46727,39 @@ impl Game {
         });
         self.fire_plugin_after("player.death", death_data.clone());
         self.fire_plugin_after("entity.death", death_data);
-        self.broadcast(text_packet(&death_message, None), None, None);
+        // showdeathmessages gates the chat broadcast (config
+        // is a veto, as documented). `message` is None for
+        // /kill and when the rule is off; the rule is checked
+        // here so /kill defaults obey it too.
+        if self.config().show_death_messages
+            && self.gamerule_bool("showdeathmessages", true)
+        {
+            self.broadcast(text_packet(&death_message, None), None, None);
+        }
+        // doimmediaterespawn: skip the death screen and complete the
+        // respawn now (worst-case fallback: hardcore -> spectator).
+        if self.gamerule_bool("doimmediaterespawn", false) {
+            self.auto_respawn(addr);
+        }
+    }
+
+    /// doimmediaterespawn completion: same readiness packet the
+    /// Respawn button receives, then the normal state-2 completion.
+    fn auto_respawn(&mut self, addr: SocketAddr) {
+        let Some((spawn, _)) = self.respawn_target(addr) else {
+            return;
+        };
+        let Some(runtime) = self.players.get(&addr)
+            .map(|p| p.runtime_id())
+        else {
+            return;
+        };
+        if let Some(player) = self.players.get(&addr) {
+            player.send_packet(respawn_raw(spawn, 1, runtime));
+        }
+        let mut payload = [0u8; 13];
+        payload[12] = crate::packets::RESPAWN_STATE_CLIENT_READY;
+        self.handle_respawn(addr, &payload);
     }
 
     /// Live `spawnradius` gamerule (seeded from config, updated
@@ -46684,7 +46829,13 @@ impl Game {
                 world_spawn, world_dim, radius, rng),
              world_dim)
         };
-        let target = match spawnpoint {
+        let target = if self.hardcore {
+            // Hardcore Spectate World: no bed/anchor respawn;
+            // always the world spawn (still scattered by the
+            // live spawnradius rule).
+            world(&mut self.rng)
+        } else {
+            match spawnpoint {
             Some(pos) => {
                 let dim = spawnpoint_dimension;
                 // Vanilla validation: a bed/anchor spawnpoint
@@ -46718,6 +46869,7 @@ impl Game {
                 }
             }
             None => world(&mut self.rng),
+            }
         };
         if let Some(player) = self.players.get_mut(&addr) {
             player.pending_respawn = Some(target);
@@ -46983,6 +47135,15 @@ impl Game {
             "dimension": spawn_dim,
             "position": {"x": spawn.0, "y": spawn.1, "z": spawn.2},
         }));
+        // Hardcore: death respawns the player as a spectator at the
+        // world spawn (Spectate World flow). doimmediaterespawn
+        // reaches the same transition through auto_respawn.
+        if self.hardcore
+            && self.players.get(&addr)
+                .map(|p| p.state.gamemode) != Some(3)
+        {
+            self.set_gamemode(addr, 3);
+        }
     }
 
     // -- gamemode / teleport / dimensions -------------------------------------
@@ -52805,9 +52966,9 @@ impl Game {
             });
         }
         self.block_tick.config = TickConfig {
-            random_tick_speed: self
-                .gamerule_int("randomtickspeed", 1)
-                .clamp(0, 1000) as i32,
+            random_tick_speed: crate::block_tick::
+                effective_random_tick_speed(
+                    self.gamerule_int("randomtickspeed", 1)),
             do_fire_tick: self.gamerule_bool("dofiretick", true),
             ..TickConfig::default()
         };
@@ -57902,8 +58063,7 @@ impl Game {
             .filter(|a| self.players.get(a)
                 .map(|p| p.sleeping).unwrap_or(false))
             .count();
-        let pct = self.gamerule_int("playerssleepingpercentage", 100)
-            as i32;
+        let pct = self.gamerule_int("playerssleepingpercentage", 100);
         if sleeping == 0
             || sleeping < crate::player::required_sleepers(
                 eligible.len(), pct)
@@ -58016,8 +58176,13 @@ impl Game {
             },
             mob_griefing: self.gamerule_bool("mobgriefing", true),
             do_mob_loot: self.gamerule_bool("domobloot", true),
+            do_entity_drops: self.gamerule_bool("doentitydrops", true),
             do_mob_spawning: self.gamerule_bool("domobspawning", true),
             do_tile_drops: self.gamerule_bool("dotiledrops", true),
+            tnt_explosion_drop_decay:
+                self.gamerule_bool("tntexplosiondropdecay", false),
+            projectiles_can_break_blocks:
+                self.gamerule_bool("projectilescanbreakblocks", true),
             lighting: self.config().lighting_enabled,
             pvp: self.config().pvp && self.gamerule_bool("pvp", true),
             simulation_distance: self.config().simulation_distance,
@@ -61167,7 +61332,7 @@ impl Game {
                         == intent.entity_id && !p.dead)
                 {
                     Some(proj) => entities::apply_projectile_hit(
-                        proj, intent.hit_entity,
+                        proj, intent.hit_entity, intent.hit_block,
                         intent.position, &*world, &views,
                         mobs, &ctx),
                     None => Vec::new(),
@@ -61689,6 +61854,30 @@ impl Game {
                 }
             }
             EntityEvent::MobDied { id, kind, position, dimension, cause } => {
+                // Tamed pet death: owner-only chat notice,
+                // gated by the same config + showdeathmessages
+                // rule as player death broadcasts.
+                if cause != "despawn" {
+                    let pet = self.dims[dim_idx(dimension)]
+                        .find_mob(id)
+                        .filter(|m| m.is_tamed())
+                        .and_then(|m| m.owner.map(|owner| (
+                            owner, m.pet_death_name())));
+                    if let Some((owner, name)) = pet {
+                        if self.config().show_death_messages
+                            && self.gamerule_bool(
+                                "showdeathmessages", true)
+                        {
+                            if let Some(addr) =
+                                self.addr_by_runtime(owner)
+                            {
+                                let text = format!(
+                                    "{} died ({})", name, cause);
+                                self.send_text(addr, &text);
+                            }
+                        }
+                    }
+                }
                 self.broadcast_mob_attributes(id);
                 if kind == "ender_dragon" {
                     // BH managed lane (EndDragonFight): apply
@@ -62475,6 +62664,7 @@ impl Game {
                 power,
                 dimension,
                 griefing,
+                tnt,
                 source,
             } => {
                 let entity_id = match source {
@@ -62482,7 +62672,7 @@ impl Game {
                     _ => None,
                 };
                 self.explode_kind(position, power, dimension,
-                    griefing, source, Some("entity.explode"),
+                    griefing, tnt, source, Some("entity.explode"),
                     entity_id);
             }
             EntityEvent::SetBlock {
@@ -63987,8 +64177,8 @@ impl Game {
         griefing: bool,
         source: Option<TargetRef>,
     ) {
-        self.explode_kind(pos, power, dim, griefing, source,
-                          None, None);
+        self.explode_kind(pos, power, dim, griefing, false,
+                          source, None, None);
     }
 
     /// Remaining-events lane: explode() with a source kind
@@ -64004,6 +64194,7 @@ impl Game {
         power: f64,
         dim: i32,
         griefing: bool,
+        tnt: bool,
         source: Option<TargetRef>,
         kind: Option<&str>,
         entity_id: Option<i64>,
@@ -64078,6 +64269,7 @@ impl Game {
                 &*world,
                 pos,
                 power,
+                tnt,
                 dim,
                 griefing,
                 source,
@@ -65190,9 +65382,11 @@ impl Game {
                     mob.displayed_item = None;
                 }
                 let (name, meta, _) = displayed.unwrap();
-                self.spawn_item_entity(
-                    ItemStack::new(name, 1, meta), position,
-                    [0.0, 0.1, 0.0], 10, dim);
+                if self.gamerule_bool("doentitydrops", true) {
+                    self.spawn_item_entity(
+                        ItemStack::new(name, 1, meta), position,
+                        [0.0, 0.1, 0.0], 10, dim);
+                }
                 let packets = self.dims[dim_idx(dim)].find_mob(mob_id)
                     .map(|m| m.equipment_packets())
                     .unwrap_or_default();
@@ -65246,7 +65440,7 @@ impl Game {
             // Container cart contents spill with the pop-off.
             self.spill_cart_contents(dim, mob_id, position);
             self.remove_mob(dim, mob_id);
-            if !creative {
+            if !creative && self.gamerule_bool("doentitydrops", true) {
                 // Minecart variants keep their item name; boat
                 // wood variant was collapsed at placement.
                 let item = match short.as_str() {
@@ -66563,6 +66757,7 @@ impl CommandContext for CmdCtx<'_> {
             total_ticks: game.total_ticks as i64,
             weather: game.weather.clone(),
             difficulty: game.difficulty,
+            hardcore: game.hardcore,
             gamerules: game.gamerules.clone(),
             world_spawn: game.world_spawn,
             default_gamemode: game.default_gamemode,
@@ -67448,20 +67643,29 @@ impl Game {
                 }
             }
             Effect::SetDifficulty { difficulty } => {
-                self.difficulty = difficulty;
-                self.broadcast(
-                    set_difficulty_packet(difficulty as u64),
-                    None,
-                    None,
-                );
+                if self.hardcore {
+                    // Hardcore worlds are locked to Hard (3).
+                    self.difficulty = 3;
+                } else {
+                    self.difficulty = difficulty;
+                    self.broadcast(
+                        set_difficulty_packet(difficulty as u64),
+                        None,
+                        None,
+                    );
+                }
             }
             Effect::SetGameRule { rule, value } => {
+                let value = normalize_known_gamerule(
+                    &rule, value.clone(),
+                )
+                .unwrap_or(value);
                 if let Some(entry) = self.gamerules.iter_mut().find(|(n, _)| *n == rule) {
                     entry.1 = value;
                 } else {
                     self.gamerules.push((rule, value));
                 }
-                let pkt = game_rules_changed_packet(&self.gamerules);
+                let pkt = game_rules_changed_packet(&self.wire_gamerules());
                 self.broadcast(pkt, None, None);
             }
             Effect::SetDefaultGamemode { mode } => {
@@ -74784,5 +74988,126 @@ mod spawn_radius_tests {
         );
         assert_eq!(calls, 3);
         assert_eq!(out.1, 80.0);
+    }
+}
+
+#[cfg(test)]
+mod gamerule_enforcement_tests {
+    use super::{
+        gamerules_from_config, known_gamerule_name,
+        normalize_known_gamerule, tnt_cart_ignition_allowed,
+    };
+    use crate::config::Config;
+    use crate::packets::GameRuleValue::{self, Bool, Int};
+
+    #[test]
+    fn normalize_known_gamerule_validates_clamps_and_keeps_unknown() {
+        assert_eq!(
+            normalize_known_gamerule("pvp", Bool(false)),
+            Some(Bool(false))
+        );
+        assert_eq!(
+            normalize_known_gamerule("pvp", Int(0)),
+            Some(Bool(false))
+        );
+        assert_eq!(
+            normalize_known_gamerule("pvp", Int(7)),
+            Some(Bool(true))
+        );
+        assert_eq!(
+            normalize_known_gamerule("randomtickspeed", Int(99_999)),
+            Some(Int(4096))
+        );
+        assert_eq!(
+            normalize_known_gamerule("randomtickspeed", Int(-99)),
+            Some(Int(-99))
+        );
+        assert_eq!(
+            normalize_known_gamerule(
+                "randomtickspeed", Int(i64::from(i32::MIN) - 5)),
+            Some(Int(i64::from(i32::MIN)))
+        );
+        assert_eq!(
+            normalize_known_gamerule("spawnradius", Int(-5)),
+            Some(Int(0))
+        );
+        assert_eq!(
+            normalize_known_gamerule("spawnradius", Int(200)),
+            Some(Int(128))
+        );
+        assert_eq!(
+            normalize_known_gamerule(
+                "playerssleepingpercentage", Int(101)),
+            Some(Int(101))
+        );
+        assert_eq!(
+            normalize_known_gamerule("maxcommandchainlength", Int(-1)),
+            Some(Int(0))
+        );
+        assert_eq!(
+            normalize_known_gamerule(
+                "functioncommandlimit", Int(i64::MAX)),
+            Some(Int(i64::MAX))
+        );
+        assert_eq!(
+            normalize_known_gamerule("not_a_real_rule", Bool(true)),
+            None
+        );
+        assert!(known_gamerule_name("tntexplosiondropdecay"));
+        assert!(known_gamerule_name("projectilescanbreakblocks"));
+        assert!(known_gamerule_name("doimmediaterespawn"));
+        assert!(known_gamerule_name("showdeathmessages"));
+        assert!(!known_gamerule_name("not_a_real_rule"));
+        // tntexplodes gates TNT-minecart ignition sources
+        // (activator rail and collision detonation).
+        assert!(!tnt_cart_ignition_allowed(false, true));
+        assert!(!tnt_cart_ignition_allowed(false, false));
+        assert!(tnt_cart_ignition_allowed(true, true));
+        assert!(!tnt_cart_ignition_allowed(true, false));
+    }
+
+    #[test]
+    fn gamerules_from_config_seeds_all_rules_and_live_toggles() {
+        let cfg = Config::default();
+        let rules = gamerules_from_config(&cfg);
+        assert_eq!(rules.len(), 37);
+        let get = |name: &str| -> Option<GameRuleValue> {
+            rules.iter().find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("projectilescanbreakblocks"), Some(Bool(true)));
+        assert_eq!(get("tntexplosiondropdecay"), Some(Bool(false)));
+        assert_eq!(get("commandblockoutput"), Some(Bool(true)));
+        assert_eq!(get("sendcommandfeedback"), Some(Bool(true)));
+        assert_eq!(get("commandblocksenabled"), Some(Bool(true)));
+        assert_eq!(get("showdeathmessages"), Some(Bool(true)));
+        assert_eq!(get("doimmediaterespawn"), Some(Bool(false)));
+        assert_eq!(get("maxcommandchainlength"), Some(Int(65_536)));
+        assert_eq!(get("functioncommandlimit"), Some(Int(10_000)));
+
+        let mut flipped = Config::default();
+        flipped.projectiles_can_break_blocks = false;
+        flipped.tnt_explosion_drop_decay = true;
+        flipped.command_block_output = false;
+        flipped.send_command_feedback = false;
+        flipped.command_blocks_enabled = false;
+        flipped.show_death_messages = false;
+        flipped.immediate_respawn = true;
+        flipped.max_command_chain_length = 1234;
+        flipped.function_command_limit = 56;
+        let rules = gamerules_from_config(&flipped);
+        let get = |name: &str| -> Option<GameRuleValue> {
+            rules.iter().find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("projectilescanbreakblocks"), Some(Bool(false)));
+        assert_eq!(get("tntexplosiondropdecay"), Some(Bool(true)));
+        assert_eq!(get("commandblockoutput"), Some(Bool(false)));
+        assert_eq!(get("sendcommandfeedback"), Some(Bool(false)));
+        assert_eq!(get("commandblocksenabled"), Some(Bool(false)));
+        assert_eq!(get("showdeathmessages"), Some(Bool(false)));
+        assert_eq!(get("doimmediaterespawn"), Some(Bool(true)));
+        assert_eq!(get("maxcommandchainlength"), Some(Int(1234)));
+        assert_eq!(get("functioncommandlimit"), Some(Int(56)));
     }
 }

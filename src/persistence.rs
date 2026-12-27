@@ -12325,9 +12325,14 @@ mod tests {
         let state = WorldStateRecord {
             level_name: "world".into(), seed: -42, day_time: 18000,
             time_ticks: 123_456, raining: true, rain_time: 600,
+            hardcore: true,
             gamerules: vec![
                 ("keepinventory".into(), GameRuleScalar::Bool(true)),
                 ("randomtickspeed".into(), GameRuleScalar::Int(3)),
+                ("projectilescanbreakblocks".into(),
+                 GameRuleScalar::Bool(false)),
+                ("tntexplosiondropdecay".into(),
+                 GameRuleScalar::Bool(true)),
             ],
             extra_nbt: vec![("future".into(), nbt::Tag::string("kept"))],
             ..WorldStateRecord::default()
@@ -15109,17 +15114,21 @@ mod tests {
         // oversized i32 fields clamp instead of wrapping.
         let partial = WorldStateRecord::decode_nbt(&root(vec![
             ("RandomSeed", nbt::Tag::Long(-42)),
+            ("hardcore", nbt::Tag::Byte(1)),
             ("SpawnX", nbt::Tag::Long(i64::from(i32::MAX) + 5)),
             (
                 "data",
                 nbt::Tag::compound([
                     ("keepinventory", nbt::Tag::Byte(1)),
                     ("randomtickspeed", nbt::Tag::Int(3)),
+                    ("projectilescanbreakblocks", nbt::Tag::Byte(0)),
+                    ("tntexplosiondropdecay", nbt::Tag::Byte(1)),
                 ]),
             ),
         ]))
         .unwrap();
         assert_eq!(partial.seed, -42);
+        assert!(partial.hardcore);
         assert_eq!(partial.spawn, [i32::MAX, 64, 0]);
         assert_eq!(
             partial.gamerules,
@@ -15131,6 +15140,14 @@ mod tests {
                 (
                     "randomtickspeed".to_string(),
                     GameRuleScalar::Int(3),
+                ),
+                (
+                    "projectilescanbreakblocks".to_string(),
+                    GameRuleScalar::Bool(false),
+                ),
+                (
+                    "tntexplosiondropdecay".to_string(),
+                    GameRuleScalar::Bool(true),
                 ),
             ]
         );

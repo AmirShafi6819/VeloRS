@@ -2452,17 +2452,20 @@ pub fn can_sleep_at_time(time_of_day: i32, thunder: bool) -> bool {
 }
 
 /// Sleepers needed to skip the night under
-/// `playersSleepingPercentage` (0..=100, default 100): the
-/// percentage of eligible (overworld, non-spectator) players,
-/// rounded up, never fewer than one.
-pub fn required_sleepers(eligible: usize, percentage: i32) -> usize {
+/// `playersSleepingPercentage` (default 100): the percentage of
+/// eligible (overworld, non-spectator) players, rounded up,
+/// never fewer than one. Vanilla semantics: values <= 0 need
+/// one sleeper, values > 100 never skip the night (the result
+/// exceeds `eligible`, so no real sleeper count can satisfy it).
+pub fn required_sleepers(eligible: usize, percentage: i64) -> usize {
     if eligible == 0 {
         return 0;
     }
-    let pct = percentage.clamp(0, 100) as usize;
-    (eligible.saturating_mul(pct).div_ceil(100))
-        .max(1)
-        .min(eligible)
+    if percentage > 100 {
+        return eligible.saturating_add(1);
+    }
+    let pct = percentage.max(0) as usize;
+    (eligible.saturating_mul(pct).div_ceil(100)).max(1)
 }
 
 /// Monsters block sleep within 8 blocks velorstally and 5
@@ -10630,6 +10633,9 @@ mod survival_tests {
         assert_eq!(required_sleepers(4, 100), 4);
         assert_eq!(required_sleepers(4, 50), 2);
         assert_eq!(required_sleepers(4, 0), 1);
+        assert_eq!(required_sleepers(4, -5), 1);
+        assert_eq!(required_sleepers(10, 101), 11);
+        assert_eq!(required_sleepers(10, i64::MAX), 11);
         assert_eq!(required_sleepers(3, 50), 2);
         assert!(monster_blocks_sleep((0, 64, 0), [8.0, 64.0, 0.5]));
         assert!(!monster_blocks_sleep((0, 64, 0), [20.0, 64.0, 0.5]));
@@ -14121,7 +14127,7 @@ mod tests_filler_player_pure {
         assert_eq!(required_sleepers(0, 100), 0);
         assert_eq!(required_sleepers(1, 1), 1);
         assert_eq!(required_sleepers(7, 15), 2);
-        assert_eq!(required_sleepers(10, 101), 10);
+        assert_eq!(required_sleepers(10, 101), 11);
         assert_eq!(required_sleepers(10, -5), 1);
     }
 

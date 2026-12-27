@@ -868,10 +868,12 @@ impl From<i32> for GameRuleValue {
     fn from(v: i32) -> Self { GameRuleValue::Int(v as i64) }
 }
 
-/// All 35 Bedrock 1.21.50 gamerules with vanilla defaults,
-/// except `showcoordinates`, which defaults on here so the
-/// HUD coordinates show without a manual /gamerule. The eight
-/// Bedrock extras (commandblocksenabled, functioncommandlimit,
+/// All 37 Bedrock gamerules (the 35 1.21.50 rules plus
+/// `tntexplosiondropdecay` and `projectilescanbreakblocks`)
+/// with vanilla defaults, except `showcoordinates`, which
+/// defaults on here so the HUD coordinates show without a
+/// manual /gamerule. The eight Bedrock extras
+/// (commandblocksenabled, functioncommandlimit,
 /// playerssleepingpercentage, recipesunlock, showbordereffect,
 /// showdaysplayed, showrecipemessages, showtags — formerly only
 /// in commands::BEDROCK_EXTRA_GAMERULES) and dolimitedcrafting
@@ -891,7 +893,9 @@ pub fn default_gamerules() -> Vec<(String, GameRuleValue)> {
         ("drowningdamage", Bool(true)), ("falldamage", Bool(true)),
         ("firedamage", Bool(true)), ("freezedamage", Bool(true)),
         ("keepinventory", Bool(false)), ("mobgriefing", Bool(true)),
-        ("naturalregeneration", Bool(true)), ("pvp", Bool(true)),
+        ("naturalregeneration", Bool(true)),
+        ("projectilescanbreakblocks", Bool(true)),
+        ("pvp", Bool(true)),
         ("recipesunlock", Bool(true)),
         ("respawnblocksexplode", Bool(true)), ("sendcommandfeedback", Bool(true)),
         ("showbordereffect", Bool(true)),
@@ -900,7 +904,9 @@ pub fn default_gamerules() -> Vec<(String, GameRuleValue)> {
         ("showdeathmessages", Bool(true)),
         ("showrecipemessages", Bool(true)),
         ("showtags", Bool(true)),
-        ("tntexplodes", Bool(true)), ("randomtickspeed", Int(1)),
+        ("tntexplodes", Bool(true)),
+        ("tntexplosiondropdecay", Bool(false)),
+        ("randomtickspeed", Int(1)),
         ("spawnradius", Int(5)), ("maxcommandchainlength", Int(65536)),
         ("functioncommandlimit", Int(10000)),
         ("playerssleepingpercentage", Int(100)),
@@ -13229,13 +13235,14 @@ mod tests {
     fn bh_default_gamerules_complete_bedrock_set() {
         use GameRuleValue::{Bool, Int};
         let rules = default_gamerules();
-        // 26 original + 8 Bedrock extras + dolimitedcrafting.
-        assert_eq!(rules.len(), 35, "{rules:?}");
+        // 35 Bedrock 1.21.50 rules + tntexplosiondropdecay
+        // + projectilescanbreakblocks.
+        assert_eq!(rules.len(), 37, "{rules:?}");
         let mut names: Vec<&str> =
             rules.iter().map(|(n, _)| n.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 35, "duplicate gamerule names");
+        assert_eq!(names.len(), 37, "duplicate gamerule names");
         let get = |name: &str| {
             rules.iter().find(|(n, _)| n == name)
                 .map(|(_, v)| v.clone())
@@ -13253,6 +13260,8 @@ mod tests {
         assert_eq!(get("showtags"), Some(Bool(true)));
         // Plus dolimitedcrafting (vanilla default off).
         assert_eq!(get("dolimitedcrafting"), Some(Bool(false)));
+        assert_eq!(get("tntexplosiondropdecay"), Some(Bool(false)));
+        assert_eq!(get("projectilescanbreakblocks"), Some(Bool(true)));
         // Pre-existing defaults unchanged.
         assert_eq!(get("keepinventory"), Some(Bool(false)));
         assert_eq!(get("doimmediaterespawn"), Some(Bool(false)));
@@ -13273,7 +13282,7 @@ mod tests {
         for start_game in [true, false] {
             let bytes = gamerules_bytes(&rules, start_game);
             let mut r = Reader::new(&bytes);
-            assert_eq!(r.varuint(), Some(35));
+            assert_eq!(r.varuint(), Some(37));
             for (name, value) in &sorted {
                 assert_eq!(r.string().as_deref(), Some(name.as_str()));
                 assert_eq!(r.bool(), Some(true),
@@ -13304,7 +13313,9 @@ mod tests {
                      "commandblocksenabled", "functioncommandlimit",
                      "playerssleepingpercentage", "recipesunlock",
                      "showbordereffect", "showdaysplayed",
-                     "showrecipemessages", "showtags"] {
+                     "showrecipemessages", "showtags",
+                     "tntexplosiondropdecay",
+                     "projectilescanbreakblocks"] {
             assert!(wire.windows(name.len())
                         .any(|w| w == name.as_bytes()),
                     "{name} missing from gamerules wire bytes");
