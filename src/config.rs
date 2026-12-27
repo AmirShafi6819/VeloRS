@@ -1370,7 +1370,7 @@ const _: () = {
         );
         i += 1;
     }
-    // 21 parse-only = 14 BDS + 5 gamerule-forwarded
+    // 20 parse-only = 14 BDS + 4 gamerule-forwarded + 2 non-gamerule
     // + online-mode/hardcore, exactly one class each
     // (BDS/gamerule disjointness is asserted above).
     let own_pair = ["online-mode", "hardcore"];

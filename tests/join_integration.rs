@@ -728,15 +728,6 @@ fn check_item_use(c: &mut Client) {
     assert!(!c.has_packet(0x0d), "slot change fired a stale arrow");
 }
 
-fn chat_command(line: &str) -> Vec<u8> {
-    let mut payload = vec![1, 0];
-    for field in ["TestPlayer", line, "", "", ""] {
-        varuint(field.len() as u64, &mut payload);
-        payload.extend_from_slice(field.as_bytes());
-    }
-    packet(PK_TEXT, &payload)
-}
-
 fn read_string(data: &[u8], pos: &mut usize) -> Option<String> {
     let len = read_varuint(data, pos)? as usize;
     let end = pos.checked_add(len)?;
