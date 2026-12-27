@@ -180,8 +180,10 @@ pub(crate) mod worldborder;
 /// thundering). Single owner of the kind names and of the
 /// toggledownfall flip, so the Bedrock command engine keeps no local
 /// copy of either. Durations stay with the caller: the Bedrock
-/// server has no weather-duration timer yet, so no default-duration
-/// sampling (the Java body's ranges) is claimed here.
+/// server applies explicit durations and samples the Java body's
+/// inclusive default ranges (clear 12000..=180000, rain
+/// 12000..=24000, thunder 3600..=15600) through its vanilla
+/// weather timers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BedrockWeather {
     Clear,

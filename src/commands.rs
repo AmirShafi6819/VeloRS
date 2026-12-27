@@ -10,7 +10,7 @@
 //! [`World`] trait directly and report a `BlocksChanged` effect so
 //! the server can broadcast UpdateBlock / resend chunks.
 //!
-//! Implementation status: 44 full, 68 partial, 5 unsupported
+//! Implementation status: 45 full, 67 partial, 5 unsupported
 //! (honest errors, like Python). BH-lane18 added 6 Bedrock
 //! commands (clearspawnpoint, daylock, titleraw, testfor,
 //! testforblock, replaceitem) on top of the 87 Java/Paper-shaped
@@ -547,7 +547,7 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
     ("fill", "partial: replace/destroy/keep/hollow/outline run live with filter block states enforced (inline or Bedrock separate [states] after the filter block); strict is Java-only (not a Bedrock mode), is not advertised, and a typed strict is an honest error, never faked as replace"),
     ("clone", "partial: replace/masked/filtered (filter states enforced, inline or Bedrock separate [states]; Bedrock filtered <cloneMode> <block> order accepted beside Java filtered <block>) and move/force/normal overlap rules run live; block entities are not cloned and the advertised overload still shows a single mode param"),
     ("testforblock", "partial: block name and block states are tested; a legacy numeric data value above 0 is an honest error (refusing to report a match that was not checked), data 0/-1 test the named block"),
-    ("weather", "partial: weather kind is set live; a duration is disclosed as not applied yet (server weather has no duration timer)"),
+    ("weather", "full: clear/rain/thunder with optional duration applied through vanilla rain/thunder/clearWeatherTime timers and LevelEvent weather sync"),
     ("particle", "partial: Bedrock /particle <particle> <position> runs live and is now the advertised AvailableCommands overload (required position, no Java count param); one particle packet is sent live, the Bedrock Molang variable tail is not advertised or implemented yet (a variable tail is an honest error, never misparsed as a count), and the legacy handler-only count form discloses a count above 1 as not applied yet"),
     ("playsound", "partial: Bedrock /playsound <sound> [player] [position] [volume] [pitch] [minimumVolume] runs live and is now the advertised AvailableCommands overload (no Java source param); minimumVolume is disclosed as not applied yet (Effect::PlaySound has no min-volume channel), and a typed Java source stays a handler-only validated extension, likewise disclosed as not applied"),
     ("stopsound", "partial: Bedrock /stopsound <player> [sound] stops by sound name live and is now the advertised AvailableCommands overload (no Java source param); a typed Java source argument is a handler-only honest error (refusing to stop sounds outside the named source)"),
@@ -777,11 +777,12 @@ pub fn status_counts() -> (usize, usize, usize) {
 /// integrator's wiring checklist — when a row's `missing`
 /// packet/setter/consumer lands in the server, flip that
 /// handler to a real success reply, drop the row, and update
-/// its `COMMAND_STATUS` text; the counts (44 full / 68
+/// its `COMMAND_STATUS` text; the counts (45 full / 67
 /// partial / 5 unsupported) only move when a row actually
 /// leaves (or a disclosed sub-field moves a command from
-/// full to partial, as weather/particle/playsound/
-/// stopsound/spreadplayers/forceload/xp/effect/title/damage did).
+/// full to partial, as particle/playsound/stopsound/
+/// spreadplayers/forceload/xp/effect/title/damage did, and
+/// weather moved back to full when its duration timer landed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketOnlyCommand {
     pub name: &'static str,
@@ -4324,19 +4325,13 @@ impl Exec {
             .args
             .get(1)
             .and_then(|a| velors_core::text::parse_java_long(a));
+        // Duration is applied by the server's vanilla
+        // setWeatherParameters timer path; the explicit
+        // duration is already validated 0..=i32::MAX by the
+        // gate, and an omitted one is sampled server-side.
         self.snap.weather = weather.clone();
-        // Production audit: the server's SetWeather arm drops
-        // duration (`duration: ..`); disclose, never claim it.
         ok_fx(
-            format!(
-                "Changing to {} weather{}",
-                weather,
-                if duration.is_some() {
-                    " (duration not applied yet: server weather has no duration timer)"
-                } else {
-                    ""
-                }
-            ),
+            format!("Changing to {} weather", weather),
             vec![Effect::SetWeather { weather, duration }],
         )
     }
@@ -13899,7 +13894,7 @@ mod tests {
     #[test]
     fn defs_count_and_status() {
         assert_eq!(COMMAND_DEFS.len(), 117);
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
         assert_eq!(implementation_status("give"), ImplementationStatus::Partial);
         assert_eq!(
             implementation_status("datapack"),
@@ -13910,9 +13905,9 @@ mod tests {
         // packet-only commands + mobevent set, whose missing
         // consumer is the mob spawner), each a real partial
         // command whose status text admits stored-not-applied
-        // / success=false until wired. Counts are 44/68/5
+        // / success=false until wired. Counts are 45/67/5
         // (clear/setblock/fill/clone/testforblock, then
-        // weather/particle/playsound/stopsound/spreadplayers/
+        // particle/playsound/stopsound/spreadplayers/
         // forceload/xp/effect/title, moved to partial when their
         // unapplied pieces were disclosed in the reply/status).
         // /title advertises the three Bedrock overloads
@@ -14030,7 +14025,8 @@ mod tests {
         // suffix table, player optional), and the Java
         // add|set|query extension third (see
         // COMMAND_STATUS "xp"; /xp itself did not move the
-        // counts, now 44/68/5 after the /damage downgrade).
+        // counts, now 45/67/5 after the /damage downgrade and
+        // /weather duration wiring).
         let xp = def.commands.iter().find(|c| c.name == "xp").unwrap();
         assert_eq!(xp.overloads.len(), 3);
         assert_eq!(xp.overloads[0].len(), 2);
@@ -15883,7 +15879,7 @@ mod tests {
             implementation_status("scoreboard"),
             ImplementationStatus::Partial
         );
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
     }
 
     #[test]
@@ -16687,11 +16683,23 @@ mod tests {
             .success);
         let r = mock.run("/team join red @a");
         assert!(r.success, "{:?}", r.messages);
-        // Weather duration / particle count are disclosed as
-        // not applied, not silently dropped or claimed.
+        // Weather duration is applied by the server timer path
+        // (explicit duration carried in the effect), not silently
+        // dropped; particle count remains disclosed as not applied.
         let r = mock.run("/weather rain 100");
-        assert!(r.success && r.messages[0].1.contains("duration not applied"));
+        assert!(r.success && !r.messages[0].1.contains("not applied"));
+        assert!(matches!(
+            &r.effects[0],
+            Effect::SetWeather { weather, duration }
+                if weather == "rain" && *duration == Some(100)
+        ));
         assert!(!mock.run("/weather rain bogus").success);
+        let r = mock.run("/weather clear 0");
+        assert!(matches!(
+            &r.effects[0],
+            Effect::SetWeather { weather, duration }
+                if weather == "clear" && *duration == Some(0)
+        ));
         let r = mock.run("/particle minecraft:heart_particle ~ ~1 ~ 5");
         assert!(r.success && r.messages[0].1.contains("count not applied"));
         assert!(!mock
@@ -17232,7 +17240,7 @@ mod tests {
             .run("/worldborder warning distance 2147483647")
             .success);
         assert!(mock.run("/forceload query").success);
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
         for name in [
             "clear",
             "setblock",
@@ -19061,7 +19069,7 @@ mod tests {
         assert_eq!(mock.run("/kill @a[x_rotation=0]").effects.len(), 2);
         assert_eq!(mock.run("/kill @a[distance=junk]").effects.len(), 2);
         assert_eq!(mock.run("/kill @a[x_rotation=junk]").effects.len(), 2);
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
         assert_eq!(PACKET_ONLY_COMMANDS.len(), 13);
     }
 
@@ -19117,7 +19125,7 @@ mod tests {
             implementation_status("damage"),
             ImplementationStatus::Partial
         );
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
     }
 
     #[test]
@@ -19634,7 +19642,7 @@ mod tests {
         assert!(r.success, "{:?}", r.messages);
         assert_eq!(mock.blocks[&(10, 64, 10)], "minecraft:stone");
         assert_eq!(mock.blocks[&(11, 64, 10)], "minecraft:stone");
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
         assert_eq!(PACKET_ONLY_COMMANDS.len(), 13);
     }
 }
