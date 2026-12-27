@@ -2148,6 +2148,12 @@ pub enum EntityEvent {
     SpawnMob { kind: String, position: DVec3, dimension: i32, baby: bool,
                size: Option<i32>, persistent: bool, natural: bool,
                velocity: DVec3, color: Option<i32> },
+    /// BUGFIX #9: silverfish exiting an infested block needs
+    /// the vanilla ActorEvent 27 exit-block wiggle on the new
+    /// mob; the generic SpawnMob variant has no id to attach
+    /// it to until the server assigns one, so this dedicated
+    /// variant spawns + emits together.
+    SilverfishBlockExit { position: DVec3, dimension: i32 },
     SpawnItem { name: String, count: i32, position: DVec3, velocity: DVec3,
                 pickup_delay: i32, dimension: i32 },
     /// Lane29 `entity.drop_item`: a mob-origin drop with its
@@ -13585,14 +13591,15 @@ fn silverfish_wake_tick(e: &mut Mob, world: &dyn BlockAccess,
                 events.push(EntityEvent::SetBlock {
                     x, y, z, name: host, dimension: e.dimension,
                 });
-                events.push(EntityEvent::SpawnMob {
-                    kind: "minecraft:silverfish".into(),
+                // BUGFIX #9: dedicated event spawns the new
+                // silverfish AND fires the ActorEvent 27
+                // exit-block wiggle once the server assigns
+                // it an id (plain SpawnMob has none to emit
+                // the wiggle for here).
+                events.push(EntityEvent::SilverfishBlockExit {
                     position: [f64::from(x) + 0.5, f64::from(y),
                                f64::from(z) + 0.5],
                     dimension: e.dimension,
-                    baby: false, size: None, persistent: false,
-                    natural: true, velocity: [0.0; 3],
-                    color: None,
                 });
                 if e.rng.chance(decision.chain_stop_chance) {
                     break 'scan;

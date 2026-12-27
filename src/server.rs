@@ -61976,6 +61976,17 @@ impl Game {
                         None, Some(dimension));
                 }
             }
+            EntityEvent::SilverfishBlockExit { position, dimension } => {
+                // BUGFIX #9: spawn + the vanilla ActorEvent 27
+                // exit-block wiggle on the new mob; SpawnMob
+                // alone has no id yet to hang the event on.
+                let id = self.spawn_mob(
+                    "minecraft:silverfish", position, dimension,
+                    true, false, None, Some(false));
+                self.apply_entity_event(EntityEvent::ActorEvent {
+                    id, event: 27, data: 0,
+                });
+            }
             EntityEvent::SlimeSplit {
                 id,
                 kind,
