@@ -27,7 +27,6 @@ const PK_PLAYER_LIST: u64 = 0x3F;
 const PK_CRAFTING_DATA: u64 = 0x34;
 const PK_TEXT: u64 = 0x09;
 const PK_MOVE_PLAYER: u64 = 0x13;
-const PK_PLAYER_ACTION: u64 = 0x24;
 const PK_SET_SPAWN_POSITION: u64 = 0x2B;
 const PK_RESPAWN: u64 = 0x2D;
 const HEAVY_JOIN: [u64; 3] = [
