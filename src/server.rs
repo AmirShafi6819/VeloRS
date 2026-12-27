@@ -21125,6 +21125,9 @@ impl Game {
                 // the handler; nothing else is client-writable.
                 self.handle_sign_edit(addr, payload);
             }
+            PK_COMMAND_BLOCK_UPDATE => {
+                self.handle_command_block_update(addr, payload);
+            }
             PK_PLAYER_ACTION => {
                 if let Ok(action) = parse_player_action(payload) {
                     if action.action == ACTION_RESPAWN {
@@ -53364,6 +53367,93 @@ impl Game {
             if let Some(pkt) = block_actor_data_packet(entity) {
                 self.broadcast(pkt, None, Some(dim));
             }
+        }
+    }
+
+    /// Client -> server CommandBlockUpdate (0x4E): the player
+    /// closed a command block's edit GUI and submitted its new
+    /// state. Mirrors `handle_sign_edit`'s shape -- parse, gate,
+    /// verify the block is still the right kind, write the
+    /// BlockEntity, resync. `can_interact` is reused verbatim for
+    /// the permission gate: it already enforces operator status,
+    /// the `commandblocksenabled` gamerule, spawn protection and
+    /// reach distance for a `command_block` name, so this does not
+    /// re-derive any of that.
+    fn handle_command_block_update(&mut self, addr: SocketAddr,
+                                   payload: &[u8]) {
+        let Some(update) = parse_command_block_update_packet(payload)
+        else {
+            return;
+        };
+        // Only the physical-block form is acted on; a command
+        // block riding in a minecart parses cleanly but has no
+        // handler yet (no minecart command block support).
+        if !update.block {
+            return;
+        }
+        let Some(pos) = update.position else { return; };
+        let Some(player) = self.players.get(&addr) else { return; };
+        let dim = player.dimension;
+        if !self.can_interact(addr, pos) {
+            self.send_block_actor_data_to(addr, dim, pos);
+            return;
+        }
+        let world = self.world_for(addr);
+        let name = world.block_name(pos.0, pos.1, pos.2, dim);
+        if ContainerKind::from_block(&name) != Some(ContainerKind::CommandBlock) {
+            self.send_block_actor_data_to(addr, dim, pos);
+            return;
+        }
+        // Same caps the client's own GUI enforces, kept
+        // server-side against a modified client.
+        let command: String = update.command.chars().take(32_500).collect();
+        let last_output: String =
+            update.last_output.chars().take(32_500).collect();
+        let name_text: String = update.name.chars().take(256).collect();
+        if self.plugins.has_listeners("block.command_block_edit", "before") {
+            let Some(_ev) = self.fire_next_wave_before(
+                "block.command_block_edit", json!({
+                    "player": self.plugin_player_json(addr),
+                    "position": {"x": pos.0, "y": pos.1, "z": pos.2},
+                    "dimension": dim,
+                    "command": command.clone(),
+                    "mode": update.mode,
+                })) else {
+                self.send_block_actor_data_to(addr, dim, pos);
+                return;
+            };
+        }
+        let cpos = containers::BlockPos::new(dim, pos.0, pos.1, pos.2);
+        {
+            let entity = self.containers.get_or_create(
+                ContainerKind::CommandBlock, cpos);
+            entity.command_text = command.clone();
+            entity.command_block_mode = update.mode.min(2);
+            entity.command_last_output = last_output;
+            entity.command_track_output = update.should_track_output;
+            entity.command_conditional = update.conditional;
+            entity.command_needs_redstone = update.needs_redstone;
+            entity.command_execute_on_first_tick =
+                update.execute_on_first_tick;
+            // A repeating block cannot be throttled to run more
+            // than once per tick by a modified client.
+            entity.command_tick_delay = update.tick_delay.max(1);
+            entity.custom_name = if name_text.is_empty() {
+                None
+            } else {
+                Some(name_text)
+            };
+            entity.dirty = true;
+        }
+        self.send_block_actor_data(dim, pos);
+        if self.plugins.has_listeners("block.command_block_edit", "after") {
+            self.fire_next_wave_after("block.command_block_edit", json!({
+                "player": self.plugin_player_json(addr),
+                "position": {"x": pos.0, "y": pos.1, "z": pos.2},
+                "dimension": dim,
+                "command": command,
+                "mode": update.mode,
+            }));
         }
     }
 
