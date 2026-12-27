@@ -14653,7 +14653,7 @@ mod tests {
         // ALL_PARSE_ONLY_KEYS above: the zero-consumer
         // list itself repeats no key, and no key sits
         // in both source lists (a cross-list repeat
-        // would double-count in the 26-key union
+        // would double-count in the 25-key union
         // warning even if each list looked clean
         // alone). The exact-literal pins above imply
         // this today; this names the defect directly
@@ -14746,7 +14746,7 @@ mod tests {
             crate::config::ALL_PARSE_ONLY_KEYS.len()
                 - crate::config::PARSE_ONLY_KEYS.len(),
             5,
-            "26-key union is the 21 parse-only keys \
+            "25-key union is the 20 parse-only keys \
              plus exactly five extras");
         for (label, keys) in [
             (

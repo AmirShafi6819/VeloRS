@@ -1065,9 +1065,9 @@ const _: () = {
         }
         true
     }
-    assert!(PARSE_ONLY_KEYS.len() == 21);
+    assert!(PARSE_ONLY_KEYS.len() == 20);
     assert!(BDS_UNCONSUMED_KEYS.len() == 5);
-    assert!(ALL_PARSE_ONLY_KEYS.len() == 26);
+    assert!(ALL_PARSE_ONLY_KEYS.len() == 25);
     assert!(
         PARSE_ONLY_KEYS.len() + BDS_UNCONSUMED_KEYS.len()
             == ALL_PARSE_ONLY_KEYS.len()
