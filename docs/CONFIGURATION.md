@@ -226,6 +226,10 @@ until `/reload` re-seeds them (see the census note at the top).
 | `log-target` | `false` | Show the module/target in log lines, dim (Pumpkin default: off). |
 | `console-tty` **(restart)** | `true` | Interactive rustyline console ($ prompt, tab completion) when stdin is a TTY; false = plain stdin lines (panels). Built once at startup; changing it needs a restart. |
 | `console-enabled` **(restart)** | `true` | Accept console commands at all (false disables console input). Read once at startup; changing it needs a restart. |
+| `enable-rcon` **(restart)** | `false` | Source RCON remote console (vanilla protocol, TCP). Default false: no socket opens. `true` also requires `rcon.password` (8+ chars) or RCON refuses to start; commands run as the trusted console and fire the `server.remote_command` plugin event. RCON is plaintext on the wire — keep the loopback bind or put it behind a VPN/firewall. |
+| `rcon.port` **(restart)** | `25575` | TCP port for RCON when `enable-rcon=true` (vanilla 25575). |
+| `rcon.password` **(restart)** | _(empty)_ | RCON password (required, 8+ chars, when `enable-rcon=true`). Never logged. |
+| `rcon.bind-address` **(restart)** | `127.0.0.1` | RCON bind address (loopback only by default; `0.0.0.0` exposes the plaintext remote console to the network). |
 | `autosave-interval-seconds` | `300` | Seconds between autosave snapshots (when autosave-enabled; 0 = no periodic autosave). |
 | `log-to-file` | `true` | Also write logs/latest.log ([LEVEL] message, ANSI stripped, previous run gzipped to logs/YYYY-MM-DD-N.log.gz). |
 | `player-data-saving` | `true` | Write players/<name>.txt when a player leaves. |
@@ -289,7 +293,7 @@ nothing consumes it).
 | `network-threads` **(restart)** | `0` | Tokio network runtime threads (0 = auto budget from perf::pool_plan). Needs a restart. |
 | `chunk-generation-threads` **(restart)** | `0` | Rayon pool for chunk generation/encoding (0 = auto budget from perf::pool_plan). Needs a restart. |
 | `entity-threads` **(restart)** | `0` | Rayon pool for per-dimension entity ticking (0 = auto budget; on small budgets entities tick on the tick thread with no pool). Needs a restart. |
-| `max-cached-chunks` | `1024` (Android `384`) | Generated-chunk cache size before it is flushed (clamped 16-65536). |
+| `max-cached-chunks` | `1024` (Android `384`) | Generated-chunk cache cap: oldest unprotected chunks unload (world.chunk_unload) past it, down to 3/4 cap; player-area/forceload/spawn chunks are protected (clamped 16-65536). |
 
 Environment overrides: `VELORS_<PROPERTY>` (upper-case, `-` → `_`),
 legacy `POCKETRUST_*` also accepted; short aliases `VELORS_PORT`/`SEED`/

@@ -1,7 +1,30 @@
 # Changelog
 
-## Unreleased changes based on 0.8.5
+## 0.8.6 (2026-12-27)
 
+- Plugin API completed: all 223 catalog events are wired to real
+  production callers with cancel/mutate honoured where the catalog
+  promises it, backed by the underlying vanilla systems (sign and book
+  editing, per-player entity visibility, fluid flow, leaf decay, fire
+  spread, furnace/hopper/crafter container flow, entity targeting and
+  projectile hits, smelting, brewing and inventory moves).
+- Raw packet API: `player.send_packet` / `packet.broadcast` behind the
+  `packet.send` capability plus explicit manifest opt-in, play phase
+  only, sensitive packet ids denied, size and rate caps per plugin.
+- Full item NBT through the plugin inventory API: damage, enchants,
+  custom names, bundles and shulker contents survive plugin swaps
+  verbatim, validated as a whole item.
+- Multiworld: light core in the server (per-world seed, generator,
+  gamemode, difficulty and PvP; unloaded worlds cost nothing) with the
+  official compiled MultiWorld plugin carrying the `/mw` commands,
+  world-picker form, portals and per-world-group inventory/XP.
+- Downloaded Bedrock map import: `.mcworld`, `.zip` and world folders
+  import into multiworld (`/mw import`) or replace the main world
+  (`/mw import-main`, staged restart with automatic backup).
+- Single-file plugins: compiled `.wasm` (main form), `.so` and `.dll`
+  drop straight into `plugins/`; ordinary file and folder plugins keep
+  working, archives are rejected. Every plugin creates its own
+  `plugins/<id>/` config and data folder on first load.
 - Complete bow and crossbow use on release. Cancel interrupted draws and
   meals on a hand change and ignore stale releases from other hotbar slots.
 - Send the named eating sound during the existing consumption loop.
@@ -10,7 +33,8 @@
 - Offer an optional texture pack to native 1.21.50 clients.
   See [resource pack setup](resource_packs/README.md).
 - Restore the pinned module repository links in both Go manifests.
-  Keep the existing commit and data pins. Align Cargo.lock with 0.8.5.
+  Keep the existing commit and data pins.
+- Version 0.8.6 (Android versionCode 35); three-platform builds.
 
 ## 0.8.5 (2026-12-25)
 

@@ -1985,7 +1985,7 @@ fn main() {
     let manifest_before = manifest_stamp(&manifest);
     // Trigger: tick thread sees the stopping flag, writes the
     // shutdown snapshot (save-on-shutdown) and disconnects players.
-    handle.shutdown();
+    handle.shutdown_with_reason(reason);
     if live.save_on_shutdown {
         console::log(Level::Info, "Saving world snapshot before exit...");
         // 60s, not 10: a large world's snapshot can legitimately

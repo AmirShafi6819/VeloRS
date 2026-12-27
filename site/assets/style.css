@@ -806,7 +806,7 @@ header.site.is-open.is-scrolled .hdr-shell{border-bottom:none}
  .server-table tr{display:block;border:1px solid var(--line);border-radius:12px;background:var(--card);padding:12px 14px;margin:10px 0}
  .server-table td{display:block;border:none;padding:3px 0}
  .server-table td[data-label="Area"]{color:var(--acc);font-weight:700;font-size:15px}
- .server-table td[data-label="velors 0.8.5"]{color:var(--mut)}
+ .server-table td[data-label="velors 0.8.6"]{color:var(--mut)}
 }
 @media(prefers-reduced-motion:reduce){.bench-fill{animation:none}.term-caret{animation:none}}
 

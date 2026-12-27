@@ -2490,7 +2490,7 @@ pub fn translate_outbound<'a>(
                 Some(std::borrow::Cow::Borrowed(packet))
             }
         }
-        PK_BLOCK_EVENT | PK_BLOCK_ACTOR_DATA => {
+        PK_BLOCK_EVENT | PK_BLOCK_ACTOR_DATA | PK_OPEN_SIGN => {
             translate_block_positions(
                 protocol, packet, payload_at, 0, 1,
             ).map(std::borrow::Cow::Owned)
@@ -3875,6 +3875,23 @@ pub fn translate_inbound(
                 w.block_pos(first.0, first.1, first.2);
                 w.block_pos(second.0, second.1, second.2);
                 w.varint(face as i64);
+                Some(w.finish())
+            }
+        }
+        PK_BLOCK_ACTOR_DATA => {
+            // Sign editor submit: UBlockPos + network NBT.
+            // >=944 carries a signed-y BlockPos; the NBT
+            // compound tail is version-stable.
+            if protocol < 944 {
+                Some(packet.to_vec())
+            } else {
+                let mut r = Reader::new(packet);
+                r.pos = payload_at;
+                let pos = read_block_pos_for(&mut r, protocol)?;
+                let mut w = Writer::new();
+                w.packet(PK_BLOCK_ACTOR_DATA);
+                w.block_pos(pos.0, pos.1, pos.2);
+                w.bytes(&packet[r.pos..]);
                 Some(w.finish())
             }
         }

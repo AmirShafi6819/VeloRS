@@ -71,6 +71,15 @@ final class Player {
             ["player" => $this->name, "message" => $message]);
     }
 
+    /** Raw Bedrock packet (header included); needs
+     *  packet.send capability + [packets] send allowlist.
+     *  Session/auth ids are refused; 64 KiB cap. */
+    public function sendRawPacket(string $packet): void {
+        $this->plugin->hostCall("player.send_packet",
+            ["player" => $this->name,
+             "packet_base64" => base64_encode($packet)]);
+    }
+
     public function sendTitle(string $title, string $subtitle = ""): void {
         $this->plugin->hostCall("player.send_title",
             ["player" => $this->name, "title" => $title,
@@ -91,6 +100,29 @@ final class Player {
     public function kick(string $reason = "Kicked by a plugin"): void {
         $this->plugin->hostCall("player.kick",
             ["player" => $this->name, "reason" => $reason]);
+    }
+
+    /** Hide $entity (runtime id or player name) from this
+     *  player only (vanish). Queued; the
+     *  player.hide_entity before event can cancel it. */
+    public function hideEntity(int|string $entity): void {
+        $this->plugin->hostCall("player.hide_entity",
+            ["player" => $this->name, "entity" => $entity]);
+    }
+
+    public function showEntity(int|string $entity): void {
+        $this->plugin->hostCall("player.show_entity",
+            ["player" => $this->name, "entity" => $entity]);
+    }
+
+    public function canSee(int|string $entity): bool {
+        return (bool)($this->plugin->hostCall("player.can_see",
+            ["player" => $this->name, "entity" => $entity])["can_see"] ?? false);
+    }
+
+    public function hiddenEntities(): array {
+        return $this->plugin->hostCall("player.hidden_entities",
+            ["player" => $this->name])["hidden_entities"] ?? [];
     }
 
     public function getName(): string { return $this->name; }
@@ -167,6 +199,14 @@ final class Inventory {
     }
     public function setItem(int $slot, string $item, int $count = 1): array {
         return $this->plugin->hostCall("inventory.set_item", ["player" => $this->player, "slot" => $slot, "item" => $item, "count" => $count]);
+    }
+    /** Full item in one slot (0-35 inv, 36-39 armor, 40 offhand) or null. */
+    public function getItem(int $slot): ?array {
+        return $this->plugin->hostCall("inventory.get_item", ["player" => $this->player, "slot" => $slot])["item"];
+    }
+    /** Place a full stack array as read by getItem/getContents. */
+    public function setFullItem(int $slot, array $stack): array {
+        return $this->plugin->hostCall("inventory.set_full_item", array_merge($stack, ["player" => $this->player, "slot" => $slot]));
     }
     public function addItem(string $item, int $count = 1): array {
         return $this->plugin->hostCall("player.give", ["player" => $this->player, "item" => $item, "count" => $count]);

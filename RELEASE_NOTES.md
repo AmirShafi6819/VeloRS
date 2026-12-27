@@ -1,3 +1,51 @@
+# velors 0.8.6 (2026-12-27)
+
+## فارسی
+
+### Plugin API
+- هر ۲۲۳ ایونت کاتالوگ پلاگین به مسیر واقعی بازی وصل شد؛ کنسل و تغییر مقدار ایونت‌ها همان‌جا که کاتالوگ قول داده اعمال می‌شود و سیستم‌های زیرینشان (ویرایش تابلو و کتاب، مخفی‌کردن موجود برای یک بازیکن، جاری‌شدن سیال، ریختن برگ، پخش آتش، کوره و هاپر و کرافتر، هدف‌گیری ماب و برخورد پرتابه) به‌صورت وانیلا پیاده شدند.
+- API پکت خام اضافه شد: ارسال پکت با قابلیت و اعلام صریح در مانیفست، فقط در فاز بازی، با سقف حجم و نرخ برای هر پلاگین.
+- NBT کامل آیتم از مسیر اینونتوری پلاگین عبور می‌کند؛ دمیج، اینچنت، نام سفارشی و محتویات باندل و شالکر در جابه‌جایی پلاگینی دست‌نخورده می‌مانند.
+
+### مولتی‌ورلد و ایمپورت مپ
+- مولتی‌ورلد آمد: هسته سبک داخل سرور و پلاگین رسمی MultiWorld با کامندهای `/mw`، فرم انتخاب دنیا، پورتال و اینونتوری جدای هر گروه دنیا. دنیای آنلودشده مصرفی ندارد.
+- مپ دانلودی بدراک با فایل `.mcworld`، زیپ یا پوشه مپ ایمپورت می‌شود؛ هم به‌عنوان دنیای مولتی‌ورلد، هم جایگزین جهان اصلی با بکاپ خودکار.
+
+### پلاگین تک‌فایل
+- پلاگین کامپایل‌شده تک‌فایل `.wasm` و همچنین `.so` و `.dll` مستقیم داخل پوشه `plugins/` قرار می‌گیرد و اجرا می‌شود. پلاگین‌های فایلی و پوشه‌ای معمولی هم کار می‌کنند.
+- هر پلاگین در اولین اجرا پوشه کانفیگ و دیتای خودش را می‌سازد و تنظیمات کاربر در آپدیت حفظ می‌شود.
+
+### گیم‌پلی
+- کمان و کراس‌بو موقع رها کردن کامل شلیک می‌کنند و تعویض دست، کشش و غذا خوردن نیمه‌کاره را لغو می‌کند.
+- صدای خوردن پخش می‌شود و ترتیب آیتم‌های منوی کریتیو وانیلایی‌تر شد.
+- تکسچرپک اختیاری برای کلاینت‌های 1.21.50 قابل فعال‌سازی است.
+
+فایل‌ها: `velors.apk` (versionCode 35)، `velors-windows-x86_64.zip` و `velors-linux-x86_64.zip`.
+
+## English
+
+### Plugin API
+- All 223 plugin catalog events are wired to real gameplay paths; cancel and mutate are honoured where the catalog promises them, backed by the underlying vanilla systems (sign and book editing, per-player entity visibility, fluid flow, leaf decay, fire spread, furnace/hopper/crafter flow, mob targeting and projectile hits).
+- Raw packet API: packet sending behind a capability plus explicit manifest opt-in, play phase only, with per-plugin size and rate caps.
+- Full item NBT flows through the plugin inventory API; damage, enchants, custom names and bundle/shulker contents survive plugin swaps verbatim.
+
+### Multiworld and map import
+- Multiworld is here: a light core in the server plus the official MultiWorld plugin with `/mw` commands, a world-picker form, portals and per-world-group inventory. Unloaded worlds cost nothing.
+- Downloaded Bedrock maps import from `.mcworld`, zip or a world folder, either as a multiworld world or replacing the main world with an automatic backup.
+
+### Single-file plugins
+- Compiled single-file plugins (`.wasm`, plus `.so` and `.dll`) drop straight into `plugins/` and run. Ordinary file and folder plugins keep working.
+- Every plugin creates its own config and data folder on first load, and user settings survive updates.
+
+### Gameplay
+- Bows and crossbows fire completely on release, and switching hands cancels interrupted draws and meals.
+- The eating sound plays, and creative menu ordering is closer to vanilla.
+- An optional texture pack can be offered to 1.21.50 clients.
+
+Files: `velors.apk` (versionCode 35), `velors-windows-x86_64.zip`, `velors-linux-x86_64.zip`.
+
+---
+
 # velors 0.8.5 (2026-12-25)
 
 ## فارسی

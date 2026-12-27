@@ -294,6 +294,11 @@ pub struct Inventory<'a> { ctx: &'a Context, player: &'a PlayerRef }
 impl Inventory<'_> {
     pub fn contents(&self) -> Json { self.ctx.host_call("player.inventory", json!({"player":self.player.name})) }
     pub fn set_item(&self, slot: i32, item: &str, count: i32) -> Json { self.ctx.host_call("inventory.set_item", json!({"player":self.player.name,"slot":slot,"item":item,"count":count})) }
+    /// Full item in one slot (0-35 inv, 36-39 armor, 40 offhand)
+    /// or null; see docs/PLUGINS.md full-item shape.
+    pub fn get_item(&self, slot: i32) -> Json { self.ctx.host_call("inventory.get_item", json!({"player":self.player.name,"slot":slot}))["item"].clone() }
+    /// Place a full stack JSON as read by get_item/contents.
+    pub fn set_full_item(&self, slot: i32, stack: &Json) -> Json { let mut args = stack.clone(); args["player"] = json!(self.player.name); args["slot"] = json!(slot); self.ctx.host_call("inventory.set_full_item", args) }
     pub fn add_item(&self, item: &str, count: i32) -> Json { self.ctx.host_call("player.give", json!({"player":self.player.name,"item":item,"count":count})) }
     pub fn remove_item(&self, item: &str, count: i32) -> Json { self.ctx.host_call("inventory.remove_item", json!({"player":self.player.name,"item":item,"count":count})) }
     pub fn clear(&self) -> Json { self.ctx.host_call("inventory.clear", json!({"player":self.player.name})) }
@@ -373,6 +378,22 @@ impl Context {
                        json!({"player": player.name, "message": message}));
     }
 
+    /// Send one raw Bedrock packet (header included).
+    /// Needs packet.send capability + [packets] allowlist;
+    /// session/auth ids are refused, 64 KiB cap.
+    pub fn send_raw_packet(&self, player: &PlayerRef, packet: &[u8]) {
+        self.host_call("player.send_packet", json!({
+            "player": player.name,
+            "packet_base64": base64_encode(packet)}));
+    }
+
+    /// Raw packet to all Play-phase players. Same opt-in
+    /// rules as `send_raw_packet`.
+    pub fn broadcast_raw_packet(&self, packet: &[u8]) {
+        self.host_call("packet.broadcast", json!({
+            "packet_base64": base64_encode(packet)}));
+    }
+
     pub fn send_title(&self, player: &PlayerRef, title: &str,
                       subtitle: &str) {
         self.host_call("player.send_title", json!({
@@ -393,6 +414,33 @@ impl Context {
     pub fn kick(&self, player: &PlayerRef, reason: &str) {
         self.host_call("player.kick",
                        json!({"player": player.name, "reason": reason}));
+    }
+
+    /// Hide `entity_id` from `player` only (vanish).
+    /// Queued; the `player.hide_entity` before event can
+    /// cancel it at apply time.
+    pub fn hide_entity(&self, player: &PlayerRef, entity_id: i64) {
+        self.host_call("player.hide_entity",
+                       json!({"player": player.name, "entity": entity_id}));
+    }
+
+    /// Undo [`Context::hide_entity`] for `player`.
+    pub fn show_entity(&self, player: &PlayerRef, entity_id: i64) {
+        self.host_call("player.show_entity",
+                       json!({"player": player.name, "entity": entity_id}));
+    }
+
+    pub fn can_see(&self, player: &PlayerRef, entity_id: i64) -> bool {
+        self.host_call("player.can_see",
+                       json!({"player": player.name, "entity": entity_id}))
+            .get("can_see").and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    pub fn hidden_entities(&self, player: &PlayerRef) -> Json {
+        self.host_call("player.hidden_entities",
+                       json!({"player": player.name}))
+            .get("hidden_entities").cloned()
+            .unwrap_or_else(|| json!([]))
     }
 
     pub fn world(&self, dimension: i32) -> World<'_> { World { ctx: self, dimension } }
@@ -1301,4 +1349,25 @@ mod easy_api_tests {
         assert_eq!(calls[2],("inventory.set_item".into(),json!({"player":"Steve","slot":4,"item":"minecraft:bread","count":3})));
         assert_eq!(calls[3].0,"player.set_health");
     }
+}
+
+/// Standard-alphabet base64 with padding (raw packets cross
+/// every transport as JSON `packet_base64`; no new dep).
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0),
+                 *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16)
+            | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char } else { '=' });
+    }
+    out
 }

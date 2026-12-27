@@ -260,6 +260,7 @@ pub mod player;
 pub mod plugin_wasm;
 pub mod plugins;
 pub mod raknet;
+pub mod rcon;
 pub mod redstone;
 pub mod registry;
 mod resource_pack;

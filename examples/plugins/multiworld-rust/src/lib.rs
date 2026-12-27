@@ -678,8 +678,10 @@ impl MultiWorld {
     /// Replace the player's inventory with the group's saved
     /// one (empty + xp 0 when the group was never visited).
     /// Slot numbering of inventory.set_item: 0-35 inventory,
-    /// 36-39 armor, 40 offhand. Item meta/NBT cannot be
-    /// restored — the read side does not expose it.
+    /// 36-39 armor, 40 offhand. Saved slots are full items
+    /// (meta/damage/enchants/custom name/patterns/NBT/bundle/
+    /// shulker) and restore whole via inventory.set_full_item;
+    /// legacy saves without full fields restore as plain stacks.
     fn restore_inventory(&self, ctx: &mut Context, player: &str,
                          group: &str) {
         let saved = self.load_saved_inventory(ctx, player, group);
@@ -689,12 +691,21 @@ impl MultiWorld {
                 .and_then(|i| i.as_str())
             {
                 if !item.is_empty() {
-                    ctx.host_call("inventory.set_item", json!({
-                        "player": player, "slot": slot,
-                        "item": item,
-                        "count": stack.get("count")
-                            .and_then(|c| c.as_i64()).unwrap_or(1),
-                    }));
+                    // Forward the saved stack verbatim (full
+                    // fields included) + addressing fields.
+                    let mut args = stack.clone();
+                    args["player"] = json!(player);
+                    args["slot"] = json!(slot);
+                    if args.get("count").is_none() {
+                        args["count"] = json!(1);
+                    }
+                    let res = ctx.host_call(
+                        "inventory.set_full_item", args);
+                    if let Some(e) = err_of(&res) {
+                        ctx.log("warn", &format!(
+                            "multiworld: restore slot {} for {} \
+                             refused: {}", slot, player, e));
+                    }
                 }
             }
         };

@@ -211,6 +211,18 @@ pub struct Stats {
     /// Statistic changes (type, key, amount; `None` = reset) for the
     /// scoreboard criteria to follow.
     pub events: Vec<(String, String, Option<i32>)>,
+    /// Lane42 player.statistic_increment: server sets this
+    /// when a plugin listens (before|after). Increments then
+    /// queue in `pending_increments` for the server gate
+    /// (cancel/mutate) instead of applying immediately;
+    /// false = exact vanilla apply, zero plugin cost. This
+    /// is the single increment funnel: every award site
+    /// reaches `add_canonical` or `add_tick_mask`.
+    pub statistic_gate: bool,
+    /// Queued (type, key, amount) increments awaiting the
+    /// server player.statistic_increment gate, canonical
+    /// ids, in award order.
+    pub pending_increments: Vec<(String, String, i32)>,
     /// Changed since the client was last sent them (`StatsCounter`'s dirty
     /// set), by type.
     dirty: BTreeMap<String, BTreeSet<String>>,
@@ -478,6 +490,14 @@ impl Stats {
         {
             return;
         }
+        // Lane42 funnel: gated increments queue for the
+        // server cancel/mutate gate (guards above already
+        // refused air/negative awards, so they never fire).
+        if self.statistic_gate {
+            self.pending_increments
+                .push((ty.to_owned(), key.to_owned(), n));
+            return;
+        }
         // The event carries the delta that actually landed:
         // counters saturate instead of wrapping, so at
         // i32::MAX/MIN the requested `n` would move a
@@ -570,6 +590,22 @@ impl Stats {
         if bits == 0 {
             return;
         }
+        // Lane42 funnel: tick counters are increments too
+        // (play/total/death/sneak/rest, +1 each); gated,
+        // they queue like every other award.
+        if self.statistic_gate {
+            let mut rest = bits;
+            while rest != 0 {
+                let idx = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                self.pending_increments.push((
+                    "minecraft:custom".to_owned(),
+                    TICK_KEYS[idx].to_owned(),
+                    1,
+                ));
+            }
+            return;
+        }
         self.tick_present |= bits;
         self.tick_dirty |= bits;
         let mut rest = bits;
@@ -587,6 +623,26 @@ impl Stats {
                 ));
             }
         }
+    }
+    /// Lane42: take the queued gated increments (server
+    /// drain); empty when ungated.
+    pub fn take_pending_increments(
+        &mut self,
+    ) -> Vec<(String, String, i32)> {
+        std::mem::take(&mut self.pending_increments)
+    }
+    /// Lane42: apply a server-gated increment (final
+    /// amount, already cancel/mutate-checked) through the
+    /// ordinary `add` path with the gate bypassed, so it
+    /// cannot re-queue/re-fire. Canonical ids in, as
+    /// queued; saturation/dirty/events as vanilla.
+    pub fn apply_gated_increment(
+        &mut self, ty: &str, key: &str, n: i32,
+    ) {
+        let gate = self.statistic_gate;
+        self.statistic_gate = false;
+        self.add(ty, key, n);
+        self.statistic_gate = gate;
     }
     fn mark_dirty(&mut self, ty: &str, key: &str) {
         if let Some(idx) = tick_index(ty, key) {
@@ -778,6 +834,13 @@ impl Stats {
                 if !self.events.is_empty() {
                     self.events.retain(|(t, k, _)| t != ty || k != key);
                 }
+                // Lane42: a received absolute value also
+                // supersedes a queued gated increment for
+                // the same counter.
+                if !self.pending_increments.is_empty() {
+                    self.pending_increments
+                        .retain(|(t, k, _)| t != ty || k != key);
+                }
             })
         });
     }
@@ -793,6 +856,10 @@ impl Stats {
         self.movement_dirty = 0;
         self.dirty.clear();
         self.events.clear();
+        // Lane42: loaded counters supersede queued gated
+        // increments; the gate flag itself is the server's
+        // listener state and survives the load.
+        self.pending_increments.clear();
         self.loaded = other.loaded;
         // The phantom countdown is part of the loaded state, not a
         // leftover of whoever held this `Stats` before the load: a
@@ -1458,6 +1525,68 @@ fn phantom_group_size(random: &mut impl RandomSource, difficulty_id: i32) -> i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane42_statistic_gate_queues_every_increment_funnel() {
+        let mut s = Stats::default();
+        // Ungated: exact vanilla apply.
+        s.custom("jump", 1);
+        assert_eq!(s.get("custom", "jump"), 1);
+        assert!(s.pending_increments.is_empty());
+        // Gated: add/custom/award_*/tick-mask all queue in
+        // award order, counters untouched; air/negative
+        // awards are refused before the funnel and queue
+        // nothing; resets still apply and do not queue.
+        s.statistic_gate = true;
+        s.custom("jump", 1);
+        s.add("mined", "minecraft:stone", 1);
+        s.add("mined", "minecraft:air", 1);
+        s.add("picked_up", "minecraft:dirt", -1);
+        s.award_player_drop("minecraft:dirt", 3);
+        s.award_crafted("minecraft:torch", 4);
+        s.award_item_used("minecraft:shield");
+        s.add_tick_mask(0b0_0101, false);
+        s.reset("custom", "minecraft:time_since_rest");
+        assert_eq!(s.get("custom", "jump"), 1);
+        assert_eq!(s.pending_increments, vec![
+            ("minecraft:custom".into(),
+             "minecraft:jump".into(), 1),
+            ("minecraft:mined".into(),
+             "minecraft:stone".into(), 1),
+            ("minecraft:dropped".into(),
+             "minecraft:dirt".into(), 3),
+            ("minecraft:custom".into(),
+             "minecraft:drop".into(), 1),
+            ("minecraft:crafted".into(),
+             "minecraft:torch".into(), 4),
+            ("minecraft:used".into(),
+             "minecraft:shield".into(), 1),
+            ("minecraft:custom".into(),
+             "minecraft:play_time".into(), 1),
+            ("minecraft:custom".into(),
+             "minecraft:time_since_death".into(), 1),
+        ]);
+        // Gated apply bypasses the queue (no re-fire).
+        for (ty, key, n) in s.take_pending_increments() {
+            s.apply_gated_increment(&ty, &key, n);
+        }
+        assert!(s.pending_increments.is_empty());
+        assert_eq!(s.get("custom", "jump"), 2);
+        assert_eq!(s.get("custom", "play_time"), 1);
+        assert_eq!(s.get("dropped", "minecraft:dirt"), 3);
+        // A received absolute value supersedes a queued
+        // increment for the same counter only.
+        s.custom("jump", 5);
+        s.custom("deaths", 1);
+        s.set_received(
+            "minecraft:custom".into(),
+            "minecraft:jump".into(), 10);
+        assert_eq!(s.get("custom", "jump"), 10);
+        assert_eq!(s.pending_increments, vec![
+            ("minecraft:custom".into(),
+             "minecraft:deaths".into(), 1),
+        ]);
+    }
 
     /// #20903 `ServerStatsCounter.parse` and `PlayerAdvancements.load`: a player's statistics and
     /// advancements files saved by an older version, in a world whose level.dat is current, are

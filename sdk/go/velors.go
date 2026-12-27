@@ -31,6 +31,7 @@ package velors
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -167,6 +168,15 @@ func (p *Player) SendMessage(message string) {
 		map[string]any{"player": p.Name, "message": message})
 }
 
+// SendRawPacket sends one raw Bedrock packet (header
+// included). Needs packet.send capability + [packets]
+// send allowlist; session/auth ids are refused, 64 KiB cap.
+func (p *Player) SendRawPacket(packet []byte) {
+	HostCall("player.send_packet", map[string]any{
+		"player": p.Name,
+		"packet_base64": base64.StdEncoding.EncodeToString(packet)})
+}
+
 func (p *Player) SendTitle(title, subtitle string) {
 	HostCall("player.send_title", map[string]any{
 		"player": p.Name, "title": title, "subtitle": subtitle})
@@ -186,6 +196,34 @@ func (p *Player) Teleport(x, y, z float64) {
 func (p *Player) Kick(reason string) {
 	HostCall("player.kick",
 		map[string]any{"player": p.Name, "reason": reason})
+}
+
+// HideEntity hides entity (runtime id int64 or player name
+// string) from this player only (vanish). Queued; the
+// player.hide_entity before event can cancel it.
+func (p *Player) HideEntity(entity any) {
+	HostCall("player.hide_entity",
+		map[string]any{"player": p.Name, "entity": entity})
+}
+
+// ShowEntity undoes HideEntity for this player.
+func (p *Player) ShowEntity(entity any) {
+	HostCall("player.show_entity",
+		map[string]any{"player": p.Name, "entity": entity})
+}
+
+func (p *Player) CanSee(entity any) bool {
+	out := HostCall("player.can_see",
+		map[string]any{"player": p.Name, "entity": entity})
+	seen, _ := out["can_see"].(bool)
+	return seen
+}
+
+func (p *Player) HiddenEntities() []any {
+	out := HostCall("player.hidden_entities",
+		map[string]any{"player": p.Name})
+	hidden, _ := out["hidden_entities"].([]any)
+	return hidden
 }
 
 // World and Inventory are handles over the existing capability-gated host API.
@@ -240,6 +278,19 @@ func (i Inventory) Contents() map[string]any {
 }
 func (i Inventory) SetItem(slot int, item string, count int) map[string]any {
 	return HostCall("inventory.set_item", map[string]any{"player": i.Player, "slot": slot, "item": item, "count": count})
+}
+// GetItem returns the full item in one slot (0-35 inventory,
+// 36-39 armor, 40 offhand) or nil; see docs/PLUGINS.md.
+func (i Inventory) GetItem(slot int) any {
+	return HostCall("inventory.get_item", map[string]any{"player": i.Player, "slot": slot})["item"]
+}
+// SetFullItem places a full stack map as read by GetItem/Contents.
+func (i Inventory) SetFullItem(slot int, stack map[string]any) map[string]any {
+	args := map[string]any{"player": i.Player, "slot": slot}
+	for k, v := range stack {
+		args[k] = v
+	}
+	return HostCall("inventory.set_full_item", args)
 }
 func (i Inventory) AddItem(item string, count int) map[string]any {
 	return HostCall("player.give", map[string]any{"player": i.Player, "item": item, "count": count})
@@ -307,6 +358,13 @@ func Log(level, message string) {
 // Broadcast sends a chat message to every player.
 func Broadcast(message string) {
 	HostCall("broadcast", map[string]any{"message": message})
+}
+
+// BroadcastRawPacket sends one raw Bedrock packet to all
+// Play-phase players. Same opt-in rules as SendRawPacket.
+func BroadcastRawPacket(packet []byte) {
+	HostCall("packet.broadcast", map[string]any{
+		"packet_base64": base64.StdEncoding.EncodeToString(packet)})
 }
 
 // Players lists online players (snapshot).

@@ -127,7 +127,7 @@ velors is open-source server software for **Minecraft: Bedrock Edition** (native
 
 The project is aimed at server operators who want predictable performance under load — including running the server from an Android phone with the bundled launcher app. velors is not a fork or a wrapper around an existing project — the networking stack, world engine, and entity system are independent implementations built specifically for this codebase, with PaperMC/PocketMine behaviour and modern server architecture as reference. Third-party components are attributed in [NOTICE.md](NOTICE.md).
 
-**Current release: velors 0.8.5.** Downloads for Android, Windows and Linux
+**Current release: velors 0.8.6.** Downloads for Android, Windows and Linux
 are on the [Releases page](https://github.com/EXBYPIXEL/VeloRS/releases).
 Multi-version clients from Minecraft 1.21.0 to 1.26.60 can join on the same
 port (19132); full gameplay is native on 1.21.50 (protocol 766), and older or
