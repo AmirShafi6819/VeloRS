@@ -40,24 +40,12 @@
 <main class="page"><div class="wrap">
 <h1>Install a velors Minecraft Bedrock server</h1>
 <p class="lead">From download to a joinable server in a few minutes — on Android, Windows or Linux.</p>
-<div class="term" role="img" aria-label="Animated terminal showing velors starting and a player joining">
-<div class="term-bar"><span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span><span class="term-title">velors — server console</span></div>
-<pre class="term-body" id="termBody" aria-hidden="true"></pre>
-</div>
-<script>
-(function(){var lines=[["$ ./velors","cmd"],["[velors] starting velors 0.8.6 …","dim"],["[worldgen] generation engine live","ok"],["[mobai] mob AI engine live","ok"],["[net] listening — players can join now","ok"],["[plugins] ScoreHud enabled","dim"],["Zuri joined the game","join"],["<Zuri> salam! TPS is a solid 20","chat"],["$ tps","cmd"],["TPS: 20.0 / 20 · MSPT 1.4 ms","ok"]];
-var el=document.getElementById('termBody');if(!el)return;
-if(matchMedia('(prefers-reduced-motion: reduce)').matches){el.innerHTML=lines.map(function(l){return '<span class="tl '+l[1]+'">'+l[0]+'</span>'}).join('
-');return}
-var li=0,ci=0,out=[];
-function step(){if(li>=lines.length){setTimeout(function(){li=0;ci=0;out=[];el.innerHTML='';step()},4200);return}
-var line=lines[li][0],cls=lines[li][1];
-if(ci<=line.length){el.innerHTML=out.join('
-')+(out.length?'
-':'')+'<span class="tl '+cls+'">'+line.slice(0,ci)+'</span><span class="term-caret"></span>';ci++;setTimeout(step,cls==='cmd'?55:14)}
-else{out.push('<span class="tl '+cls+'">'+line+'</span>');li++;ci=0;setTimeout(step,cls==='cmd'?350:520)}}
-step()})();
-</script>
+<figure class="start-video" style="margin:28px 0 36px">
+<video autoplay muted loop playsinline controls preload="metadata" poster="../assets/velors-start-poster.jpg" width="1280" height="720" style="display:block;width:100%;height:auto;border-radius:24px;border:1px solid rgba(255,255,255,.14);box-shadow:0 24px 70px rgba(0,0,0,.45);background:#070b17" aria-label="velors starting: choose the engine, watch the console, and join the server">
+<source src="../assets/velors-start.mp4" type="video/mp4">
+</video>
+<figcaption style="margin-top:12px;text-align:center;opacity:.78">Click velors, choose your engine, and your Bedrock server is online.</figcaption>
+</figure>
 
 
 <h2><svg class="ic ic-head" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>1. Download</h2>
