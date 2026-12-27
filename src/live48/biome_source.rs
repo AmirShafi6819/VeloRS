@@ -14477,7 +14477,7 @@ mod tests {
         // GAMERULE_PROPERTY_KEYS: a const-assert census
         // block quoting many keys sits between the two
         // declarations, and slicing to the latter counted
-        // those quoted keys too (58, not 26).
+        // those quoted keys too (58, not 25).
         let all_census = body(
             CONFIG,
             concat!("pub const ALL_PARSE_ONLY_", "KEYS"),
@@ -14608,8 +14608,8 @@ mod tests {
         // only in expected_union would let
         // BDS_UNCONSUMED_KEYS swap, drop, or reorder a
         // key while ALL_PARSE_ONLY_KEYS still matched
-        // the literal 26, silently breaking the
-        // documented 21 + 5 union. Pin the source list
+        // the literal 25, silently breaking the
+        // documented 20 + 5 union. Pin the source list
         // itself, its declared size, and the
         // flat/checkerboard absence there too
         // (server-routed keys belong in neither census).
@@ -14643,7 +14643,7 @@ mod tests {
              ALL-only extras, in order"
         );
         assert_eq!(
-            &all_census_keys[21..],
+            &all_census_keys[20..],
             unconsumed_keys.as_slice(),
             "ALL_PARSE_ONLY_KEYS tail is \
              BDS_UNCONSUMED_KEYS, in order"
@@ -14679,7 +14679,7 @@ mod tests {
         // otherwise divergent compiled definition could
         // drift from the quoted lists undetected. Pin
         // the actual consts to the same literal order,
-        // plus the 21-prefix / 5-tail / chained-union
+        // plus the 20-prefix / 5-tail / chained-union
         // shape consumers iterate.
         assert_eq!(crate::config::PARSE_ONLY_KEYS.len(), 20);
         assert_eq!(crate::config::BDS_UNCONSUMED_KEYS.len(), 5);
@@ -14688,7 +14688,7 @@ mod tests {
             crate::config::PARSE_ONLY_KEYS.as_slice(),
             expected_parse_only.as_slice(),
             "compiled PARSE_ONLY_KEYS matches the \
-             literal 21, in order"
+             literal 20, in order"
         );
         assert_eq!(
             crate::config::BDS_UNCONSUMED_KEYS.as_slice(),
@@ -14700,10 +14700,10 @@ mod tests {
             crate::config::ALL_PARSE_ONLY_KEYS.as_slice(),
             expected_union.as_slice(),
             "compiled ALL_PARSE_ONLY_KEYS matches the \
-             literal 26, in order"
+             literal 25, in order"
         );
         assert_eq!(
-            &all_census_keys[..21],
+            &all_census_keys[..20],
             census_keys.as_slice(),
             "ALL_PARSE_ONLY_KEYS prefix is \
              PARSE_ONLY_KEYS, in order"

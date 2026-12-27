@@ -244,7 +244,7 @@ until `/reload` re-seeds them (see the census note at the top).
 The last 25 rows are the BDS keys (`BDS_KEYS` in `src/config.rs`, at BDS
 vanilla defaults) so a pasted BDS file parses here. Only 6/25 are fully
 live; 5 more are wire-only (value sent in StartGame, enforcement still
-parse-only, counted in the 21 `PARSE_ONLY_KEYS`), 9 are log-only and 5
+parse-only, counted in the 20 `PARSE_ONLY_KEYS`), 9 are log-only and 5
 stored/typed-only (`BDS_UNCONSUMED_KEYS`), labelled per row. Of the 25, only `server-portv6` needs a restart; the other 24 apply
 on `/reload` (for the dead ones, that means the parsed value reloads —
 nothing consumes it).
