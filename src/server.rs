@@ -66330,86 +66330,154 @@ impl Game {
     /// executor (see `CmdBlockCtx`), then write the vanilla
     /// LastOutput/SuccessCount feedback NBT back into the block
     /// entity and resync it, exactly like a player submitting the
-    /// edit GUI. `entity.command_text` empty is a silent no-op
-    /// (vanilla: an unconfigured command block does nothing,
-    /// not an error). Called from `apply_block_effects_depth`'s
+    /// edit GUI. Called from `apply_block_effects_depth`'s
     /// `BlockEffect::Custom` arm on `COMMAND_BLOCK_TRIGGER`: the
     /// redstone engine's impulse rising-edge / repeating-while-
-    /// powered edge detection (see redstone.rs) drives WHEN this
-    /// runs. Chain-mode propagation to a neighbouring chain
-    /// command block is not implemented yet (tracked separately --
-    /// a single impulse/repeating block already executes fully).
+    /// powered edge detection (see redstone.rs) drives WHEN the
+    /// first (triggered) block in a chain runs.
+    ///
+    /// After that block executes, this walks the `chain_command_
+    /// block`s standing in front of it (vanilla: a chain block only
+    /// ever looks at the single neighbour its own `facing_direction`
+    /// arrow points at, read fresh off each link so a mid-walk GUI
+    /// edit takes effect immediately rather than next trigger),
+    /// running each link in turn for as long as it keeps passing
+    /// its own gate:
+    /// - `command_conditional`: a conditional link only runs if the
+    ///   PREVIOUS link in the chain last succeeded (ignored by the
+    ///   first, triggered block -- it has no upstream chain link to
+    ///   gate on, matching vanilla and the field's own doc comment).
+    /// - `command_needs_redstone`: only runs while currently
+    ///   powered; "Always Active" (`!command_needs_redstone`)
+    ///   ignores power entirely.
+    /// A link that fails either gate does not execute, and the walk
+    /// stops there -- a gated-out link cannot forward the signal,
+    /// so neither can anything behind it. A position revisited
+    /// within one trigger (the chain folded back on itself) also
+    /// stops the walk rather than looping forever; an empty
+    /// `command_text` on any link is a silent no-op for its own
+    /// output (vanilla: unconfigured does nothing, not an error)
+    /// but still counts as a failed link for a conditional neighbour
+    /// behind it.
     fn run_command_block(&mut self, pos: BlockPos, dimension: i32) {
-        let cpos = containers::BlockPos::new(dimension, pos.0, pos.1, pos.2);
-        let (command, display_name) = {
-            let Some(entity) = self.containers.get(&cpos) else { return; };
-            if entity.kind != ContainerKind::CommandBlock {
-                return;
+        let mut visited: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut current = pos;
+        let mut predecessor_success = true;
+        loop {
+            if !visited.insert((current.0, current.1, current.2)) {
+                break;
             }
-            let command = entity.command_text.trim().to_string();
-            if command.is_empty() {
-                return;
+            let cpos = containers::BlockPos::new(
+                dimension, current.0, current.1, current.2);
+            let (command, display_name, is_chain) = {
+                let Some(entity) = self.containers.get(&cpos) else { break; };
+                if entity.kind != ContainerKind::CommandBlock {
+                    break;
+                }
+                let is_chain = entity.command_block_mode == COMMAND_BLOCK_CHAIN;
+                // The originally triggered block (impulse/repeating)
+                // has no upstream chain link, so it always proceeds --
+                // its own trigger already implied "go". Only chain
+                // links gate on the previous link's result and on
+                // current power.
+                if is_chain {
+                    if entity.command_conditional && !predecessor_success {
+                        break;
+                    }
+                    if entity.command_needs_redstone
+                        && self.redstone.input_power(
+                            dimension, (current.0, current.1, current.2)) == 0
+                    {
+                        break;
+                    }
+                }
+                let command = entity.command_text.trim().to_string();
+                let display_name = entity.custom_name.clone()
+                    .unwrap_or_else(|| "@".to_string());
+                (command, display_name, is_chain)
+            };
+            let _ = is_chain;
+            let success = if command.is_empty() {
+                false
+            } else {
+                // Unused by CmdBlockCtx::snapshot (sender_id/op are
+                // overridden there), but CmdCtx's field is a
+                // SocketAddr; any value works since nothing keys
+                // off it for a block.
+                let dummy_addr: SocketAddr = ([0, 0, 0, 0], 0).into();
+                let mut ctx = CmdBlockCtx {
+                    inner: CmdCtx { game: self, sender: dummy_addr },
+                    pos: current,
+                    dimension,
+                    display_name,
+                };
+                let result = commands::execute_command(&mut ctx, &command);
+                for effect in &result.effects {
+                    // DropItem/Particle fall back to the ISSUING
+                    // PLAYER's dimension when none is implied by the
+                    // effect itself (see `apply_command_effect`); a
+                    // command block has no player to fall back to,
+                    // so that lookup would default to overworld and
+                    // misplace the effect for a Nether/End block.
+                    // Handle these two with the block's own known-
+                    // correct dimension; everything else is
+                    // dimension-agnostic (keyed by a real target id)
+                    // or has no player fallback, so it is unaffected
+                    // and can go through the normal path unchanged.
+                    match effect {
+                        Effect::DropItem { stack, position } => {
+                            self.spawn_item_entity(
+                                stack.clone(),
+                                [position.0 as f64, position.1 as f64,
+                                 position.2 as f64],
+                                [0.0, 0.0, 0.0],
+                                10,
+                                dimension,
+                            );
+                        }
+                        Effect::Particle { name, position, .. } => {
+                            self.broadcast(
+                                spawn_particle_effect_packet(name, *position),
+                                None,
+                                Some(dimension),
+                            );
+                        }
+                        _ => {
+                            self.apply_command_effect(dummy_addr, effect.clone());
+                        }
+                    }
+                }
+                let last_output = result.messages.iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(entity) = self.containers.get_mut(&cpos) {
+                    if entity.kind == ContainerKind::CommandBlock {
+                        entity.command_last_output = last_output;
+                        entity.command_success_count =
+                            if result.success { 1 } else { 0 };
+                        entity.dirty = true;
+                    }
+                }
+                self.send_block_actor_data(dimension, current);
+                result.success
+            };
+            let facing = self.state_int_at(current, dimension, "facing_direction");
+            let (dx, dy, dz) = dir_from_facing_int(facing);
+            let next: BlockPos =
+                (current.0 + dx, current.1 + dy, current.2 + dz);
+            let next_cpos = containers::BlockPos::new(
+                dimension, next.0, next.1, next.2);
+            let next_is_chain = self.containers.get(&next_cpos)
+                .map(|e| e.kind == ContainerKind::CommandBlock
+                    && e.command_block_mode == COMMAND_BLOCK_CHAIN)
+                .unwrap_or(false);
+            if !next_is_chain {
+                break;
             }
-            let display_name = entity.custom_name.clone()
-                .unwrap_or_else(|| "@".to_string());
-            (command, display_name)
-        };
-        // Unused by CmdBlockCtx::snapshot (sender_id/op are
-        // overridden there), but CmdCtx's field is a SocketAddr;
-        // any value works since nothing keys off it for a block.
-        let dummy_addr: SocketAddr = ([0, 0, 0, 0], 0).into();
-        let mut ctx = CmdBlockCtx {
-            inner: CmdCtx { game: self, sender: dummy_addr },
-            pos,
-            dimension,
-            display_name,
-        };
-        let result = commands::execute_command(&mut ctx, &command);
-        for effect in &result.effects {
-            // DropItem/Particle fall back to the ISSUING PLAYER's
-            // dimension when none is implied by the effect itself
-            // (see `apply_command_effect`); a command block has no
-            // player to fall back to, so that lookup would default
-            // to overworld and misplace the effect for a Nether/
-            // End block. Handle these two with the block's own
-            // known-correct dimension; everything else is
-            // dimension-agnostic (keyed by a real target id) or
-            // has no player fallback, so it is unaffected and can
-            // go through the normal path unchanged.
-            match effect {
-                Effect::DropItem { stack, position } => {
-                    self.spawn_item_entity(
-                        stack.clone(),
-                        [position.0 as f64, position.1 as f64, position.2 as f64],
-                        [0.0, 0.0, 0.0],
-                        10,
-                        dimension,
-                    );
-                }
-                Effect::Particle { name, position, .. } => {
-                    self.broadcast(
-                        spawn_particle_effect_packet(name, *position),
-                        None,
-                        Some(dimension),
-                    );
-                }
-                _ => {
-                    self.apply_command_effect(dummy_addr, effect.clone());
-                }
-            }
+            predecessor_success = success;
+            current = next;
         }
-        let last_output = result.messages.iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Some(entity) = self.containers.get_mut(&cpos) {
-            if entity.kind == ContainerKind::CommandBlock {
-                entity.command_last_output = last_output;
-                entity.command_success_count = if result.success { 1 } else { 0 };
-                entity.dirty = true;
-            }
-        }
-        self.send_block_actor_data(dimension, pos);
     }
 }
 
