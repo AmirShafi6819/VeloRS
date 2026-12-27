@@ -51911,6 +51911,13 @@ impl Game {
                                     None, Some(dim));
                             }
                         }
+                    } else if payload == crate::redstone::COMMAND_BLOCK_TRIGGER {
+                        // Impulse rising edge / repeating-while-
+                        // powered (see redstone.rs's "command_block"
+                        // / "repeating_command_block" arms); chain
+                        // propagation is driven by run_command_block
+                        // itself, not by this redstone payload.
+                        self.run_command_block(pos, dim);
                     }
                 }
             }
@@ -66325,12 +66332,13 @@ impl Game {
     /// entity and resync it, exactly like a player submitting the
     /// edit GUI. `entity.command_text` empty is a silent no-op
     /// (vanilla: an unconfigured command block does nothing,
-    /// not an error). Caller decides WHEN to call this (redstone
-    /// edge for impulse, every powered tick for repeating, chain
-    /// propagation) -- not implemented yet, so nothing currently
-    /// calls this; it is wired to the GUI write path and compiles
-    /// standalone, verified by `cargo check`.
-    #[allow(dead_code)]
+    /// not an error). Called from `apply_block_effects_depth`'s
+    /// `BlockEffect::Custom` arm on `COMMAND_BLOCK_TRIGGER`: the
+    /// redstone engine's impulse rising-edge / repeating-while-
+    /// powered edge detection (see redstone.rs) drives WHEN this
+    /// runs. Chain-mode propagation to a neighbouring chain
+    /// command block is not implemented yet (tracked separately --
+    /// a single impulse/repeating block already executes fully).
     fn run_command_block(&mut self, pos: BlockPos, dimension: i32) {
         let cpos = containers::BlockPos::new(dimension, pos.0, pos.1, pos.2);
         let (command, display_name) = {
