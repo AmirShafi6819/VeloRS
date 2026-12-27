@@ -5,7 +5,7 @@ under the server data directory and restart. Leave `resource-packs-enabled=true`
 in `server.properties`. To stop offering the pack, remove that file or set
 the option to false and restart. Reloading alone does not replace the pack.
 
-- Native Bedrock 1.21.50 (protocol 766) clients may accept, use their cached
+- latest Minecraft Bedrock 1.26.60 and multi-version clients 1.21.0–1.26.60 clients may accept, use their cached
   copy or decline. Other protocols keep the empty pack handshake.
 - The file must be a regular ZIP archive with a root `manifest.json`, a
   canonical header UUID, a three-number version and only `resources` modules.

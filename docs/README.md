@@ -1,39 +1,18 @@
 # velors documentation — Minecraft Bedrock server in Rust
 
-🌐 Website: [velors.ir](https://velors.ir) — future home of docs and
-downloads; not live yet (the site goes live when velors is complete).
+Website: [velors-mc.github.io/VeloRS](https://velors-mc.github.io/VeloRS/) · [Plugin API docs](https://velors-mc.github.io/VeloRS/docs/) · [Plugin Store](https://velors-mc.github.io/VeloRS/plugins/) · [Tools](https://velors-mc.github.io/VeloRS/tools/)
 
-Documentation for velors, the multithreaded Minecraft Bedrock Edition server software written in Rust (Android, Windows, Linux). Start with the [README](../README.md) and the [latest release](https://github.com/EXBYPIXEL/VeloRS/releases/latest).
+Documentation for velors, the fast multithreaded Minecraft Bedrock Edition server software written in Rust for Android, Windows and Linux. The latest supported client is Minecraft Bedrock 1.26.60, and multi-version clients from 1.21.0 to 1.26.60 join on UDP 19132. Start with the [README](../README.md) and the [latest release](https://github.com/velors-mc/VeloRS/releases/latest).
 
-- [../PROVENANCE.md](../PROVENANCE.md) — per-file provenance audit:
-  vendored crates vs adaptation shims vs adapted/rewritten vs velors
-  core, and the wiring tiers (core/world/gameplay/items/command/
-  client-lib/mod_api are root dependencies since the 2026-12-15
-  wiring wave; most gameplay calls in entities/villager remain
-  cfg-gated off in default builds)
-- [../NOTICE.md](../NOTICE.md) — licence/attribution record
-- [QA_JOIN.md](QA_JOIN.md) — join/spawn QA status, heavy-packet
-  measurements
-- [BROKEN_PACKET.md](BROKEN_PACKET.md) — broken-packet / black-screen
-  capture diff
-- [QA_BH_VS_VELORS.md](QA_BH_VS_VELORS.md) — graphical QA comparison
-  vs velors 0.7.2 (not the Bedrock renderer; phone = ground truth)
-- [GENERATION.md](GENERATION.md) — world generation status and
-  reference provenance
-- [MOB_AI.md](MOB_AI.md) — mob AI status
-- [VANILLA_GAPS.md](VANILLA_GAPS.md) — known vanilla-parity gaps
-- [CONSOLE_SPEC.md](CONSOLE_SPEC.md) — console design spec
-  (implemented: `$ ` prompt, dim `HH:MM:SS`, coloured levels, help paging)
+- [PLUGINS.md](PLUGINS.md) — complete Plugin API reference: all 223 events, raw packets, full item NBT, UI, custom mob AI, multiworld/import host calls and SDKs for Rust, Python, Go and PHP
+- Tutorials: [Python](tutorials/plugin-python.md) · [Go](tutorials/plugin-go.md) · [PHP](tutorials/plugin-php.md) · [Rust](tutorials/plugin-rust.md)
 - [CONFIGURATION.md](CONFIGURATION.md) — every `server.properties` key
-- [PLUGINS.md](PLUGINS.md) — Plugin API reference (Rust/Python/Go/PHP)
-- Tutorials: [Python](tutorials/plugin-python.md) ·
-  [Go](tutorials/plugin-go.md) · [PHP](tutorials/plugin-php.md) ·
-  [Rust](tutorials/plugin-rust.md)
-- [../ARCHITECTURE.md](../ARCHITECTURE.md) — threading model & modules
-- [ARCHITECTURE_COMPARISON.md](ARCHITECTURE_COMPARISON.md) — velors vs
-  Paper/Folia, Pumpkin, PocketMine-MP, BDS, PowerNukkitX,
-  LeviLamina/Endstone (honest comparison)
-- [PLUGIN_API_DESIGN.md](PLUGIN_API_DESIGN.md) — plugin API research/design
-- [../RELEASE_NOTES.md](../RELEASE_NOTES.md) — release notes & known limits
+- [LANGUAGES.md](LANGUAGES.md) — Persian, Arabic and English text handling
+- [MOB_AI.md](MOB_AI.md) — selectable mob-AI engines and plugin AI profiles
+- [ARCHITECTURE.md](../ARCHITECTURE.md) — module layout and threading model
+- [MULTIVERSION_MATRIX.md](../MULTIVERSION_MATRIX.md) — latest-version and multi-version client support
+- [RELEASE_NOTES.md](../RELEASE_NOTES.md) — release history and feature notes
+- [CHANGELOG.md](../CHANGELOG.md) — version history
+- [NOTICE.md](../NOTICE.md) — licence and attribution record
 
-Examples live in `examples/plugins/hello-{python,go,php,rust}/`.
+Examples live in `examples/plugins/`, including single-file WASM and the official MultiWorld plugin.

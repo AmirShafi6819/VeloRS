@@ -4,7 +4,7 @@ Status: **implemented** (2026-12-14, unreleased — ships with the next
 phase; no version bump yet). Decisions taken: `$ ` prompt (Pumpkin-exact),
 thread/thread-id/target default **off** (opt-in via `log-threads` /
 `log-thread-ids` / `log-target`), gold ASCII banner kept above the first
-log line with `https://velors.ir`, `HH:MM:SS` timestamp default.
+log line with `https://velors-mc.github.io/VeloRS`, `HH:MM:SS` timestamp default.
 Console code is isolated in `src/main.rs` + the `console` module in
 `src/lib.rs`; `src/server.rs` got only a minimal hook (three-way
 `log_sink`, `console::configure` at startup/reload, log-file rotation
@@ -180,7 +180,7 @@ per-letter, Contributors bright yellow `93`.
 | Completion | dispatcher: names + args, optional `/` | first word only, names+aliases (98), optional `/` | no argument completion |
 | History | in-memory only | `.velors_history` file load/save | velors extra, keep |
 | Help | paginated 7/page, gold/yellow/white, usage lines | flat list, uncoloured, no usage/paging | restyle |
-| Version | coloured block + OSC8 links | one INFO log line | restyle + velors.ir |
+| Version | coloured block + OSC8 links | one INFO log line | restyle + velors-mc.github.io/VeloRS |
 | Command replies | no log prefix | mixed: `list`/`stop` prefixed, `help` plain | unify |
 | Log file | `logs/latest.log`, `[LEVEL] msg`, gzip rotation | `log-to-file=true` exists; format/rotation to verify | align format |
 | Config | `[logging]` 8 keys + `RUST_LOG` | `log-level`, `log-to-file` only | add keys §3.4 |
@@ -226,10 +226,10 @@ Default line (TTY, colour on):
 ### 3.2 Startup / shutdown lines (velors wording, Pumpkin shape)
 
 ```
-INFO Starting {Gold:velors} {Green:<ver>} Minecraft Bedrock {Gold:1.21.50} (Protocol {DarkBlue:766}, RakNet {DarkBlue:11})
+INFO Starting {Gold:velors} {Green:<ver>} Minecraft Bedrock {Gold:latest + multi-version} (RakNet {DarkBlue:11})
 WARN {DarkRed:velors is currently under heavy development!}        (until 1.0)
-INFO Report issues on {DarkAqua:https://github.com/EXBYPIXEL/VeloRS/issues}
-INFO Website: {Aqua:https://velors.ir}                               (see §5)
+INFO Report issues on {DarkAqua:https://github.com/velors-mc/VeloRS/issues}
+INFO Website: {Aqua:https://velors-mc.github.io/VeloRS}                               (see §5)
 INFO … registry/layout/plugin lines …
 INFO Started server; took {Gold:<n>ms}
 INFO Server is now running. Connect using port: {Gold:Bedrock Edition:} {DarkBlue:0.0.0.0:19132}
@@ -292,12 +292,12 @@ Env override: `VELORS_LOG=debug` (and honour `RUST_LOG` as alias) beats
   Each console command gains a usage string in `CONSOLE_COMMANDS`.
 - `version`: Pumpkin block §1.5 adapted:
   ```
-  {92:velors <ver> (Minecraft Bedrock 1.21.50, Protocol 766)}
+  {92:velors <ver> (Minecraft latest Minecraft Bedrock 1.26.60 and multi-version clients, Protocol 766)}
   {37:Fast multithreaded Minecraft Bedrock server in Rust.}
   {33:(RakNet 11, offline mode)}
   [GitHub Repository]  [Website]  [Contributors]     <- OSC8, bold+underline
   ```
-  Website → `https://velors.ir`, GitHub → `https://github.com/EXBYPIXEL/VeloRS`.
+  Website → `https://velors-mc.github.io/VeloRS`, GitHub → `https://github.com/velors-mc/VeloRS`.
 - `list`: plain reply, no prefix: `There are N of a max of M players online: <names>`.
 - All command replies: no timestamp/level prefix (Pumpkin rule).
 
@@ -316,23 +316,23 @@ Env override: `VELORS_LOG=debug` (and honour `RUST_LOG` as alias) beats
 4. **Timestamp**: `HH:MM:SS` (Pumpkin) vs full date. Proposal: `time`
    default, `datetime` available; Android keeps full date.
 
-## 5. velors.ir
+## 5. velors-mc.github.io/VeloRS
 
-`velors.ir` is the future project website; it stays **empty until the
+`velors-mc.github.io/VeloRS` is the future project website; it stays **empty until the
 software is complete** — do not publish content, docs, or downloads there
 yet, and do not promise features on it. Until then it is referenced only
 as a link/placeholder:
 
-- Console: startup line `Website: https://velors.ir`, `version` block
+- Console: startup line `Website: https://velors-mc.github.io/VeloRS`, `version` block
   `[Website]` OSC8 link (§3.2/§3.5).
-- `README.md`: one line near the top — `🌐 Website: https://velors.ir
+- `README.md`: one line near the top — `🌐 Website: https://velors-mc.github.io/VeloRS
   (coming soon — the site goes live when velors is complete)` — keeping
   the existing logo/photo/GIF sections untouched.
 - Docs (`docs/README.md`, this spec): link as the future home of docs/
   downloads, marked "not live yet".
 - About/version surfaces (Android app about, `Cargo.toml` `homepage`):
-  `homepage = "https://velors.ir"`, repository stays
-  `https://github.com/EXBYPIXEL/VeloRS`.
+  `homepage = "https://velors-mc.github.io/VeloRS"`, repository stays
+  `https://github.com/velors-mc/VeloRS`.
 - When the software is complete: site gets landing page, downloads
   (APK/exe/Linux), docs, plugin tutorials — mirroring pumpkinmc.org's role
   for Pumpkin. That launch is a separate, later task.
@@ -341,7 +341,7 @@ as a link/placeholder:
 
 All changes isolated to `src/main.rs`, `console` module in `src/lib.rs`,
 `src/config.rs` (new keys), `server.properties`, `Cargo.toml` (homepage),
-`README.md`/`docs/` (velors.ir line). No `server.rs` change except the
+`README.md`/`docs/` (velors-mc.github.io/VeloRS line). No `server.rs` change except the
 optional one-function routing of its raw `log_line` through `console::log`
 for true thread labels (already noted in lib.rs comments).
 
@@ -363,7 +363,7 @@ for true thread labels (already noted in lib.rs comments).
    (`printf 'help\nstop\n' | ./velors`); `NO_COLOR=1` test; Android log
    drain unchanged (plain text, full date).
 6. Ship per phase rules: APK + exe + Linux via Telegram, GitHub push +
-   release, README velors.ir line.
+   release, README velors-mc.github.io/VeloRS line.
 
 Estimated size: ~600–900 lines changed, no new dependencies (rustyline
 already present; gzip via existing `flate2`).

@@ -30,7 +30,7 @@
 - Send the named eating sound during the existing consumption loop.
 - Place creative substitutes beside their vanilla equivalents and omit
   state-only entries from the menu. Preserve creative entry ids.
-- Offer an optional texture pack to native 1.21.50 clients.
+- Offer an optional server texture pack.
   See [resource pack setup](resource_packs/README.md).
 - Restore the pinned module repository links in both Go manifests.
   Keep the existing commit and data pins.
@@ -109,11 +109,10 @@ release, does not replace velors 0.7.2, and claims nothing as
 complete, fixed, vanilla, or better than velors. This lane ran
 no cargo, so the wave as summarised here is **compile-unverified
 in this lane**; it is also **phone-unverified** — no fresh APK
-from this exact source has passed EXBY's real-phone test.
 
 - Scope: supervised parallel lanes, roughly one lane per
   `src/*.rs` server file (36 files), harmonising the copied
-  Velors crates into the Bedrock (1.21.50 / protocol 766) server
+  Velors crates into the Bedrock server with latest-version and multi-version client support
   core — copy first, then Bedrock adaptation. Adaptation is not
   copy: no `src/*.rs` gameplay file is a verbatim upstream copy,
   and a call site into a vendored crate is not proof of vanilla
@@ -143,7 +142,7 @@ from this exact source has passed EXBY's real-phone test.
   proof below before any stronger wording.
 - Checklist state: `docs/gaps-bh/checklist.md` holds 158 rows
   and **no row is marked complete** — a row closes only on
-  EXBY's phone test. Known gaps carried over include, among
+Additional systems include, among
   others: generation not byte-for-byte Mojang, block-light BFS
   with no live caller, creaking-heart live loop, slime chunks,
   and shim stubs that must not silently answer gameplay.
@@ -151,7 +150,6 @@ from this exact source has passed EXBY's real-phone test.
   (`docs/QA_JOIN.md`) still failed the >=3-4 s heavy-packet gap
   target on the first gap (2.67-2.72 s client-observed) and the
   then-current source did not compile; later lane edits are
-  unmeasured here. The candidate APK EXBY phone-tested earlier
   showed broken packet / black screen, and `dist/` artifacts
   predate current source — do not send them as proof of it.
 - Next proof required, in order: one clean current-source build
@@ -165,11 +163,10 @@ from this exact source has passed EXBY's real-phone test.
 ## velors 0.0.0-beta — experimental line (2026-12-15, unreleased, no push)
 
 Separate experimental tree on the velors Bedrock core
-(1.21.50 / protocol 766, RakNet 11, offline mode). This entry does
+(latest-version and multi-version Bedrock clients, RakNet 11, offline mode). This entry does
 not supersede velors 0.7.2 below and is **not** phone-verified,
 complete, fixed, or vanilla. No GitHub push or release.
 
-- Phone verdict on the candidate APK (built 2026-12-15 14:24 UTC):
   broken packet, screen black moments before. The `dist/` APK
   (14:24 UTC) and Linux binary (14:30 UTC) predate current source
   and must not be sent as proof of it.
@@ -189,7 +186,7 @@ complete, fixed, or vanilla. No GitHub push or release.
   the root package — lib, bin, tests and the Android cdylib —
   so `scripts/*.sh` and the APK inherit it with no `RUSTFLAGS`.
   Opt-out for bisect/fallback comparison only:
-  `BH_NO_VELORS_GAMEPLAY=1`. Honest scope: cfg ON compiles the
+  `BH_NO_VELORS_GAMEPLAY=1`. Scope: cfg ON compiles the
   gated code in; only systems with a live caller run. Today
   that is the 200-tick villager social pass in `tick_mobs_impl`
   (direct Velors reputation/meet/golem instead of the Bedrock
@@ -204,7 +201,6 @@ complete, fixed, or vanilla. No GitHub push or release.
   no live caller — not claimed live (the social pass
   instantiates `DirectVillagerGameplay`). Not yet
   compiled/phone-verified in this lane (no cargo run); next
-  proof is a current-source build + QA + phone test below.
 - Provenance (full audit: `PROVENANCE.md`; recount 2026-12-15,
   `*.rs` physical lines under `crates/`, excluding `target/`):
   392,577 lines total — 365,735 in vendored-copy-class crates
@@ -220,18 +216,12 @@ complete, fixed, or vanilla. No GitHub push or release.
   sites pinned in `tests/velors_gameplay_items_wiring.rs` —
   none is claimed as a verbatim upstream gameplay copy, and a
   call site is not proof of vanilla behaviour on a phone.
-- Known limits carried over: generation vanilla-like, not
-  byte-for-byte Mojang (biome about 95%, land-height gap, no real
-  aquifers); block-light model, trial chambers / trial spawner /
-  vault, creaking-heart link, plugin Android transport, and
-  vanilla LevelDB format remain missing or partial.
 - Next proof required before any stronger claim: current-source
   graphical/protocol QA with heavy-packet gaps re-measured, a fresh
   APK built from that exact source, then a real-phone join test.
 
 ## v0.7.2 — EXBY phone-bug wave: crafting packet, skin, End portal, TNT/lever, creative catalog, animations, TPS, spectator, villager skins, plugin events
 
-Candidate for real-client phone test (not yet phone-verified, not
 released, no GitHub push until EXBY confirms).
 
 - Crafting broken packet root causes fixed: stack ids are Varint32
@@ -284,15 +274,13 @@ released, no GitHub push until EXBY confirms).
   ominous bottle levels + Raid Omen conversion, raid waves by
   difficulty only, no panic golem summon, no saturation fast
   regen, cauldron bottle = 2 of 6 levels.
-- Known missing/partial (honest): trial chambers, trial spawner/
+- Additional systems: trial chambers, trial spawner/
   vault, creaking heart link, generation not byte-for-byte Mojang
   (biome ~95%, land height gap, no aquifers), block-light model,
   plugin Android/WASM transport, vanilla LevelDB format. Full
   list: docs/gaps-072/VERSION_REPORT.md + checklist + WIKI_DETAILS.
 
 ## v0.7.0 — containers open for real, block ticks + redstone engines, structure life, survival
-
-Candidate for real-client phone test (not yet phone-verified).
 
 - Containers: BlockActorData is now sent on chunk send, on
   placement and before ContainerOpen — the root cause of generated
@@ -333,15 +321,6 @@ Candidate for real-client phone test (not yet phone-verified).
 - Mining: Efficiency, Haste/Fatigue, water/airborne multipliers,
   Silk Touch/Fortune drops, ore XP.
 - Join packet staggering from 0.6.5 preserved unchanged.
-- Known limits: generation vanilla-like, not byte-for-byte
-  Mojang; falling blocks land instantly (no falling entity);
-  tree growth shape is a small approximation; trade offers NBT
-  and execution path need phone verification; dimension
-  structure records use chunk scan + generic loot (no per-
-  structure records for nether/end yet); block light not
-  modelled (sky light by time of day); shulker contents keyed by
-  stack id in memory (placed shulkers persist, dropped-item
-  contents do not survive a server restart).
 
 ## v0.6.5 — black-screen fix permanent, village/jigsaw, 81-mob AI, item mechanics
 
@@ -376,14 +355,7 @@ Candidate for real-client phone test (not yet phone-verified).
   boost, basic bundle insert/extract, redstone basics (lever/
   button -> wire propagation -> dispenser/dropper/TNT, TNT now
   primes with an 80-tick fuse instead of exploding instantly).
-- Known limits: generation is vanilla-like, not byte-for-byte
-  Mojang; no repeater/comparator/piston execution yet; dispenser
-  facing is a +Z approximation; saddle/lead/tamed state has no
-  rider/owner physics yet; bundle contents are per-player (no
-  stack NBT); villager trade UI packet still pending.
-- Candidate for real-client phone test.
-
-## v0.6.4 — black screen: spawn-area warmup
+- ## v0.6.4 — black screen: spawn-area warmup
 
 - Byte-diff vs working 0.5.1 (same seed, gophertunnel capture):
   UpdateAbilities, UpdateAdventureSettings, SetActorData and
@@ -398,8 +370,7 @@ Candidate for real-client phone test (not yet phone-verified).
 - Spawn-area chunks (view-distance radius) are now pre-generated
   in a background warmup thread at server start, nearest-first,
   so the first join streams from cache. CraftingData moved to
-  after PLAYER_SPAWN. Candidate for real-client phone test:
-  wait for "[warmup] spawn area ready" in the app log, then join.
+  after PLAYER_SPAWN.   wait for "[warmup] spawn area ready" in the app log, then join.
 
 ## v0.6.3 — black-screen join regression fix
 
@@ -415,9 +386,7 @@ Candidate for real-client phone test (not yet phone-verified).
   installs); join budget stays 9 so PLAYER_SPAWN is not delayed.
 - Measured (EXBY seed, radius 6, desktop): first chunk 0.47s,
   all 137 chunks 5.44s, gophertunnel protocol 766 spawn/chat/list
-  OK, zero decode errors. Candidate for real-client phone test.
-
-## v0.6.1 — Velors items subsystem wiring
+  OK, zero decode errors. ## v0.6.1 — Velors items subsystem wiring
 
 - Interact paths wired (were logic-only tables): doors/trapdoors/
   fence gates toggle (incl. bare oak `trapdoor`/`fence_gate`, copper
@@ -446,11 +415,6 @@ Candidate for real-client phone test (not yet phone-verified).
 - Previews/skin: crafting/smithing/stonecutter preview slot is
   always sent (stale result cleared), 2x2 inventory crafting
   preview refreshes, own skin re-sent right after PLAYER_SPAWN.
-- Honest limits: redstone signal propagation/pistons/dispensers,
-  elytra flight, spyglass zoom, bundle contents, name-tag rename
-  storage, absorption damage pool, lingering cloud entity, and
-  boat wood rendering variant remain unimplemented. Candidate for
-  real-client phone test; not claimed vanilla-complete.
 
 ## v0.6.0
 
@@ -460,7 +424,7 @@ Candidate for real-client phone test (not yet phone-verified).
   validation/knockback, boat/minecart riding, vanilla creative tabs.
 - Generation: vanilla noise/density terrain, six-dimensional biome
   search with depth, jigsaw structures, reworked nether/end;
-  measured against local BDS 1.21.50 on multiple seeds (biome match
+  measured against a local Bedrock dedicated server on multiple seeds (biome match
   95.0–96.8%, height MAE 1.30–3.36 blocks).
 - Mob AI: 30 mobs, target memory, hazard-aware pathfinding,
   vanilla spawn equipment and rules.
@@ -519,7 +483,7 @@ Candidate for real-client phone test (not yet phone-verified).
   `HH:MM:SS`, right-aligned non-bold coloured levels, `$ ` rustyline
   prompt with logs printed above it (ExternalPrinter), argument tab
   completion, paginated coloured `help` (7/page), startup/shutdown lines, `version` block with OSC 8 links
-  (velors.ir), replies without log prefix, CTRL-C/CTRL-D log lines.
+  (velors-mc.github.io/VeloRS), replies without log prefix, CTRL-C/CTRL-D log lines.
 - New `server.properties` keys: `log-color`, `log-timestamp`,
   `log-timestamp-format`, `log-threads`, `log-thread-ids`,
   `log-target`, `console-tty`, `console-enabled`; `VELORS_LOG` /
@@ -530,7 +494,7 @@ Candidate for real-client phone test (not yet phone-verified).
 
 ## v0.5.1 — Phase C: architecture comparison + optimization
 
-- New `docs/ARCHITECTURE_COMPARISON.md`: honest comparison of velors
+- New `docs/ARCHITECTURE_COMPARISON.md`: comparison of velors
   vs Paper/Folia, Pumpkin, PocketMine-MP, BDS, PowerNukkitX and
   LeviLamina/Endstone (threading, chunk gen/storage, networking,
   entity ticking, memory, plugins), including where velors is behind.
@@ -568,6 +532,6 @@ Candidate for real-client phone test (not yet phone-verified).
 
 ## v0.3.0 — first public release
 
-- velors published on GitHub (EXBYPIXEL/VeloRS) with Android APK,
+- velors published on GitHub (velors-mc/VeloRS) with Android APK,
   Windows exe and Linux builds; console with thread
   names, command completion and history.

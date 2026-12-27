@@ -5,8 +5,8 @@ abstract: "Fast, multithreaded, open-source Minecraft: Bedrock Edition server so
 type: software
 authors:
   - name: "EXBYPIXEL"
-repository-code: "https://github.com/EXBYPIXEL/VeloRS"
-url: "https://velors.ir"
+repository-code: "https://github.com/velors-mc/VeloRS"
+url: "https://velors-mc.github.io/VeloRS/"
 license: LGPL-3.0-or-later
 keywords:
   - minecraft

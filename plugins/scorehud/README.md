@@ -1,6 +1,6 @@
 # ScoreHud
 
-A ScoreHud-style sidebar scoreboard plugin for [VeloRS](https://github.com/EXBYPIXEL/VeloRS), rewritten in PHP. Inspired by [Ifera/ScoreHud](https://github.com/Ifera/ScoreHud) (PocketMine-MP), adapted to the VeloRS subprocess plugin API.
+A ScoreHud-style sidebar scoreboard plugin for [VeloRS](https://github.com/velors-mc/VeloRS), rewritten in PHP. Inspired by [Ifera/ScoreHud](https://github.com/Ifera/ScoreHud) (PocketMine-MP), adapted to the VeloRS subprocess plugin API.
 
 **Author:** RohaM
 

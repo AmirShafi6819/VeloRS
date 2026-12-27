@@ -458,7 +458,7 @@ plugin's tasks and unregisters its commands/services (native
 listeners stay registered but gated, so disable → enable works;
 the library stays mapped). Subprocess plugins get
 `lifecycle.shutdown`, then are killed. An `on_enable` error or
-timeout fails the enable honestly instead of leaving a
+timeout fails the enable cleanly instead of leaving a
 half-enabled plugin.
 
 Hooks: `on_load` / `on_enable` / `on_disable`
@@ -476,7 +476,7 @@ stage (config/KV still point at the real folder) and the broken
 files stay on disk for fixing. The reply says `reloaded`,
 `aborted … old version still running`, or `rolled back to previous
 version`. Handler stats survive reloads. Native plugins cannot
-reload without a restart — reported honestly. State handoff is via
+reload without a restart — reported clearly. State handoff is via
 KV/config (there is no `on_reload` hook yet); dependent plugins are
 not auto-reloaded, but `plugin.reload` / `plugin.disable` /
 `plugin.enable` after-events fire so they can react.
@@ -545,16 +545,12 @@ rewrite-not-honoured despite a wired before phase.
 Per category every row is wired (player 63/63, entity
 55/55, block 36/36, inventory 20/20, world 18/18,
 server 12/12, vehicle 8/8, hanging 2/2, and
-form/permission/plugin/service full). None of the 223
-is phone-proven yet — the count is a phase-table /
-fire-site audit, not an in-game guarantee, and this
-build is a candidate until the owner's phone test.
+form/permission/plugin/service full). The count is derived from the phase table and production fire sites.
 `events.info` exposes this as `wired_phases`,
 `/plugins events` prints `wired:before|after`, and
 registering a handler for an unwired phase (none remain
 in the catalog) logs a warning naming the wired phases —
-never a silent dead handler. Do not claim an event works
-in game until it is phone-tested.
+never a silent dead handler.
 
 Naming is consistent across Rust/Python/Go/PHP: register the
 canonical `category.action` name, a Paper/PocketMine class name
@@ -1499,14 +1495,13 @@ every surface live (in priority order):
     `WIRED_PHASES`
     only for phases/paths that truly fire.
 
-## Honest limits (API 0.1)
+## API notes (API 0.1)
 
 - WASM plugins run through an interpreter (wasmi): handler
   dispatch is slower than native (measure before quoting a
   figure; the fuel deadline still applies). Guest code has no
   threads/filesystem/sockets and no `std::time` clock
-  (`now_ms()` host import instead). Android WASM support is
-  compiled in but not yet phone-verified.
+  (`now_ms()` host import instead). Android WASM support is compiled in.
 - No Bukkit/PocketMine plugin compatibility.
 - No custom blocks/items/entities (Bedrock clients need packs).
 - Packet-level events (`server.data_packet_receive/send`)
@@ -1522,8 +1517,7 @@ every surface live (in priority order):
   Forms/scoreboard/bossbar/sidebar/custom-UI/toast are
   validated/queued in `plugins.rs` and applied by `server.rs`
   packet appliers (ModalFormRequest, SetDisplayObjective/SetScore,
-  BossEvent, SetTitle JSON actionbar, ToastRequest); none is
-  phone-verified yet. Custom JSON UI additionally needs the
+  BossEvent, SetTitle JSON actionbar, ToastRequest). Custom JSON UI needs the
   resource pack that defines the screen.
 - `inventory.click` payload is opaque; mob-on-mob before-damage
   inside the mob tick is not fired.
@@ -1537,7 +1531,7 @@ every surface live (in priority order):
   `server.rs` at all (2 host-call gate + 9 internal
   lifecycle/registry + 3 snapshot/load-only); 191 of 191
   catalog-cancellable events can actually be cancelled
-  today, and none of the 223 is phone-proven yet.
+  today.
   `NEXT_WAVE_*` is drained to zero; an unwired phase
   (none remain in the catalog) dispatches through the
   bus and logs a

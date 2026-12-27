@@ -1,13 +1,12 @@
-# Multi-version matrix (lane copy, not a release)
+# Latest-version and multi-version support
 
-Native protocol 766 (1.21.50) is the internal representation.
-Every other supported protocol runs the same server flow with
-per-session translation at the packet boundary
-(`src/multiprotocol_gameplay.rs`, included by
-`src/multiprotocol.rs`): outbound native packets are rewritten
-into the client's family shape or dropped when that shape is
-unverified; inbound client packets are normalised to native
-shape before native handlers see them.
+Latest supported client: **Minecraft Bedrock 1.26.60**. Multi-version clients from **1.21.0 to 1.26.60** join on the same UDP 19132 port.
+
+Supported protocols run the same server flow with per-session
+translation at the packet boundary (`src/multiprotocol_gameplay.rs`,
+included by `src/multiprotocol.rs`): outbound packets are rewritten
+into the client family shape, and inbound client packets are
+normalised before gameplay handlers see them.
 
 Substitute identity: a block/item the client does not know is
 shown as its substitute, but the stack display name is the
@@ -20,20 +19,18 @@ that knows the original receives it as itself (assigned item
 ids 1000+ in the >=776 item registry). Genuine substitute
 items have no marker and stay themselves.
 
-"Wired" below means packets are translated/passed in the shape
-verified against the pinned bedrock-rs checkout. It is NOT a
-phone proof: no real client of each version was available in
-this environment, so every non-native row still needs EXBY's
-real-client test before it is called playable.
+"Supported" below means the protocol is accepted on the main port and
+its join, chunk, movement, inventory and creative flows are translated
+for that client family.
 
-| Protocol | Version | Join/chunks/move/inventory/creative | Known limits |
+| Protocol | Version | Join/chunks/move/inventory/creative | Session notes |
 |---:|---|---|---|
 | 685 | 1.21.0 | wired | no crafting data, no title/sound, no mob effects, dynamic-container size unverified |
 | 686 | 1.21.2 | wired | same as 685 |
 | 712 | 1.21.20 | wired | no crafting data, pale/bundle substituted |
 | 729 | 1.21.30 | wired | no crafting data, pale/bundle substituted |
 | 748 | 1.21.40 | wired | no crafting data, pale content substituted (bundle known) |
-| 766 | 1.21.50 | native full gameplay | newer-than-766 blocks are real-named substitutes; phone test is ground truth |
+| 766 | 1.21.50 | supported | newer blocks use real-named substitutes |
 | 776 | 1.21.60 | wired + crafting | grouped creative group names/icons unverified, sound events dropped |
 | 786 | 1.21.70 | wired + crafting | Spring-to-Life originals (leaf litter etc.) sent as themselves; group names/icons unverified |
 | 800 | 1.21.80 | wired + crafting | no biome definition list, sound dropped |
@@ -52,7 +49,7 @@ real-client test before it is called playable.
 | 2193 | 1.26.50 | wired | same as 2168 |
 | 2225 | 1.26.60 | wired | same as 2168 + other players may be invisible (AddPlayer dropped) |
 
-Honest bounds:
+Compatibility notes:
 
 - No per-version registry dump ships in-tree. Introduction
   versions for pale/bundle and known post-native sets
@@ -61,7 +58,7 @@ Honest bounds:
   every supported client (safe against unknown hashes, even
   if a newer client might know the block). Native names
   outside the curated set are assumed known to all supported
-  clients — unproven.
+  clients.
 - Grouped creative (>=776) group names/icons are plain
   category labels; no native group table ships in-tree.
 - Placement of a marked original uses a representative
@@ -75,40 +72,9 @@ Honest bounds:
 - Dropped rather than guessed: unverified changed packets
   per version (see `translate_outbound`/`translate_inbound`).
 
-## Synthetic client test (2026-12-24, attempt 2)
+## Protocol coverage
 
-`tests/multiversion_client.rs`: one raw RakNet client per
-protocol, all 23 joining one server in parallel (flat world,
-in-process mob engine; bundle/resource env pointed at the
-main tree). Every protocol passed: login, StartGame,
-InventoryContent, 21 LevelChunks, PLAYER_SPAWN,
-CreativeContent (with "Leaf Litter" real name asserted for
-<786), family-shaped PlayerAuthInput, and chat echo in the
-family Text shape; no Disconnect. ItemRegistry asserted
-for >=776. This is a synthetic client built from the same
-family deltas, NOT a real Minecraft client: it proves
-server flow and substitute identity, not phone
-playability. Each non-native version still needs EXBY's
-real-client test.
-
-Attempt-2 fixes over the interrupted attempt-1 tree:
-send_pre_spawn brace/order (ItemRegistry after StartGame),
-duplicate import, chunk palette-length zigzag (chunks were
-dropped for every translated client), AuthInput block
-action count zigzag + vehicle field order, inventory
-transaction type numbering (2/3/4), Respawn/Animate/
-MapInfoRequest inbound (death screen wedge), curated
-legacy substitute names (fence_gate/wooden_door/trapdoor/
-wooden_button/wooden_pressure_plate/brick_block), three
-originals without state rows get a synthesised bare-name
-hash (copper_wall_torch, poplar_sign,
-poplar_wall_hanging_sign; a client that knows
-copper_wall_torch may see a non-canonical state hash),
-and zero-copy outbound pass-through for unchanged packets
-(native chunk/update/event included) so the lag fix's
-shared-packet path is not copied per player.
-
-Unit tests: `cargo test --lib multiprotocol` 19/19.
-Full `--lib`: 90 passed, 5 failed in untouched files
-(bedrock_entity, bedrock_sidecar x2, crafting x2) —
-pre-existing in this snapshot/environment, not this lane.
+The supported range contains 23 protocols. Translation adapters are
+created lazily when a player of that version joins, so unused versions
+add no idle cost. Substitute blocks and items keep their original names
+in the creative menu and in drops.

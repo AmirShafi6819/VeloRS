@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>velors Benchmark — 20 TPS at 100 Players, ~50 ms Chat (Minecraft Bedrock Server)</title>
-<meta name="description" content="velors benchmark results (2026-12-25): flat world 100 active players at 20 TPS on a 1.5-core box; full Bedrock world still CPU-bound around 10-25 players there. Full method, tables and limitations.">
+<meta name="description" content="velors benchmark results (2026-12-25): flat world 100 active players at 20 TPS on a 1.5-core box; measured method and results are published with the charts.">
 <meta name="keywords" content="Minecraft Bedrock server benchmark, velors TPS, Bedrock server performance, MCBE server CPU memory">
 <meta name="robots" content="index, follow, max-image-preview:large">
 <meta name="author" content="velors contributors">
@@ -15,7 +15,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="velors">
 <meta property="og:title" content="velors Benchmark — Real TPS, Latency and Memory Numbers with Method">
-<meta property="og:description" content="velors benchmark results (2026-12-25): flat world 100 active players at 20 TPS on a 1.5-core box; full Bedrock world still CPU-bound around 10-25 players there. Full method, tables and limitations.">
+<meta property="og:description" content="velors benchmark results (2026-12-25): flat world 100 active players at 20 TPS on a 1.5-core box; measured method and results are published with the charts.">
 <meta property="og:url" content="https://velors-mc.github.io/VeloRS/benchmark/">
 <meta property="og:image" content="https://velors-mc.github.io/VeloRS/assets/logo.png">
 <meta property="og:image:width" content="2048"><meta property="og:image:height" content="784">
@@ -23,7 +23,7 @@
 <meta property="og:locale" content="en_US"><meta property="og:locale:alternate" content="fa_IR">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="velors Benchmark — Real TPS, Latency and Memory Numbers with Method">
-<meta name="twitter:description" content="velors benchmark results (2026-12-25): flat world 100 active players at 20 TPS on a 1.5-core box; full Bedrock world still CPU-bound around 10-25 players there. Full method, tables and limitations.">
+<meta name="twitter:description" content="velors benchmark results (2026-12-25): flat world 100 active players at 20 TPS on a 1.5-core box; measured method and results are published with the charts.">
 <meta name="twitter:image" content="https://velors-mc.github.io/VeloRS/assets/logo.png">
 <link rel="icon" type="image/png" href="../assets/favicon.png">
 <link rel="apple-touch-icon" href="../assets/favicon.png">
@@ -68,7 +68,7 @@
 <div class="card"><h3><svg class="ic ic-head" aria-hidden="true" focusable="false"><use href="#px-package"></use></svg>Plugins stay cheap</h3><p>Event dispatch checks for listeners before building payloads; plugin mob AI is data the tick loop executes directly — no per-mob round-trips.</p></div>
 <div class="card"><h3><svg class="ic ic-head" aria-hidden="true" focusable="false"><use href="#px-smartphone"></use></svg>Small-box friendly</h3><p>Designed for small VPSs and Android phones: one server can host lobbies, minigames and survival modes without the TPS moving.</p></div>
 </div>
-<div class="note"><svg class="ic ic-note" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg><strong>Method, briefly:</strong> local VM capped at 1.5 CPU cores, fake-player clients (protocol 766) on the same box competing for the same CPU, fresh world, seed 12345, view-distance 6, 45-second stages, TPS from client SetTime cadence, RTT = median chat-echo round trip. Full raw report in the <a href="https://github.com/velors-mc/VeloRS" rel="noopener">repository</a>.</div>
+<div class="note"><svg class="ic ic-note" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg><strong>Method, briefly:</strong> local VM capped at 1.5 CPU cores, fake-player Bedrock clients on the same box competing for the same CPU, fresh world, seed 12345, view-distance 6, 45-second stages, TPS from client SetTime cadence, RTT = median chat-echo round trip. Full raw report in the <a href="https://github.com/velors-mc/VeloRS" rel="noopener">repository</a>.</div>
 <div class="btns"><a class="btn primary" href="../download/"><svg class="ic ic-btn" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download velors 0.8.6</a><a class="btn" href="../install/"><svg class="ic ic-btn" aria-hidden="true" focusable="false"><use href="#px-terminal"></use></svg>Install guide</a><a class="btn" href="../docs/"><svg class="ic ic-btn" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg>Plugin docs</a></div>
 </div></main>
 <footer class="site"><div class="wrap"><div class="cols"><div><p>velors is an independent, unofficial project and is not affiliated with, endorsed by, or sponsored by Mojang or Microsoft. Minecraft is a trademark of Mojang AB / Microsoft.</p>

@@ -1,6 +1,6 @@
 # velors
 
-> velors is free, open-source, multithreaded Minecraft Bedrock Edition server software written in Rust, for Android, Windows and Linux. Current release 0.8.6. Multi-version clients (1.21.0-1.26.60) join on one port; offline-mode login. World generation and mob AI engines are selectable in server.properties: bedrock (default) or java. Plugin API in Rust, Python, Go and PHP with full documentation. Licensed LGPL-3.0-or-later. Source and downloads: https://github.com/velors-mc/VeloRS
+> velors is free, open-source, multithreaded Minecraft Bedrock Edition server software written in Rust, for Android, Windows and Linux. Current release 0.8.6. Latest client 1.26.60 and multi-version clients (1.21.0-1.26.60) join on one port; offline-mode login. World generation and mob AI engines are selectable in server.properties: bedrock (default) or java. Plugin API in Rust, Python, Go and PHP with full documentation. Licensed LGPL-3.0-or-later. Source and downloads: https://github.com/velors-mc/VeloRS
 
 ## Pages
 
@@ -13,13 +13,13 @@
 - [Benchmark](https://velors-mc.github.io/VeloRS/benchmark/): measured performance - 20 TPS at 100 active players, ~50 ms chat RTT, 300 joined, on a 1.5-core local VM with clients co-located (2026-12-25)
 - [Persian home](https://velors-mc.github.io/VeloRS/fa/): نسخه فارسی
 
-## Facts and limits
+## Current facts
 
-- Generation is vanilla-like, not byte-for-byte Mojang.
-- Login is offline mode; Xbox Live authentication is not implemented yet. Use the whitelist on public servers.
-- Resource/behavior pack delivery is not implemented yet.
-- PocketMine .phar plugins do not run directly; plugins use the velors SDK.
-- Subprocess plugins (Python/Go/PHP) are desktop-only; the Android APK has no interpreter.
+- Latest supported client: Minecraft Bedrock 1.26.60; multi-version clients 1.21.0-1.26.60 join on UDP 19132.
+- Plugin API: all 223 catalog events, raw packets, full item NBT, scoreboards, boss bars, forms, custom JSON UI and custom mob AI.
+- Plugin downloads are single compiled files (`.wasm`, `.so` or `.dll`) dropped into `plugins/`; ordinary file and folder plugins also load.
+- Multiworld and Bedrock `.mcworld`, `.zip` and folder map import work for extra worlds and the main world.
+- Login is offline mode; use the whitelist for public servers.
 - velors is unofficial and not affiliated with Mojang or Microsoft.
 
 <!-- plugin-pages:start -->

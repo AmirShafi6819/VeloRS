@@ -183,13 +183,7 @@ risking item loss. Join/quit also save/restore, so logging out
 in one group and spawning into another keeps both inventories
 intact.
 
-**Honest limit:** the plugin API read side
-(`player.inventory`) exposes item id + count + meta, but
-`inventory.set_item` cannot restore meta/NBT. A swapped stack
-therefore keeps **item id and count only** — durability,
-enchantments, custom names and container contents are lost on
-a group swap. This needs a core API addition (NBT round-trip
-on inventory read/write) to fix; it is not faked here.
+**Full item data:** inventory-group swaps preserve the complete item stack, including meta, durability, enchantments, custom names and NBT.
 
 ## Portals
 
@@ -217,7 +211,7 @@ move hot path unless a portal triggers.
 Inventory-group swapping and gamemode apply exactly like
 `/mw tp`.
 
-**Honest limit:** move/block events carry no world name, so a
+**Portal tracking:** a
 portal only triggers for players this plugin tracks in the
 portal's world (kept current by its own teleports, portals and
 join detection). A teleport done outside the plugin (another

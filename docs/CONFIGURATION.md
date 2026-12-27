@@ -165,7 +165,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `command-blocks-enabled` | `true` | Operator interaction with command blocks (gamerule commandblocksenabled, forwarded to clients; Bedrock default true). **Interaction-gate only:** false blocks operator interaction, but command-block execution is not wired yet, so true does not make command blocks run. |
 | `entity-visibility-distance` | `96` (Android `64`) | Distance in blocks at which mobs are shown to players (hidden beyond +16). |
 | `item-despawn-seconds` | `300` | Seconds before dropped items despawn (vanilla 300; 0 = never; clamped to at most 86400). |
-## Gamerules (all 35 Bedrock 1.21.50 rules)
+## Gamerules (all 35 Bedrock rules)
 
 Every Bedrock gamerule has a `server.properties` property at its vanilla
 default (asserted by `bh_config_bedrock_gamerule_defaults_complete` in

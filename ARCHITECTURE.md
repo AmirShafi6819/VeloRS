@@ -1,6 +1,6 @@
 # velors architecture
 
-Bedrock-only (1.21.50 / protocol 766, RakNet 11) Rust server, behaviour-ported
+Bedrock server in Rust for the latest client (1.26.60) and multi-version clients (1.21.0–1.26.60), RakNet 11, behaviour-ported
 from the Python PocketPython server, architecture patterns adapted from
 PumpkinMC (ideas only; no code copied — Pumpkin is GPL-3.0 and Java/NetherNet
 centric, we are RakNet-only).

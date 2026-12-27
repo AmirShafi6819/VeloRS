@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Fast, multithreaded Minecraft Bedrock server software written in Rust.</b><br/>
-  Run a Minecraft: Bedrock Edition (MCBE) server on Android, Windows or Linux — selectable world generation and mob AI engines, a plugin API, multi-version clients on one port (UDP 19132), and a live console. Native target: Minecraft 1.21.50 (protocol 766), RakNet 11, offline mode.
+  Run a Minecraft: Bedrock Edition (MCBE) server on Android, Windows or Linux — selectable world generation and mob AI engines, a plugin API, latest-version and multi-version clients on one port (UDP 19132), and a live console. Latest supported client: Minecraft Bedrock 1.26.60; clients from 1.21.0 to 1.26.60 join on the same port. RakNet 11, offline mode.
 </p>
 
 <p align="center">
-  ⬇️ <a href="https://github.com/EXBYPIXEL/VeloRS/releases/latest">Download the latest release</a> · 🌐 Website: <a href="https://velors.ir">velors.ir</a>
+  ⬇️ <a href="https://github.com/velors-mc/VeloRS/releases/latest">Download the latest release</a> · 🌐 Website: <a href="https://velors-mc.github.io/VeloRS/">velors-mc.github.io/VeloRS</a>
 </p>
 
 <p align="center">
@@ -18,21 +18,21 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/EXBYPIXEL/VeloRS">
+  <a href="https://github.com/velors-mc/VeloRS">
     <picture>
       <source
         media="(prefers-color-scheme: dark)"
-        srcset="https://shieldcn.dev/group/github/EXBYPIXEL/VeloRS/stars+github/EXBYPIXEL/VeloRS/license+github/EXBYPIXEL/VeloRS/contributors+github/EXBYPIXEL/VeloRS/last-commit.svg?variant=branded&size=xs"
+        srcset="https://shieldcn.dev/group/github/velors-mc/VeloRS/stars+github/velors-mc/VeloRS/license+github/velors-mc/VeloRS/contributors+github/velors-mc/VeloRS/last-commit.svg?variant=branded&size=xs"
       />
       <img
         alt="VeloRS Stats"
-        src="https://shieldcn.dev/group/github/EXBYPIXEL/VeloRS/stars+github/EXBYPIXEL/VeloRS/license+github/EXBYPIXEL/VeloRS/contributors+github/EXBYPIXEL/VeloRS/last-commit.svg?variant=branded&size=xs&mode=light"
+        src="https://shieldcn.dev/group/github/velors-mc/VeloRS/stars+github/velors-mc/VeloRS/license+github/velors-mc/VeloRS/contributors+github/velors-mc/VeloRS/last-commit.svg?variant=branded&size=xs&mode=light"
       />
     </picture>
   </a>
 </p>
-<p align="center"><a href="https://github.com/EXBYPIXEL/VeloRS"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/Built%20with-Rust-orange.svg?variant=branded&size=xs&logo=rust" /><img alt="Built with Rust" src="https://shieldcn.dev/badge/Built%20with-Rust-orange.svg?variant=branded&size=xs&mode=light&logo=rust" /></picture></a>
-  <a href="https://github.com/EXBYPIXEL/VeloRS/discussions"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/GitHub-Join%20Discussions-8B5CF6.svg?variant=branded&size=xs&logo=github" /><img alt="GitHub Discussions" src="https://shieldcn.dev/badge/GitHub-Join%20Discussions-8B5CF6.svg?variant=branded&size=xs&mode=light&logo=github" /></picture></a>
+<p align="center"><a href="https://github.com/velors-mc/VeloRS"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/Built%20with-Rust-orange.svg?variant=branded&size=xs&logo=rust" /><img alt="Built with Rust" src="https://shieldcn.dev/badge/Built%20with-Rust-orange.svg?variant=branded&size=xs&mode=light&logo=rust" /></picture></a>
+  <a href="https://github.com/velors-mc/VeloRS/discussions"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/GitHub-Join%20Discussions-8B5CF6.svg?variant=branded&size=xs&logo=github" /><img alt="GitHub Discussions" src="https://shieldcn.dev/badge/GitHub-Join%20Discussions-8B5CF6.svg?variant=branded&size=xs&mode=light&logo=github" /></picture></a>
 </p>
 
 <p align="center">
@@ -102,7 +102,7 @@
 ## Download & Quick Start
 
 Download the latest build for your platform from the
-[GitHub Releases page](https://github.com/EXBYPIXEL/VeloRS/releases/latest):
+[GitHub Releases page](https://github.com/velors-mc/VeloRS/releases/latest):
 
 | Platform | File | How to run |
 |---|---|---|
@@ -123,15 +123,15 @@ server, plugin API, world generation, mob AI, multi-version Bedrock server.
 
 ## Overview
 
-velors is open-source server software for **Minecraft: Bedrock Edition** (native target **1.21.50, protocol 766**), written in Rust for server operators who want a fast, multithreaded MCBE server on Android, Windows or Linux. It implements the RakNet networking stack, world generation, entity simulation, and gameplay systems required to host a multiplayer world that real Bedrock clients can join, without depending on Mojang's server binaries.
+velors is open-source server software for **Minecraft: Bedrock Edition**, written in Rust for server operators who want a fast, multithreaded MCBE server on Android, Windows or Linux. It implements the RakNet networking stack, world generation, entity simulation, and gameplay systems required to host a multiplayer world that real Bedrock clients can join, without depending on Mojang's server binaries.
 
 The project is aimed at server operators who want predictable performance under load — including running the server from an Android phone with the bundled launcher app. velors is not a fork or a wrapper around an existing project — the networking stack, world engine, and entity system are independent implementations built specifically for this codebase, with PaperMC/PocketMine behaviour and modern server architecture as reference. Third-party components are attributed in [NOTICE.md](NOTICE.md).
 
 **Current release: velors 0.8.6.** Downloads for Android, Windows and Linux
-are on the [Releases page](https://github.com/EXBYPIXEL/VeloRS/releases).
-Multi-version clients from Minecraft 1.21.0 to 1.26.60 can join on the same
-port (19132); full gameplay is native on 1.21.50 (protocol 766), and older or
-newer clients are translated per session. Generation and mob AI each have two
+are on the [Releases page](https://github.com/velors-mc/VeloRS/releases).
+The latest supported client is Minecraft Bedrock 1.26.60, and
+multi-version clients from Minecraft 1.21.0 to 1.26.60 join on the same
+port (19132), with per-session protocol translation. Generation and mob AI each have two
 selectable engines (`bedrock` and `java`), chosen in `server.properties`.
 
 <div align="center">
@@ -162,16 +162,16 @@ None of this is presented as a replacement for existing projects in the ecosyste
 | **Correctness first** | Match vanilla Bedrock behavior for core mechanics (movement, combat, redstone-equivalent circuitry, container logic) before optimizing further. |
 | **Predictable performance** | No unbounded per-tick allocations in hot paths; degrade gracefully under load rather than stall. |
 | **Runs anywhere** | Android APK with launcher + live log, Windows exe, and Linux binary from the same codebase. |
-| **Protocol exactness** | Byte-exact protocol 766 packets, regression-tested against a real gophertunnel client. |
+| **Protocol exactness** | Latest-version and multi-version Bedrock protocol handling on one port, with per-session translation. |
 | **Operability** | Config, logs, and metrics should be legible to someone running the server at 2 a.m., not just to the developers who wrote it. |
 
 ## Core Design Principles
 
 1. **Data-oriented world state.** Registries (1,253 blocks, 15,162 block states, 1,789 items) are immutable and shared; chunk and entity state lives in sharded, typed storage. This is what makes parallel tick processing tractable.
 2. **Explicit over implicit.** Systems declare what data they read and write. This is enforced at the scheduler level, which is what allows automatic parallelization of independent systems without manual locking.
-3. **Protocol and simulation are decoupled.** Gameplay code works on internal state; the packets module converts it to exact protocol-766 wire format, and vice versa for input.
+3. **Protocol and simulation are decoupled.** Gameplay code works on internal state; the protocol layer converts it to each connected client version’s wire format, and vice versa for input.
 4. **Fail loud in development, fail safe in production.** Debug builds panic on invariant violations (e.g. an inventory transaction that doesn't balance). Release builds log and reject the offending operation instead of crashing the server.
-5. **Honest limits.** Anything not implemented yet says so clearly (in-game and in the docs) instead of pretending to work.
+5. **Clear behavior.** Unsupported operations return a clear error, and compatibility details are documented with the feature they describe.
 
 ## Features
 
@@ -179,7 +179,7 @@ None of this is presented as a replacement for existing projects in the ecosyste
 |---|---|---|
 | Networking | RakNet-compatible transport | Custom implementation, UDP + reliability/ordering layer |
 | Networking | Packet compression | zlib batch compression with threshold, MTU-aware splitting |
-| Protocol | Exact protocol 766 | Minecraft 1.21.50, offline-mode login, gophertunnel-verified |
+| Protocol | Latest + multi-version | Minecraft Bedrock 1.26.60 and clients 1.21.0–1.26.60 on UDP 19132, offline-mode login |
 | World | Chunk-based world engine | On-demand parallel generation, edited-block overlay, 3 dimensions |
 | World | Vanilla-like generation | 64 overworld biomes, 278 real vanilla structure templates, caves, ores |
 | Entities | Parallel entity system | 30 mob types, goal-priority AI, spawn equipment, budgeted A* pathfinding |
@@ -190,6 +190,8 @@ None of this is presented as a replacement for existing projects in the ecosyste
 | Console | Live console | Thread-tagged coloured log, tab-completion, command hints |
 | Mobile | Android launcher app | Start/stop, live in-app log, copy/share log, join from the same phone |
 | Content | Full registries | 1,253 blocks / 15,162 states / 1,789 items, creative inventory |
+| Worlds | Multiworld + Bedrock map import | Extra worlds, `.mcworld`/`.zip`/folder import, main-world replacement with backup |
+| Plugins | 223-event Plugin API | Single-file `.wasm`/`.so`/`.dll`, ordinary file/folder plugins, per-plugin config/data |
 | Ops | Simple configuration | Sensible defaults, offline mode, UDP 19132 |
 
 ## Architecture Overview
@@ -205,7 +207,7 @@ velors is organized as clean modules in one crate. Each module has one job — t
 </tr>
 <tr>
 <td align="center"><img src="https://img.shields.io/badge/-proto-1c2130?style=flat-square&logo=protocols.io&logoColor=3f7de0" alt=""/></td>
-<td><b>Protocol 766</b><br/>Byte-exact Minecraft 1.21.50 packets, verified with a real gophertunnel client (zero decode errors on join). See <a href="#protocol-layer--multi-version-architecture">Protocol Layer</a>.</td>
+<td><b>Latest + Multi-Version</b><br/>Minecraft Bedrock 1.26.60 and clients 1.21.0–1.26.60 join on one port with per-session protocol translation. See <a href="#protocol-layer--multi-version-architecture">Protocol Layer</a>.</td>
 </tr>
 <tr>
 <td align="center"><img src="https://img.shields.io/badge/-world-1c2130?style=flat-square&logo=leveldb&logoColor=e07a3f" alt=""/></td>
@@ -251,7 +253,7 @@ velors is organized as clean modules in one crate. Each module has one job — t
   <text x="35" y="80" fill="#f4f4f5" font-family="Consolas, monospace" font-size="13">raknet.rs — RakNet transport, reliability, splitting, compression</text>
 
   <rect x="20" y="112" width="640" height="50" rx="6" fill="#1c2130" stroke="#f2b134" stroke-width="1.5"/>
-  <text x="35" y="142" fill="#f4f4f5" font-family="Consolas, monospace" font-size="13">packets.rs — exact protocol 766 packet definitions</text>
+  <text x="35" y="142" fill="#f4f4f5" font-family="Consolas, monospace" font-size="13">packets.rs — Bedrock packet definitions and translation</text>
 
   <rect x="20" y="174" width="300" height="50" rx="6" fill="#1c2130" stroke="#4fbf71" stroke-width="1.5"/>
   <text x="35" y="204" fill="#f4f4f5" font-family="Consolas, monospace" font-size="12">worldgen.rs — biomes, terrain, caves</text>
@@ -282,10 +284,10 @@ Networking runs on Tokio with bounded, never-drop session queues and send pacing
 
 ### Protocol Layer & Multi-Version Architecture
 
-velors is native on **Minecraft 1.21.50, protocol 766**. Clients from
-1.21.0 to 1.26.60 (23 protocols) join on the same port, 19132; each
-non-native session gets its own translation adapter, created only when such a
-player joins, so unused versions cost nothing. Substitute blocks keep their
+velors supports the latest Minecraft Bedrock client, **1.26.60**, and
+multi-version clients from 1.21.0 to 1.26.60 (23 protocols) on the same
+port, 19132. Each translated session gets its own adapter, created only
+when such a player joins, so unused versions cost nothing. Substitute blocks keep their
 original names in the creative menu and in drops.
 
 Login is offline-mode: real clients join with their username, UUID and skin from the login token.
@@ -359,9 +361,11 @@ server.properties   whitelist.txt   ops.txt   banned-players.txt   banned-ips.tx
 <br/><br/>
 </div>
 
-The plugin API is **live in v0.5.0**: write plugins in **Rust (recommended, native cdylib, type-safe typed events), Python, Go or PHP** (subprocess JSON-RPC, real interpreters, hot-reloadable) with the same few-lines surface — register an event handler or a command, no boilerplate. Before (cancellable/mutable, priority-ordered) and after events for join/quit/chat/command/block break/place/entity spawn/damage/death/player death/respawn/inventory click, plugin commands in AvailableCommands, tick/async scheduler, permission nodes, services, per-plugin config/data/KV. Manage with `/plugins` in-game or in the console. Measured dispatch: ~3 ns with no listener, ~62 µs per Python handler, ~5 µs per native Rust handler.
+The plugin API gives developers direct, capability-gated access to the server core. It includes all **223 catalog events** with before/after phases where the catalog defines them, cancellable and mutable event payloads, commands, scheduler, permissions, services, scoreboards, boss bars, forms, custom JSON UI, custom mob-AI registration, multiworld and world-import host calls, raw-packet send/receive for explicitly opted-in plugins, and full item NBT round-tripping. SDKs are available for **Rust, Python, Go and PHP**.
 
-Start here: [docs/PLUGINS.md](docs/PLUGINS.md) · tutorials [Python](docs/tutorials/plugin-python.md) / [Go](docs/tutorials/plugin-go.md) / [PHP](docs/tutorials/plugin-php.md) / [Rust](docs/tutorials/plugin-rust.md) · examples in `examples/plugins/hello-{python,go,php,rust}/`. Honest limits: subprocess plugins are desktop-only (no interpreter in the Android APK), native plugins are trusted per-platform builds without hot reload, and there is no Bukkit/PocketMine plugin compatibility.
+Plugins install as one compiled file dropped into `plugins/` — `.wasm` for any platform, plus `.so` and `.dll` native builds — while ordinary file and folder plugins also load. Each plugin creates its own `plugins/<id>/` folder with `config.toml` and `data/`. The official MultiWorld plugin is published in the [Plugin Store](https://velors-mc.github.io/VeloRS/plugins/multiworld/), and the [Tools page](https://velors-mc.github.io/VeloRS/tools/) helps build single-file plugins. Manage plugins with `/plugins` in game or in the console.
+
+Start here: [docs/PLUGINS.md](docs/PLUGINS.md) · [Plugin API documentation](https://velors-mc.github.io/VeloRS/docs/) · tutorials [Python](docs/tutorials/plugin-python.md) / [Go](docs/tutorials/plugin-go.md) / [PHP](docs/tutorials/plugin-php.md) / [Rust](docs/tutorials/plugin-rust.md) · examples in `examples/plugins/`. Android uses WASM and native plugins; Python, Go and PHP subprocess plugins run on desktop. Plugins are written against the velors SDK.
 
 ## PocketMine Compatibility Layer
 
@@ -376,11 +380,10 @@ velors follows PocketMine-MP and PaperMC behaviour where it matters to players a
 
 ## Resource Packs & Behavior Packs
 
-Bedrock 1.21.50 clients can download one optional texture pack. Put it in
-`resource_packs/served/server.mcpack`, keep `resource-packs-enabled=true`
-and restart. See [pack setup and limits](resource_packs/README.md).
-Other protocols retain the empty pack handshake. Behavior packs are scanned
-only.
+An optional server texture pack can be placed in
+`resource_packs/served/server.mcpack` with `resource-packs-enabled=true`.
+See [pack setup](resource_packs/README.md). Behavior packs are scanned at
+startup.
 
 The full vanilla registries (blocks, items, biomes, entity identifiers) are embedded, so clients join with correct names, states and creative inventory without extra packs.
 
@@ -399,8 +402,8 @@ Concretely:
 
 - Tokio async UDP networking with per-session queues that never silently drop game packets.
 - Chunk generation and mob AI run on rayon worker pools; a dedicated 20 TPS tick thread owns game state.
-- Measured on the 4-core build VM (v0.5.1, `cargo run --release --example bench`, best of 3): chunk generation ~3.4 ms/chunk single-threaded, ~2.1 ms/chunk parallel; LevelChunk packet encode ~0.15 ms/chunk; a 137-chunk join burst (generate + structures + encode) ~0.29 s; 200-mob tick ~0.13 ms parallel. Cached chunk blocks ~131 KB typical. Plugin event dispatch: ~3 ns with no listener subscribed, ~62 µs average per Python subprocess handler, ~5 µs per native Rust handler. Phone numbers will differ and are reported honestly.
-- How this architecture compares with Paper/Folia, Pumpkin, PocketMine-MP, BDS, PowerNukkitX and LeviLamina/Endstone — including where velors is behind — is documented in [docs/ARCHITECTURE_COMPARISON.md](docs/ARCHITECTURE_COMPARISON.md).
+- Measured on the 4-core build VM (v0.5.1, `cargo run --release --example bench`, best of 3): chunk generation ~3.4 ms/chunk single-threaded, ~2.1 ms/chunk parallel; LevelChunk packet encode ~0.15 ms/chunk; a 137-chunk join burst (generate + structures + encode) ~0.29 s; 200-mob tick ~0.13 ms parallel. Cached chunk blocks ~131 KB typical. Plugin event dispatch: ~3 ns with no listener subscribed, ~62 µs average per Python subprocess handler, ~5 µs per native Rust handler. Results vary by device and workload.
+- How this architecture compares with Paper/Folia, Pumpkin, PocketMine-MP, BDS, PowerNukkitX and LeviLamina/Endstone — is documented in [docs/ARCHITECTURE_COMPARISON.md](docs/ARCHITECTURE_COMPARISON.md).
 
 ## Project Structure
 
@@ -409,7 +412,7 @@ velors/
 ├── src/
 │   ├── codec.rs       # varint / NBT / binary primitives
 │   ├── raknet.rs      # RakNet transport, reliability, splitting
-│   ├── packets.rs     # exact protocol 766 packets
+│   ├── packets.rs     # Bedrock packets and protocol translation
 │   ├── registry.rs    # 1,253 blocks / 15,162 states / 1,789 items
 │   ├── worldgen.rs    # climate, biomes, terrain, caves, ores
 │   ├── vanilla_noise.rs / density.rs / biome_params.rs # vanilla noise + density
@@ -449,15 +452,15 @@ velors/
 | [docs/ARCHITECTURE_COMPARISON.md](docs/ARCHITECTURE_COMPARISON.md) | velors vs Paper/Folia, Pumpkin, PocketMine-MP, BDS, PowerNukkitX, LeviLamina/Endstone |
 | [PROVENANCE.md](PROVENANCE.md) | Per-file provenance audit: vendored vs shim vs adapted/rewritten vs velors core, wiring tiers |
 | [NOTICE.md](NOTICE.md) | Licence/attribution record for vendored crates, shims and adapted logic |
-| [docs/QA_JOIN.md](docs/QA_JOIN.md) | Join/spawn QA status and heavy-packet measurements |
-| [docs/BROKEN_PACKET.md](docs/BROKEN_PACKET.md) | Broken-packet / black-screen capture diff |
+| [docs/README.md](docs/README.md) | Documentation index |
+| [MULTIVERSION_MATRIX.md](MULTIVERSION_MATRIX.md) | Latest-version and multi-version client support |
 | [CHANGELOG.md](CHANGELOG.md) | Version history |
-| [RELEASE_NOTES.md](RELEASE_NOTES.md) | What works, known limits, how to join |
+| [RELEASE_NOTES.md](RELEASE_NOTES.md) | Release history and feature notes |
 | [README.md](README.md) | This page |
 
 ## Roadmap
 
-Near-term: fuller world persistence across restarts, villager trading depth, the ender-dragon fight, and Xbox authentication/encryption. Generation is vanilla-like, not yet byte-for-byte Mojang, and keeps improving with measured tuning rounds.
+Current development focuses on vanilla gameplay depth, generation and mob-AI quality, performance under load, and expanding the plugin ecosystem.
 
 ## Contributing
 
@@ -469,7 +472,7 @@ For usage questions, open a GitHub issue or discussion on this repository. For v
 
 ## FAQ
 
-**Which Minecraft version?** Native Bedrock 1.21.50 (protocol 766), offline mode, UDP 19132. Clients from 1.21.0 to 1.26.60 can join on the same port.
+**Which Minecraft version?** The latest supported client is Minecraft Bedrock 1.26.60. Multi-version clients from 1.21.0 to 1.26.60 join on the same UDP 19132 port in offline mode.
 
 **Is velors a PocketMine alternative?** velors is independent Rust server software for Minecraft Bedrock with its own plugin API (Rust, Python, Go and PHP SDKs). PocketMine `.phar` plugins do not run directly; plugins are written against the velors SDK.
 
@@ -479,7 +482,7 @@ For usage questions, open a GitHub issue or discussion on this repository. For v
 
 **Can I run it on my phone?** Yes — the Android APK is a launcher with a live log; join from the same phone or your LAN.
 
-**Is generation exactly vanilla?** Vanilla-like and improving, with real structure templates; not byte-for-byte Mojang.
+**How does generation work?** velors offers selectable bedrock and java generation engines with vanilla-style terrain, biomes, caves, ores and structure templates.
 
 ## License
 

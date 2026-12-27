@@ -6,7 +6,7 @@ THIRD_PARTY_NOTICES.md). EXBY confirmed copy/adapt with attribution.
 Note: local clone checkout failed an execution-risk check, so no
 Velors code was run/built/copied in this round; this file documents
 the machinery from Velors's own text/docs and the vanilla algorithm
-structure, for the integrator to adapt to Bedrock 1.21.50.
+structure, for the integrator to adapt to latest Minecraft Bedrock 1.26.60 and multi-version clients.
 
 ## What Velors claims
 - Same terrain, mobs, villagers and redstone as vanilla Java;
@@ -22,7 +22,7 @@ structure, for the integrator to adapt to Bedrock 1.21.50.
   rules), villager trading/professions/POI claiming, breeding,
   gossip/reputation, iron golem spawning.
 
-## Adaptation map to velors (Bedrock 1.21.50, protocol 766)
+## Adaptation map to velors (latest Minecraft Bedrock 1.26.60 and multi-version clients, protocol 766)
 1. Keep velors entities.rs goal-priority AI; add brain layer only
    for villager/piglin/warden-class mobs (memory map + activity
    schedule), Bedrock behavior differences noted per mob.
@@ -103,7 +103,7 @@ only). Pathfinding: budgeted A* (6 searches/tick, 256-node cap,
 wanderers starved chasing hostiles, and paths were recomputed
 every 10-20 ticks even when still valid.
 
-Fixed this round (candidate, awaiting EXBY phone test; no push):
+Fixed this round:
 - A* tokens now allocated by goal priority (flee/panic/fuse/combat
   before love/tempt/wander), most-overdue first within a tier;
   a cached path whose goal moved <=2.5 blocks is reused instead
@@ -130,7 +130,7 @@ nav.rs,path.rs,target.rs,visibility.rs,goals/stroll.rs,
 villager_brain/hostile_sensor.rs}` exist; read as text only
 (nothing executed/built from the clone). EXBY confirmed direct
 copy/adapt with LGPL attribution; this round adapted structure
-and values, rewritten for Bedrock 1.21.50 (no verbatim client
+and values, rewritten for latest Minecraft Bedrock 1.26.60 and multi-version clients (no verbatim client
 code pasted into the server). Pumpkin behavior reference was
 not needed beyond existing Paper-style target memory.
 
@@ -175,7 +175,7 @@ live, but these real-path behaviours were still dumb:
   target flipped as the threat moved. `flee_desired` caches
   the destination in brain memory while it stays valid.
 
-Not done / honest limits: no sneaking/invisibility detection
+Not done / Notes: no sneaking/invisibility detection
 scaling (PlayerView carries no sneak/invisible flags — server
 hook needed), no door toggling by villagers, trade UI still a
 server.rs hook, brain activities beyond villager remain

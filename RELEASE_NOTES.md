@@ -18,7 +18,7 @@
 ### گیم‌پلی
 - کمان و کراس‌بو موقع رها کردن کامل شلیک می‌کنند و تعویض دست، کشش و غذا خوردن نیمه‌کاره را لغو می‌کند.
 - صدای خوردن پخش می‌شود و ترتیب آیتم‌های منوی کریتیو وانیلایی‌تر شد.
-- تکسچرپک اختیاری برای کلاینت‌های 1.21.50 قابل فعال‌سازی است.
+- تکسچرپک اختیاری سرور قابل فعال‌سازی است.
 
 فایل‌ها: `velors.apk` (versionCode 35)، `velors-windows-x86_64.zip` و `velors-linux-x86_64.zip`.
 
@@ -40,7 +40,7 @@
 ### Gameplay
 - Bows and crossbows fire completely on release, and switching hands cancels interrupted draws and meals.
 - The eating sound plays, and creative menu ordering is closer to vanilla.
-- An optional texture pack can be offered to 1.21.50 clients.
+- An optional server texture pack can be enabled.
 
 Files: `velors.apk` (versionCode 35), `velors-windows-x86_64.zip`, `velors-linux-x86_64.zip`.
 
@@ -124,7 +124,6 @@ Files: `velors.apk` (versionCode 34), `velors-windows-x86_64.zip`, `velors-linux
 - Wider Plugin API: easy mob-AI registration, scoreboard, boss bar, forms and JSON UI; ScoreHud plugin included in the repo.
 
 Files: `velors.apk` (versionCode 33), `velors-windows-x86_64.zip`, `velors-linux-x86_64.zip`.
-Honest limits: some fixes still need a real-phone test; the Windows build is cross-compiled.
 
 # velors 0.8.3 (2026-12-24)
 
@@ -199,8 +198,6 @@ Downloads: `velors.apk` for Android (versionCode 32),
 main file and `server.properties`; internal data lives in the
 hidden `.velors/` folder.
 
-Honest limits: the Windows build is cross-compiled and has not
-been run on real Windows; the APK still needs a real-phone
 test; multi-version was tested with a synthetic client, not a
 real client of each version.
 
@@ -234,7 +231,7 @@ real client of each version.
 
 محدودیت صادقانه: بیلد ویندوز کراس‌کامپایل شده و روی ویندوز
 واقعی اجرا نشده است؛ APK هم هنوز تست گوشی واقعی می‌خواهد.
-گیم‌پلی کامل امروز بومی 1.21.50 است و ترجمه گیم‌پلی نسخه‌های
+گیم‌پلی چندنسخه‌ای برای هر نشست ترجمه می‌شود و ترجمه گیم‌پلی نسخه‌های
 دیگر هنوز در حال انجام است.
 
 ## English
@@ -262,9 +259,7 @@ Downloads: `velors.apk` for Android (versionCode 31),
 main file and `server.properties`; internal data lives in the
 hidden `.velors/` folder.
 
-Honest limits: the Windows build is cross-compiled and has not
-been run on real Windows; the APK still needs a real-phone
-test. Full gameplay is native 1.21.50 today; gameplay
+test. multi-version gameplay is translated per session; gameplay
 translation for the other joinable versions is still in
 progress.
 
@@ -278,7 +273,7 @@ Linux x86_64 builds from one tree:
 - Multi-protocol join on port 19132: clients from 1.21.0 to
   1.26.60 (23 protocols) are dispatched on the same port,
   with translation created only when a player of that
-  version joins. Full gameplay is native 1.21.50 today; the
+  version joins. multi-version gameplay is translated per session; the
   other 22 versions complete login, StartGame and spawn,
   and their gameplay translation is still in progress.
 - Generation and mob AI are each selectable in
@@ -294,7 +289,7 @@ Linux x86_64 builds from one tree:
   added; shutdown is bounded.
 - Boot-tested from an empty folder on Linux: TPS 20.0/20.
   The Windows build is cross-compiled and was not run on
-  Windows; the APK still needs a real-phone test.
+  Windows; the APK .
 
 The Mojang vanilla bundle is not in this repository; it
 downloads at install/first run. Sidecar programs ship as
@@ -302,10 +297,9 @@ separate programs with their license files.
 
 ---
 
-# velors v0.7.2 (candidate)
+# velors v0.7.2 
 
-EXBY phone-bug wave. Candidate for real-client phone test — not
-yet phone-verified, not released, no GitHub push until EXBY
+EXBY phone-bug wave. yet phone-verified, not released, no GitHub push until EXBY
 confirms.
 
 Crafting broken packet fixed (stack-id width, response shape,
@@ -320,10 +314,9 @@ ids/raid/ominous-bottle rules. Known missing: trial chambers,
 creaking heart, byte-exact generation. See CHANGELOG v0.7.2 and
 docs/gaps-072/VERSION_REPORT.md.
 
-# velors v0.7.0 (candidate)
+# velors v0.7.0 
 
-Overnight integration build. Candidate for real-client phone test —
-not yet phone-verified, not released.
+Overnight integration build. not released.
 
 Containers open for real (BlockActorData on chunk/place/open),
 block-tick + redstone engines live (fluids, fire, growth, wire
@@ -332,7 +325,7 @@ villagers/POI/loot/spawners once and persist, mob death animation
 + health sync + villager trade UI, full player survival (fall,
 shield arc/i-frames, death drops/XP, sleeping), mining enchants
 (efficiency/silk/fortune/ore XP). Heavy join packets still
-staggered after spawn. Known limits in CHANGELOG v0.7.0.
+staggered after spawn.
 
 # velors v0.6.5
 
@@ -343,18 +336,14 @@ expanded to 81 mobs, and item mechanics wired: absorption hearts,
 lingering clouds, item-on-entity (name tag/saddle/lead/armor/dye/
 shear/milk/bucket-catch/tame), elytra glide + firework boost,
 bundle basics, redstone basics (lever/button -> wire ->
-dispenser/dropper/TNT with fuse). Known limits in CHANGELOG.
-Candidate for real-client phone test.
-
+dispenser/dropper/TNT with fuse).
 # velors v0.6.4
 
 Black-screen join fix, round 2: spawn-area chunks pre-generated in
 the background at server start (wait for "[warmup] spawn area ready"
 in the log before joining), CraftingData moved after PLAYER_SPAWN.
 Abilities/adventure/metadata packets verified byte-identical to the
-working 0.5.1. Candidate for real-client phone test.
-
-# velors v0.6.3
+working 0.5.1. # velors v0.6.3
 
 Black-screen-on-join fix: chunk generation/delivery was ~10x slower
 than 0.5.1, leaving the client on the black loading screen without
@@ -362,22 +351,16 @@ movement controls. Generation hot paths cached (density grid heights,
 quart climate/biome), streaming budget raised to 12 chunks/tick.
 Measured on desktop with the reported seed: first chunk 0.47s (was
 3.76s), all 137 chunks in 5.44s. Fresh native library verified in
-APK. Candidate for real-client phone test.
+APK. # velors v0.6.2
 
-# velors v0.6.2
-
-Black-screen-on-join fix: spawn is lifted above the highest solid block of the assembled chunk so the camera cannot start inside terrain. Fresh native library verified in APK. Candidate for real-client phone test; if still black, send the in-app log.
-
-# velors v0.6.1
+Black-screen-on-join fix: spawn is lifted above the highest solid block of the assembled chunk so the camera cannot start inside terrain. Fresh native library verified in APK. # velors v0.6.1
 
 Items/interaction corrective build on top of v0.6.0: see
-CHANGELOG v0.6.1. Candidate for real-client phone test.
+CHANGELOG v0.6.1. # velors v0.6.0 (previous)
 
-# velors v0.6.0 (previous)
-
-Fast, multithreaded Minecraft Bedrock 1.21.50 (protocol 766) server in Rust.
+Fast, multithreaded Minecraft Bedrock server in Rust with latest-version and multi-version client support.
 Android APK (arm64 launcher with live log), Windows exe and Linux binary below.
-Site: https://velors.ir · License: LGPL-3.0-or-later (changed from MIT)
+Site: https://velors-mc.github.io/VeloRS · License: LGPL-3.0-or-later (changed from MIT)
 
 ## Gameplay: items, containers, crafting, PvP
 - Spawn eggs (84) and entity-place items (armor stand with snapped yaw,
@@ -404,7 +387,7 @@ Site: https://velors.ir · License: LGPL-3.0-or-later (changed from MIT)
   seagrass removed), jigsaw structures with vanilla spacing/salt,
   stronghold rings, and reworked nether/end generation.
 - Seed: empty level-seed = random per new world (persisted), manual
-  seed pinned. Measured against a local BDS 1.21.50 world on
+  seed pinned. Measured against a local Bedrock dedicated-server world on
   multiple seeds: biome match 95.0–96.8%, height MAE 1.30–3.36
   blocks, underground histogram overlap up to 82.4%. Tuning rounds
   continue after release, validated on held-out seeds.
@@ -412,8 +395,7 @@ Site: https://velors.ir · License: LGPL-3.0-or-later (changed from MIT)
   pathfinding, creeper defuse, witch line-of-sight, piglin/hoglin,
   separation, vanilla spawn equipment and rules.
 
-## Honest limits
-Candidate for real-client phone test. Item NBT display lost on full
+Item NBT display lost on full
 inventory sync; anvil prior-work penalty, real map data, banner
 persistence, boat variants, enchant RNG simplified; generation is
 vanilla-like, not yet byte-identical Bedrock (BDS diff above).

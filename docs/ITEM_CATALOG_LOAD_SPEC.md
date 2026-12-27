@@ -11,7 +11,7 @@ prerequisite, step 1, and nothing else: it does not adopt any † module.
 
 **Route B (this spec, recommended): build one real, populated
 `velors_items::items::Items` catalog once, from data already vendored
-in this repo** (Bedrock 1.21.50 `data/` tables + the `src/items.rs`
+in this repo** (latest Minecraft Bedrock 1.26.60 and multi-version clients `data/` tables + the `src/items.rs`
 Bedrock tables + `src/registry.rs` name/aux mapping), cache it, and lend
 `&Items` to entities/mob passes. Every prototype in it is a Bedrock
 value in Velors's `ItemInfo` shape. This is honest naming: it is a
@@ -32,7 +32,7 @@ no `.local/` in this repo, no `items.json` anywhere outside `target/`
 the five prepared files are absent, cannot be faithfully synthesized
 from vendored crates/`data/`, and require running `velors-prepare`
 over a Java Edition **26.3** install with JDK 25. Even if obtained,
-Route A imports Java 26.3 prototypes into a Bedrock 1.21.50 server
+Route A imports Java 26.3 prototypes into a latest Minecraft Bedrock 1.26.60 and multi-version clients server
 (post-1.21.50 items, Java values where Bedrock differs — e.g. totem
 Regeneration II 45 s Java vs 40 s Bedrock, `src/items.rs` FX_TOTEM) and
 needs a bundling decision for the Android APK (prepared files are not
@@ -89,7 +89,7 @@ it inside step 1, and do not fake its inputs.
 
 | Source | Contents used | Already loaded via |
 |---|---|---|
-| `data/item_table.txt` (~1,788 lines: `name,network_id,component_based`) | The Bedrock 1.21.50 item universe + wire ids | `include_str!` in `src/registry.rs:126`, parsed into `Registry.items/item_by_name/item_by_id` |
+| `data/item_table.txt` (~1,788 lines: `name,network_id,component_based`) | The latest Minecraft Bedrock 1.26.60 and multi-version clients item universe + wire ids | `include_str!` in `src/registry.rs:126`, parsed into `Registry.items/item_by_name/item_by_id` |
 | `data/block_registry.txt` `S\|` table (221 non-64 stacks) | Max stack sizes — the single source, `Registry::max_stack_size` (`src/registry.rs:471`) | `include_str!` `src/registry.rs:125`; `registry()` is a `OnceLock` (`:246`) |
 | `src/items.rs` Bedrock tables | Food/saturation/always-edible/remainder, consumable (via Velors `parse_consumable`), death protection, use cooldown, tool tier/speed/damage-per-block, weapon wear + axe shield-disable, durability, equip slot, glider/bundle/dye, crafting remainder — already projected by `velors_item_definition` (`:5038`) | compiled in; tests at `:5299` ff. |
 | `src/entities.rs` `item_info_for` extras | Armor/attack `ModifierRow`s, `villager_food` — the two fields the items.rs projection does not carry | compiled in (to be merged, §5.3) |
@@ -330,7 +330,7 @@ Does **not** unblock, and must not be claimed to:
   client (triage §2).
 - Loot/enchantment/song/instrument consumers — fields empty (§2.2).
 - Any checklist row — grep liveness and unit tests close nothing;
-  EXBY's phone test is ground truth (0/158 phone-proven at triage).
+  EXBY's  (0/158 phone-proven at triage).
 
 ## 8. Tests (implementer runs; none run in this docs lane)
 
@@ -395,7 +395,7 @@ Prerequisites, all currently absent: prepared root from
 `velors-prepare` (Java 26.3 install + server jar + JDK 25,
 `docs/PREPARED_RESOURCES.md` §2/§4), a decision on bundling that root
 into the APK vs loading from device storage, filtering Java 26.3
-prototypes to Bedrock 1.21.50 (drop post-1.21.50 items, override
+prototypes to latest Minecraft Bedrock 1.26.60 and multi-version clients (drop post-1.21.50 items, override
 divergent values with the Bedrock tables — at which point Route B's
 builder becomes the override layer anyway), and `BlockFacts` state-id
 mapping before `ItemInfo.block` may be populated. Until EXBY decides

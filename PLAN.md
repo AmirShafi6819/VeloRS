@@ -1,6 +1,6 @@
 # velors 0.0.0-beta — plan
 
-Goal: separate Bedrock 1.21.50 / protocol 766 server. Copy/adapt ALL Velors gameplay + generation + structures + mob AI to smallest details, on velors core/packets (Pumpkin Bedrock reference where useful). No GitHub push until EXBY confirms. APK candidate via Telegram only. If better than velors 0.7.2, merge into velors later.
+Goal: latest-version and multi-version Minecraft Bedrock server software in Rust. Copy/adapt ALL Velors gameplay + generation + structures + mob AI to smallest details, on velors core/packets (Pumpkin Bedrock reference where useful). No GitHub push until EXBY confirms. APK build via Telegram only. If better than velors 0.7.2, merge into velors later.
 
 Velors clone: ~/workspace/velors-rust (gameplay 16,054 lines / 89 files; world 258,054 lines / 683 files). License LGPL-3.0-or-later, attribution in NOTICE.md. Java-shaped logic must be harmonized to Bedrock protocol/data — state plainly, never claim verbatim transplant where adapted.
 

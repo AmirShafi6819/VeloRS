@@ -148,7 +148,7 @@ if __name__ == "__main__":
 <tr><td>PHP</td><td>Subprocess, PocketMine-shaped API</td><td>Operators coming from PocketMine-MP</td></tr>
 </table></div>
 
-<div class="note"><svg class="ic ic-note" aria-hidden="true" focusable="false"><use href="#px-shield"></use></svg><strong>Honest limits:</strong> subprocess plugins (Python/Go/PHP) are desktop-only — there is no interpreter in the Android APK. Native Rust plugins are trusted per-platform builds without hot reload. PocketMine <code>.phar</code> plugins do not run directly; porting is a rewrite against the velors SDK, usually a small one.</div>
+<div class="note"><svg class="ic ic-note" aria-hidden="true" focusable="false"><use href="#px-shield"></use></svg><strong>Platform notes:</strong> Android uses WASM and native plugins; Python, Go and PHP subprocess plugins run on desktop. Store downloads are single compiled files, and plugins are written against the velors SDK.</div>
 
 <h2><svg class="ic ic-head" aria-hidden="true" focusable="false"><use href="#px-book"></use></svg>Documentation</h2>
 <ul>

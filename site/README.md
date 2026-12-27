@@ -1,4 +1,4 @@
-# velors.ir static site
+# velors-mc.github.io/VeloRS static site
 
 Plain static HTML/CSS, no build step, no JavaScript. Serve this folder as the
 web root of https://velors-mc.github.io/VeloRS/ (directory indexes: `/download/` -> `download/index.html`).
@@ -10,4 +10,4 @@ Configure the host to return `404.html` for missing paths.
   on every page, SoftwareApplication + FAQ structured data on the home pages.
 - Downloads link to https://github.com/velors-mc/VeloRS/releases/latest (current release 0.8.6).
 - Benchmark numbers come from the 2026-12-25 local benchmark report; update
-  `/benchmark/` only with measured numbers, method and limitations.
+  `/benchmark/` only with measured numbers, method and measured results.
