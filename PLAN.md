@@ -31,7 +31,7 @@ Plus coordinator: integration server.rs/lib.rs, builds APK/exe/linux, verify-dis
 - Heavy join packets staggered ~3s after PLAYER_SPAWN (black-screen rule).
 - Each lane: read Velors source first, copy/adapt logic+tables with attribution, unit tests, notes in PARALLEL_NOTES.md under own heading, Telegram report.
 - Coordinator verifies artifact (native lib version/hash) before sending APK.
-- Honest %: wired code vs phone-proven, labeled.
+- Progress counts are labeled by production wiring and client verification.
 
 ## Reporting rule (EXBY)
 Each part/file done -> Telegram report immediately: e.g. "✅ فایل X کامل کپی/سازگار شد، N خط، رفتیم سراغ فایل بعدی Y". Count lines with wc -l, name source Velors file and destination file.

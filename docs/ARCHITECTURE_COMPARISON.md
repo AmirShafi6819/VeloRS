@@ -5,7 +5,7 @@ Paper/Folia (Java), Pumpkin (Rust), PocketMine-MP (PHP), Bedrock
 Dedicated Server (BDS, Mojang C++), Nukkit/PowerNukkitX (Java), and
 LeviLamina/Endstone (C++/Python mod loaders on top of BDS).
 
-This is an honest comparison, not marketing. Where velors is behind,
+This is a technical comparison. Where velors differs,
 it says so. Performance numbers for velors are from
 `cargo run --release --example bench` on the 4-core build VM
 (best of 3 rounds, fresh coordinates); other projects' numbers are
@@ -207,7 +207,7 @@ only quoted where they publish them, and are not directly comparable
   speed, subprocess Python/Go/PHP for safety and hot reload.
 - Small idle footprint (~12 MB RSS) and no GC pauses.
 
-## Where velors is behind (honest list)
+## Architecture differences
 
 - No world persistence (LevelDB/Anvil), no Xbox auth/encryption,
   one protocol version (766), offline mode only.

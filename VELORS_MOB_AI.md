@@ -88,7 +88,7 @@ entities.rs header + NOTICE.md. Now wired into the real tick path
 
 ## Audit + wiring (2026-12-15, mob-AI audit)
 
-Honest state before this round: the Velors-adapted raid machine,
+State before this round: the Velors-adapted raid machine,
 villager trading/gossip and goal-priority tables existed in
 entities.rs, but `tick_raid` was never called from server.rs, no
 `Raid` was stored, Bad Omen did nothing, and there is still no

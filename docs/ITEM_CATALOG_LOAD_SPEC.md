@@ -1,7 +1,7 @@
 # ITEM_CATALOG_LOAD_SPEC — load a real item catalog (step 1 for mob/item adoptions)
 
 Snapshot: 2026-12-16 Asia/Tehran. Docs lane only: **no cargo run, no
-`src/` edit, no phone test.** Input: `docs/VELORS_GAMEPLAY_DEAD_TRIAGE.md`
+`src/` edit.** Input: `docs/VELORS_GAMEPLAY_DEAD_TRIAGE.md`
 §2/§6 (gameplay-dead triage, msg 1847): the † mob/item adoptions
 (`allays`, `foxes`, `pandas`+`panda_level`, `item_nbt`, `banner_layer`,
 `blocks`) are blocked on a real item catalog. This spec is that
@@ -14,7 +14,7 @@ prerequisite, step 1, and nothing else: it does not adopt any † module.
 in this repo** (latest Minecraft Bedrock 1.26.60 and multi-version clients `data/` tables + the `src/items.rs`
 Bedrock tables + `src/registry.rs` name/aux mapping), cache it, and lend
 `&Items` to entities/mob passes. Every prototype in it is a Bedrock
-value in Velors's `ItemInfo` shape. This is honest naming: it is a
+value in Velors's `ItemInfo` shape. This naming is explicit: it is a
 *loaded Bedrock catalog*, **not** a call to Velors's `Items::load`, and
 must never be reported to EXBY as "Velors items.json loaded".
 
@@ -99,7 +99,7 @@ it inside step 1, and do not fake its inputs.
 No new files, no new APK payload, no network, no prepared root. The
 catalog is derived at startup from data the server already parses.
 
-### 2.2 Not vendored — stays empty/default in step 1, named honestly
+### 2.2 Not vendored — stays empty/default in step 1
 
 These `Items` fields (`crates/velors-items/src/items.rs:555`) have no
 vendored Bedrock source and must **not** be invented:
@@ -207,7 +207,7 @@ pub fn velors_item_catalog() -> &'static VelorsItems {
 - **No behavior change by itself.** Landing the catalog + lending it
   changes nothing until a consumer swaps (§6). Each swap is its own
   reviewable step with its own equivalence test. Nothing here is
-  phone-proven until EXBY's phone test; say so in every report.
+  client-verified in the release report.
 
 ## 5. Construction algorithm (implementer checklist)
 
@@ -385,7 +385,7 @@ nothing phone-proven yet.
    mob-passive catalog parameter plumbed (adoption of † ticks is the
    following lane).
 4. §6.3 sites one by one with equivalence tests, or documented leave.
-5. Report with audit numbers; phone-test candidate only after the
+5. Report with audit numbers after the
    † adoption lane that consumes it — the catalog alone is invisible
    in game and must not be sold as a gameplay fix.
 
@@ -395,13 +395,13 @@ Prerequisites, all currently absent: prepared root from
 `velors-prepare` (Java 26.3 install + server jar + JDK 25,
 `docs/PREPARED_RESOURCES.md` §2/§4), a decision on bundling that root
 into the APK vs loading from device storage, filtering Java 26.3
-prototypes to latest Minecraft Bedrock 1.26.60 and multi-version clients (drop post-1.21.50 items, override
+prototypes to the Bedrock registry (override
 divergent values with the Bedrock tables — at which point Route B's
 builder becomes the override layer anyway), and `BlockFacts` state-id
 mapping before `ItemInfo.block` may be populated. Until EXBY decides
 that explicitly, Route B is the catalog.
 
-## 11. Honest one-liner for EXBY
+## 11. Summary
 
 کاتالوگ آیتم Velors هنوز لود نمی‌شه: `Items::load` هیچ صدا‌زننده‌ای
 نداره و همه‌جا `Items::empty()` خالیه، برای همین مثلاً `fox_food`
