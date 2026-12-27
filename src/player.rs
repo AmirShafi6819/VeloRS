@@ -404,6 +404,198 @@ impl Outbound {
     }
 }
 
+/// -- server.data_packet_send internal funnel (lane 47) --
+///
+/// `Player::send_batch_shared` is the single choke point
+/// every server-internal packet passes, but it has no
+/// plugin-manager access and is called with `players`
+/// borrowed, so it cannot dispatch a cancellable plugin
+/// event synchronously. Instead, when the opt-in gate
+/// below is open for a packet id, the funnel DIVERTS the
+/// packet (native bytes, pre-translation) into this queue
+/// and server.rs drains it at a safe `&mut Game` point in
+/// the same run-loop iteration: before = cancel / rewrite
+/// `packet_base64`, then the approved bytes re-enter via
+/// `send_batch_shared_direct` (translation + bounded
+/// outbound queue + session HeavyGate, unchanged).
+///
+/// Hot path: with no eligible listener the mask is all
+/// zero and the funnel pays two atomic loads per batch,
+/// no header parse, no lock, no allocation. Eligibility
+/// is Play-phase only (login/pack/spawn handshake and the
+/// join burst are never diverted), <=64 KiB, strict
+/// header, and never a heavy join packet
+/// (`is_heavy_packet`: AvailableCommands/CreativeContent/
+/// CraftingData/PlayerList-ADD/PlayerSkin) or a
+/// chunk-stream packet (LevelChunk/BlockActorData/
+/// SubChunk, whose sent-state tracking a cancel would
+/// desync) -- join stagger/queues are untouched; those
+/// packets only ever ride as ordering passthrough (below)
+/// and still enter the session queue through the same
+/// HeavyGate.
+///
+/// Ordering: while any diverted packet for an address is
+/// pending, later packets for that same address divert
+/// behind it as passthrough (`packet_id: None`, no event)
+/// so nothing overtakes an intercepted packet. The queue
+/// is bounded; on overflow the funnel fails OPEN (direct
+/// send, throttled log) rather than dropping gameplay or
+/// growing without bound -- ordering for that address is
+/// then best-effort until the next drain, which the
+/// catalog row names.
+pub struct PacketSendIntercept {
+    pub addr: SocketAddr,
+    pub packet: SharedPacket,
+    /// `Some(pid)` = fire server.data_packet_send;
+    /// `None` = ordering passthrough, send as-is.
+    pub packet_id: Option<u64>,
+    /// Sender plugin id for a plugin-originated raw send
+    /// queued behind pending internal packets; empty for
+    /// server-internal sends.
+    pub plugin: String,
+    /// `"server"` or `"plugin"` (payload `origin`).
+    pub origin: &'static str,
+}
+
+const PACKET_SEND_INTERCEPT_MAX_ENTRIES: usize = 8192;
+const PACKET_SEND_INTERCEPT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+static PACKET_SEND_MASK: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static PACKET_SEND_MASK_ANY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PACKET_SEND_PENDING:
+    std::sync::Mutex<VecDeque<PacketSendIntercept>> =
+    std::sync::Mutex::new(VecDeque::new());
+static PACKET_SEND_PENDING_COUNT:
+    std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static PACKET_SEND_PENDING_BYTES:
+    std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Publish the eligible packet-id mask (bit `pid` of word
+/// `pid / 64`), computed by the plugin manager from
+/// explicit `packet.receive` + `[packets] receive`
+/// allowlist listeners of `server.data_packet_send`.
+/// Called by server.rs whenever listeners may have
+/// changed; never on the packet path itself.
+pub fn set_packet_send_intercept_mask(mask: [u64; 16]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut any = false;
+    for (slot, word) in PACKET_SEND_MASK.iter().zip(mask) {
+        slot.store(word, Relaxed);
+        any |= word != 0;
+    }
+    PACKET_SEND_MASK_ANY.store(any, Relaxed);
+}
+
+fn packet_send_mask_allows(pid: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    pid <= 0x3FF
+        && PACKET_SEND_MASK[(pid / 64) as usize]
+            .load(Relaxed) >> (pid % 64) & 1 == 1
+}
+
+/// Strict header parse for the funnel: varuint32 id in
+/// bits 0..10, sub-client bits must be 0 (split-screen is
+/// not modelled; such a packet is never eligible).
+fn packet_send_header_id(packet: &[u8]) -> Option<u64> {
+    let mut header: u64 = 0;
+    for (i, &b) in packet.iter().take(5).enumerate() {
+        header |= ((b & 0x7f) as u64) << (7 * i);
+        if b & 0x80 == 0 {
+            return (header >> 10 == 0)
+                .then_some(header & 0x3FF);
+        }
+    }
+    None
+}
+
+/// Drain every diverted packet, in divert order.
+/// server.rs calls this at its safe flush points only.
+pub fn take_packet_send_intercepts(
+) -> Vec<PacketSendIntercept> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if PACKET_SEND_PENDING_COUNT.load(Relaxed) == 0 {
+        return Vec::new();
+    }
+    let mut queue = PACKET_SEND_PENDING.lock().unwrap();
+    let taken: Vec<_> = queue.drain(..).collect();
+    PACKET_SEND_PENDING_COUNT.store(0, Relaxed);
+    PACKET_SEND_PENDING_BYTES.store(0, Relaxed);
+    taken
+}
+
+/// Drop diverted packets for one address (disconnect /
+/// session drop: they are moot, and the Disconnect packet
+/// itself must not queue behind them).
+pub fn purge_packet_send_intercepts(addr: SocketAddr) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if PACKET_SEND_PENDING_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let mut queue = PACKET_SEND_PENDING.lock().unwrap();
+    queue.retain(|entry| entry.addr != addr);
+    PACKET_SEND_PENDING_COUNT.store(queue.len(), Relaxed);
+    PACKET_SEND_PENDING_BYTES.store(
+        queue.iter().map(|e| e.packet.len()).sum(), Relaxed);
+}
+
+/// Drop every diverted packet (server shutdown, so the
+/// final Disconnect batches go direct).
+pub fn clear_packet_send_intercepts() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if PACKET_SEND_PENDING_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    PACKET_SEND_PENDING.lock().unwrap().clear();
+    PACKET_SEND_PENDING_COUNT.store(0, Relaxed);
+    PACKET_SEND_PENDING_BYTES.store(0, Relaxed);
+}
+
+/// True while any diverted packet for `addr` is pending.
+/// The plugin-originated raw send checks this: firing
+/// inline would jump ahead of pending internal packets
+/// for the same player.
+pub fn packet_send_intercept_pending(addr: SocketAddr) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    PACKET_SEND_PENDING_COUNT.load(Relaxed) > 0
+        && PACKET_SEND_PENDING.lock().unwrap()
+            .iter().any(|e| e.addr == addr)
+}
+
+/// Queue one already-validated plugin-originated raw
+/// packet as an eligible intercept (origin=plugin), so
+/// it fires/sends in per-player order behind pending
+/// internal packets. False = queue full; the caller
+/// falls back to firing inline (overflow is already
+/// named best-effort in the catalog row).
+pub fn queue_packet_send_intercept(
+    addr: SocketAddr, packet: Vec<u8>, packet_id: u64,
+    plugin: String,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut queue = PACKET_SEND_PENDING.lock().unwrap();
+    if queue.len() + 1 > PACKET_SEND_INTERCEPT_MAX_ENTRIES
+        || PACKET_SEND_PENDING_BYTES.load(Relaxed)
+            + packet.len()
+            > PACKET_SEND_INTERCEPT_MAX_BYTES
+    {
+        return false;
+    }
+    PACKET_SEND_PENDING_BYTES.fetch_add(packet.len(), Relaxed);
+    queue.push_back(PacketSendIntercept {
+        addr,
+        packet: SharedPacket::from(packet.into_boxed_slice()),
+        packet_id: Some(packet_id),
+        plugin,
+        origin: "plugin",
+    });
+    PACKET_SEND_PENDING_COUNT.store(queue.len(), Relaxed);
+    true
+}
+
 /// Login/spawn lifecycle (Python `session.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayerStateKind {
@@ -507,6 +699,25 @@ pub struct Player {
     // the survival adoption audit -- it was written by nobody.
     /// Last position charged for sprint/swim exhaustion distance.
     pub last_exhaustion_pos: Option<Vec3>,
+    /// Unified exhaustion gate (lanes 32+42,
+    /// entity.exhaustion + player.exhaustion): server
+    /// sets this when a plugin listens (before|after).
+    /// Charges then queue in `pending_exhaustion` for the
+    /// server gate (cancel/mutate) instead of applying
+    /// immediately; false = exact vanilla apply.
+    pub exhaustion_gate: bool,
+    /// Queued (amount, cause) exhaustion charges awaiting
+    /// the server exhaustion gate (both events).
+    pub pending_exhaustion: Vec<(f32, &'static str)>,
+    /// Lane53 entity.regain_health natural player
+    /// heal gate: server sets when a plugin listens
+    /// (before|after). Natural heals (hunger regen /
+    /// peaceful / regeneration effect) then queue in
+    /// `pending_heal` for the server gate
+    /// (cancel/amount) instead of applying here;
+    /// false = exact vanilla apply.
+    pub heal_gate: bool,
+    pub pending_heal: Vec<(f32, &'static str)>,
     /// BH managed lane: Soul Speed boots durability distance
     /// accumulator (`SoulSpeedDurabilityTracker`); fed by the
     /// server hook documented on that type, reset by
@@ -580,6 +791,14 @@ pub struct Player {
     /// (forward -1..1, strafe -1..1). Boat/minecart physics in
     /// server.rs reads this while `riding` is set.
     pub vehicle_input: (f32, f32),
+    /// Lane 34 horse jump charge (server.rs): ticks jump
+    /// has been held while riding a grounded horse-family
+    /// mount, whether it is currently held, and the tick
+    /// of the last applied horse jump (RiderJump packet /
+    /// auth-input release dedupe).
+    pub horse_jump_charge: u32,
+    pub horse_jump_held: bool,
+    pub last_horse_jump_tick: u64,
     /// Enchanting-table seed (vanilla rerolls after each enchant
     /// and when the input item changes); drives the deterministic
     /// option generation in server.rs.
@@ -614,6 +833,18 @@ pub struct Player {
     pub last_broadcast_rot: Option<(f32, f32)>,
     /// Mob runtime ids this client currently sees (AddActor sent).
     pub seen_mobs: HashSet<i64>,
+    /// Lane07 vanish: entity runtime ids a plugin hid from
+    /// this viewer (`player.hide_entity`). Session-scoped
+    /// (never persisted; a rejoin starts fully visible and
+    /// the vanish plugin re-hides on join, Paper-style).
+    /// Enforced at the `send_batch_shared` choke point, so
+    /// spawn/movement/metadata/equipment/animation packets
+    /// about a hidden entity never reach this client no
+    /// matter which broadcast or direct-send path built
+    /// them. The applier in server.rs sends the despawn
+    /// packets *before* inserting here and removes the entry
+    /// *before* sending the re-spawn packets on show.
+    pub hidden_entities: HashSet<i64>,
     /// Position at the last mob-visibility sync; the
     /// per-tick sync is staggered, but a player who moved
     /// far since then syncs immediately.
@@ -849,6 +1080,10 @@ impl Player {
             starve_timer: 0,
             peaceful_timer: 0,
             last_exhaustion_pos: None,
+            exhaustion_gate: false,
+            pending_exhaustion: Vec::new(),
+            heal_gate: false,
+            pending_heal: Vec::new(),
             soul_speed_durability: SoulSpeedDurabilityTracker::new(),
             movement_emission: velors_world::movement_emission::BedrockMovementTracker::new(),
             hidden_effects: HashMap::new(),
@@ -887,6 +1122,9 @@ impl Player {
             riding_boat: None,
             fire_ticks: 0,
             vehicle_input: (0.0, 0.0),
+            horse_jump_charge: 0,
+            horse_jump_held: false,
+            last_horse_jump_tick: 0,
             enchant_seed: 0,
             display_name: None,
             current_window_id: None,
@@ -912,6 +1150,7 @@ impl Player {
             last_broadcast_pos: None,
             last_broadcast_rot: None,
             seen_mobs: HashSet::new(),
+            hidden_entities: HashSet::new(),
             last_vis_pos: None,
             absorption: 0.0,
             dimensions: (0.6, 1.8),
@@ -993,8 +1232,12 @@ impl Player {
             operator: bedrock.operator,
             teleport: bedrock.teleport,
             invulnerable: bedrock.invulnerable,
-            flying: bedrock.flying,
-            allow_flight: bedrock.allow_flight,
+            flying: bedrock.no_clip
+                || (self.state.allow_flight_override
+                        .unwrap_or(bedrock.allow_flight)
+                    && self.state.flying),
+            allow_flight: self.state.allow_flight_override
+                .unwrap_or(bedrock.allow_flight),
             infinite_resources: bedrock.infinite_resources,
             lightning: false,
             muted: false,
@@ -1333,7 +1576,139 @@ impl Player {
 
     /// `send_batch` for already-shared packets (broadcasts,
     /// cached chunk packets): no per-player byte copy.
+    /// Server-internal funnel for
+    /// `server.data_packet_send`: diverts eligible
+    /// Play-phase packets to the intercept queue above
+    /// (see its docs for the gate/ordering contract);
+    /// everything else goes direct, unchanged.
     pub fn send_batch_shared(&self, packets: Vec<SharedPacket>) {
+        // Lane07 vanish filter, on native packet shapes
+        // before multi-version translation rewrites them:
+        // drop entity-scoped packets about entities hidden
+        // from this viewer. Empty set (the overwhelmingly
+        // common case) costs one branch.
+        let packets: Vec<SharedPacket> =
+            if self.hidden_entities.is_empty() {
+                packets
+            } else {
+                let own = self.runtime_id();
+                packets.into_iter().filter(|packet| {
+                    !packet_hidden_from(
+                        packet, &self.hidden_entities, own)
+                }).collect()
+            };
+        if packets.is_empty() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.phase != PlayerStateKind::Play
+            || packets.is_empty()
+            || (!PACKET_SEND_MASK_ANY.load(Relaxed)
+                && PACKET_SEND_PENDING_COUNT.load(Relaxed) == 0)
+        {
+            self.send_batch_shared_direct(packets);
+            return;
+        }
+        // Gate open or a divert is already pending: work
+        // out per-packet eligibility (native bytes, before
+        // multi-version translation, exactly what the
+        // event payload carries).
+        let eligible: Vec<Option<u64>> = packets.iter()
+            .map(|packet| {
+                if packet.len()
+                    > crate::plugins::MAX_RAW_PACKET_BYTES
+                    || is_heavy_packet(packet)
+                {
+                    return None;
+                }
+                let pid = packet_send_header_id(packet)?;
+                // Chunk-stream ids are never fired: a
+                // cancel would desync sent-chunk tracking.
+                if matches!(pid, PK_LEVEL_CHUNK
+                    | PK_BLOCK_ACTOR_DATA | PK_SUB_CHUNK)
+                {
+                    return None;
+                }
+                packet_send_mask_allows(pid).then_some(pid)
+            })
+            .collect();
+        let mut queue = PACKET_SEND_PENDING.lock().unwrap();
+        let pending_for_addr =
+            queue.iter().any(|e| e.addr == self.addr);
+        if !pending_for_addr
+            && eligible.iter().all(|e| e.is_none())
+        {
+            drop(queue);
+            self.send_batch_shared_direct(packets);
+            return;
+        }
+        let batch_bytes: usize =
+            packets.iter().map(|p| p.len()).sum();
+        if queue.len() + packets.len()
+                > PACKET_SEND_INTERCEPT_MAX_ENTRIES
+            || PACKET_SEND_PENDING_BYTES.load(Relaxed)
+                + batch_bytes
+                > PACKET_SEND_INTERCEPT_MAX_BYTES
+        {
+            // Fail open: gameplay packets are never
+            // dropped by the plugin gate.
+            static OVERFLOWED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = OVERFLOWED.fetch_add(1, Relaxed) + 1;
+            if n == 1 || n % 1000 == 0 {
+                eprintln!(
+                    "[plugins] data_packet_send intercept \
+                     queue full: batch sent unobserved \
+                     (#{n}, session {})", self.addr);
+            }
+            drop(queue);
+            self.send_batch_shared_direct(packets);
+            return;
+        }
+        for (packet, packet_id) in
+            packets.into_iter().zip(eligible)
+        {
+            queue.push_back(PacketSendIntercept {
+                addr: self.addr, packet, packet_id,
+                plugin: String::new(), origin: "server",
+            });
+        }
+        PACKET_SEND_PENDING_COUNT.store(queue.len(), Relaxed);
+        PACKET_SEND_PENDING_BYTES.fetch_add(
+            batch_bytes, Relaxed);
+    }
+
+    /// The pre-lane-47 funnel body: multi-version
+    /// translation, bounded outbound queue, session
+    /// HeavyGate downstream. The intercept drain and the
+    /// already-fired plugin-originated raw send re-enter
+    /// here so an approved packet is never diverted twice.
+    pub fn send_batch_shared_direct(
+        &self, packets: Vec<SharedPacket>,
+    ) {
+        // Integrator unification (lane 07 vanish + lane 47
+        // direct re-entry): the direct path is also used by
+        // the already-fired plugin-originated raw send, so
+        // the vanish filter must hold here too -- a raw
+        // entity packet about a hidden entity must not leak
+        // past it. Packets diverted through
+        // `send_batch_shared` were filtered before queueing;
+        // re-filtering is idempotent and also honours a
+        // hide that landed while the packet was diverted.
+        // Empty set costs one branch.
+        let packets: Vec<SharedPacket> =
+            if self.hidden_entities.is_empty() {
+                packets
+            } else {
+                let own = self.runtime_id();
+                packets.into_iter().filter(|packet| {
+                    !packet_hidden_from(
+                        packet, &self.hidden_entities, own)
+                }).collect()
+            };
+        if packets.is_empty() {
+            return;
+        }
         // Multi-version: every outbound packet is rewritten
         // into this session's protocol shape (or dropped when
         // unverified) at this single choke point. Native
@@ -1426,6 +1801,13 @@ impl Player {
     }
     pub fn send_packet(&self, packet: Vec<u8>) {
         self.send_batch(vec![packet]);
+    }
+
+    /// `send_packet` bypassing the data_packet_send
+    /// intercept (packet already fired / approved).
+    pub fn send_packet_direct(&self, packet: Vec<u8>) {
+        self.send_batch_shared_direct(
+            vec![SharedPacket::from(packet.into_boxed_slice())]);
     }
 
     pub fn send_packet_shared(&self, packet: SharedPacket) {
@@ -2370,6 +2752,18 @@ impl Player {
         // 16, like the named charges). Sleeping stays
         // ungated: the Hunger effect ticks in bed.
         if amount > 0.0 && !self.dead && self.spawned {
+            // Lane32: sole production caller is the Hunger
+            // effect tick, hence cause "hunger". Gated:
+            // queue for the server entity.exhaustion gate
+            // Lane42: sole production caller is the Hunger
+            // queue for the server player.exhaustion gate
+            // (only when hunger actually drains, as live).
+            if self.exhaustion_gate
+                && self.rules().hunger_drains
+            {
+                self.pending_exhaustion.push((amount, "hunger"));
+                return;
+            }
             let current = if self.state.exhaustion.is_finite() {
                 self.state.exhaustion.clamp(0.0, 40.0)
             } else {
@@ -2414,10 +2808,69 @@ impl Player {
         } else {
             0.0
         };
-        self.state.exhaustion = gm::exhaustion_charge_plan(
+        let proposed = gm::exhaustion_charge_plan(
             self.state.exhaustion, self.state.gamemode, 1, false,
             charge);
+        // Lane32 entity.exhaustion funnel: gated charges
+        // queue (nominal amount + Bukkit-style cause) for
+        // the server cancel/mutate gate. Only charges that
+        // would actually drain hunger queue -- creative /
+        // Lane42 player.exhaustion funnel: gated charges
+        // queue (nominal amount + cause) for the server
+        // cancel/mutate gate. Only charges that would
+        // actually drain hunger queue -- creative /
+        // spectator propose no rise and stay silent, as
+        // live; at the 40 cap the charge still fires
+        // (amount applies capped server-side).
+        if self.exhaustion_gate
+            && (proposed > before
+                || (before >= 40.0
+                    && self.rules().hunger_drains))
+        {
+            let (amount, cause) = match charge {
+                gm::ExhaustionCharge::Jump =>
+                    (EXHAUSTION_JUMP, "jump"),
+                gm::ExhaustionCharge::SprintJump =>
+                    (EXHAUSTION_SPRINT_JUMP, "sprint_jump"),
+                gm::ExhaustionCharge::AttackLanded =>
+                    (EXHAUSTION_ATTACK, "attack"),
+                gm::ExhaustionCharge::BlockBroken =>
+                    (EXHAUSTION_BREAK_BLOCK, "block_broken"),
+                gm::ExhaustionCharge::DamageTaken =>
+                    (EXHAUSTION_TAKE_DAMAGE, "damage_taken"),
+                gm::ExhaustionCharge::Heal =>
+                    (EXHAUSTION_HEAL, "regen"),
+                gm::ExhaustionCharge::SprintDistance(d) =>
+                    (EXHAUSTION_SPRINT_PER_M * d, "sprint"),
+                gm::ExhaustionCharge::SwimDistance(d) =>
+                    (EXHAUSTION_SWIM_PER_M * d, "swim"),
+            };
+            if amount > 0.0 && amount.is_finite() {
+                self.pending_exhaustion.push((amount, cause));
+                return true;
+            }
+            return false;
+        }
+        self.state.exhaustion = proposed;
         self.state.exhaustion > before
+    }
+
+    /// Lane32: apply a server-gated exhaustion amount
+    /// (entity.exhaustion final amount, already
+    /// Lane42: apply a server-gated exhaustion amount
+    /// (player.exhaustion final amount, already
+    /// cancel/mutate-checked). Direct capped add, bypassing
+    /// the queue so it cannot re-fire.
+    pub fn apply_gated_exhaustion(&mut self, amount: f32) {
+        if amount > 0.0 && amount.is_finite() {
+            let current = if self.state.exhaustion.is_finite() {
+                self.state.exhaustion.clamp(0.0, 40.0)
+            } else {
+                0.0
+            };
+            self.state.exhaustion = gm::exhaustion_after(
+                current, amount, false);
+        }
     }
 
     /// Typed eating state (see [`EatingState`]); `None` when
@@ -2617,9 +3070,8 @@ impl Player {
     /// player on the ground at hunger <= 6 still passes, as
     /// vanilla sprint does.
     pub fn enough_food_for_manoeuvres(&self) -> bool {
-        let rules = self.rules();
         gm::enough_food_for_manoeuvres(
-            self.state.hunger, rules.can_fly || rules.forced_fly)
+            self.state.hunger, self.abilities().allow_flight)
     }
     /// Jump exhaustion (0.05, sprint-jump 0.2): the physics
     /// jump arm is the live caller. Spawned-gated like the
@@ -3704,8 +4156,14 @@ impl Player {
                 let level = amplifier.clamp(0, 255) + 1;
                 match name {
                     "regeneration" => {
-                        if self.state.health > 0.0 && self.heal(1.0) > 0.0 {
-                            tick.vitals_changed = true;
+                        if self.state.health > 0.0 {
+                            if self.heal_gate {
+                                self.pending_heal.push(
+                                    (1.0, "regeneration"));
+                                tick.vitals_changed = true;
+                            } else if self.heal(1.0) > 0.0 {
+                                tick.vitals_changed = true;
+                            }
                         }
                     }
                     "poison" => {
@@ -4521,9 +4979,19 @@ impl Player {
                 self.stats.add("custom", stat.name(), amount);
             }
             if outcome.exhaustion > 0.0 {
-                self.state.exhaustion = gm::exhaustion_after(
-                    self.state.exhaustion, outcome.exhaustion,
-                    false);
+                // Lane32 funnel: distance charge queues
+                // when gated (cause by medium).
+                if self.exhaustion_gate {
+                    self.pending_exhaustion.push((
+                        outcome.exhaustion,
+                        if body_in_water { "swim" }
+                        else { "sprint" }));
+                } else {
+                    self.state.exhaustion =
+                        gm::exhaustion_after(
+                            self.state.exhaustion,
+                            outcome.exhaustion, false);
+                }
             }
         }
         self.last_exhaustion_pos = Some(pos);
@@ -4553,6 +5021,17 @@ impl Player {
             self.state.saturation = drain.saturation;
             self.state.exhaustion = drain.exhaustion;
         }
+        // Lane32: pre-vitals exhaustion/hunger, to spot
+        // the regen heal charge the plan folds into its
+        // output (also at the 40 cap, where it folds to
+        // no visible rise).
+        let hunger_pre_vitals = self.state.hunger;
+        let exhaustion_pre_vitals =
+            if self.state.exhaustion.is_finite() {
+                self.state.exhaustion.clamp(0.0, 40.0)
+            } else {
+                0.0
+            };
         let vitals = gm::vitals_timer_plan(gm::VitalsTimerInput {
             mode: self.state.gamemode,
             hunger_enabled: rules.hunger_enabled,
@@ -4570,13 +5049,39 @@ impl Player {
         self.state.hunger = vitals.hunger;
         self.state.saturation = vitals.saturation;
         self.state.exhaustion = vitals.exhaustion;
+        // Lane32 funnel: the only way the vitals plan
+        // raises exhaustion is the regen heal charge
+        // (peaceful / hunger-off clear it). Gated: undo
+        // the fold-in and queue it like every other charge.
+        if self.exhaustion_gate
+            && difficulty > 0
+            && vitals.heal_amount > 0.0
+            && hunger_pre_vitals >= 18.0
+            && vitals.exhaustion >= exhaustion_pre_vitals
+        {
+            self.state.exhaustion = exhaustion_pre_vitals;
+            self.pending_exhaustion
+                .push((EXHAUSTION_HEAL, "regen"));
+        }
         self.regen_timer = vitals.regen_timer;
         self.starve_timer = vitals.starve_timer;
         self.peaceful_timer = vitals.peaceful_timer;
         if vitals.heal_amount > 0.0 {
-            // Already capped at max health by the plan; heal()
-            // re-caps and keeps the dead/non-finite guards.
-            self.heal(vitals.heal_amount);
+            if self.heal_gate {
+                // Lane53: server gates entity.regain_health
+                // (cancel/amount) then applies + after.
+                self.pending_heal.push((
+                    vitals.heal_amount,
+                    if difficulty <= 0 {
+                        "peaceful"
+                    } else {
+                        "natural_regeneration"
+                    }));
+            } else {
+                // Already capped at max health by the plan;
+                // heal() re-caps, dead/non-finite guards.
+                self.heal(vitals.heal_amount);
+            }
         }
         if let Some(amount) = vitals.starve_damage {
             tick.events.push(SurvivalEvent::Damage {
@@ -9571,6 +10076,57 @@ mod survival_tests {
     }
 
     #[test]
+    fn lane42_exhaustion_and_statistic_funnels_queue_when_gated() {
+        let mut p = player();
+        p.state.exhaustion = 0.0;
+        // Ungated: exact vanilla immediate apply.
+        p.note_jump(false);
+        assert!((p.state.exhaustion - EXHAUSTION_JUMP).abs()
+                < 1e-6);
+        assert!(p.pending_exhaustion.is_empty());
+        assert_eq!(p.stats.get("custom", "jump"), 1);
+        // Gated: charges + increments queue, state/counters
+        // untouched until the server gate applies them.
+        p.exhaustion_gate = true;
+        p.stats.statistic_gate = true;
+        p.state.exhaustion = 0.0;
+        assert!(p.note_jump(true));
+        assert!(p.note_block_broken("minecraft:stone"));
+        p.add_exhaustion(0.5);
+        assert_eq!(p.state.exhaustion, 0.0);
+        assert_eq!(p.pending_exhaustion, vec![
+            (EXHAUSTION_SPRINT_JUMP, "sprint_jump"),
+            (EXHAUSTION_BREAK_BLOCK, "block_broken"),
+            (0.5, "hunger"),
+        ]);
+        assert_eq!(p.stats.get("custom", "jump"), 1);
+        assert_eq!(p.stats.pending_increments, vec![
+            ("minecraft:custom".to_string(),
+             "minecraft:jump".to_string(), 1),
+            ("minecraft:mined".to_string(),
+             "minecraft:stone".to_string(), 1),
+        ]);
+        // Server-gated applies: capped, no re-queue.
+        p.apply_gated_exhaustion(39.9);
+        p.apply_gated_exhaustion(1.0);
+        assert_eq!(p.state.exhaustion, 40.0);
+        for (ty, key, n) in
+            p.stats.take_pending_increments()
+        {
+            p.stats.apply_gated_increment(&ty, &key, n);
+        }
+        assert_eq!(p.stats.get("custom", "jump"), 2);
+        assert_eq!(p.stats.get("mined", "minecraft:stone"), 1);
+        assert!(p.stats.pending_increments.is_empty());
+        // Creative exhaustion charges propose no rise:
+        // silent (the jump stat still counts, as live).
+        p.state.gamemode = 1;
+        p.pending_exhaustion.clear();
+        p.note_jump(false);
+        assert!(p.pending_exhaustion.is_empty());
+    }
+
+    #[test]
     fn exhaustion_rates_and_starve_difficulty() {
         let world = FakeWorld::default();
         let mut p = player();
@@ -12746,7 +13302,7 @@ mod tests_bh_abilities_physics {
         // Look-alike partials are NOT fast-pathed.
         for name in ["soul_sand", "mud", "dirt_path",
                      "snow_layer", "oak_slab", "oak_stairs"] {
-            assert_eq!(common_cell(name), None, "{name}");
+            assert!(common_cell(name).is_none(), "{name}");
             assert!(block_collision_boxes(name).is_some(),
                     "{name}");
         }
@@ -13646,12 +14202,12 @@ mod tests_filler_player_pure {
     #[test]
     fn filler_aabb_edge_cell_skips_is_solid_query() {
         use std::borrow::Cow;
-        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // One stone cell east of the player; counts every
         // `is_solid` query the scan pays for.
         struct CountingWorld {
-            solid_queries: Cell<usize>,
+            solid_queries: AtomicUsize,
         }
         impl BlockAccess for CountingWorld {
             fn block_name(&self, x: i32, y: i32, z: i32, _dim: i32)
@@ -13671,43 +14227,41 @@ mod tests_filler_player_pure {
             fn is_solid(&self, x: i32, y: i32, z: i32, _dim: i32)
                 -> bool
             {
-                self.solid_queries
-                    .set(self.solid_queries.get() + 1);
+                self.solid_queries.fetch_add(1, Ordering::Relaxed);
                 (x, y, z) == (1, 64, 0)
             }
         }
 
-        let world = CountingWorld { solid_queries: Cell::new(0) };
+        let world = CountingWorld { solid_queries: AtomicUsize::new(0) };
         // x + half = 1.0 exactly: the stone column is in
         // the scan range, but the deflated box (max x
         // 0.999) never intersects it, so no collision and
         // no `is_solid` query may be spent on it.
         assert!(!aabb_collides(
             &world, 0, 0.7, 64.0, 0.5, 1.8, 0.6));
-        assert_eq!(world.solid_queries.get(), 0);
+        assert_eq!(world.solid_queries.load(Ordering::Relaxed), 0);
         // Positive control: 0.01 further east the box
         // really overlaps the stone and still collides.
         assert!(aabb_collides(
             &world, 0, 0.71, 64.0, 0.5, 1.8, 0.6));
-        assert!(world.solid_queries.get() >= 1);
+        assert!(world.solid_queries.load(Ordering::Relaxed) >= 1);
     }
 
     #[test]
     fn filler_aabb_scan_skips_dead_edge_cells() {
         use std::borrow::Cow;
-        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // Air everywhere except a fence underfoot and a
         // stone east; counts every `block_name` query.
         struct CountingWorld {
-            name_queries: Cell<usize>,
+            name_queries: AtomicUsize,
         }
         impl BlockAccess for CountingWorld {
             fn block_name(&self, x: i32, y: i32, z: i32, _dim: i32)
                 -> Cow<'_, str>
             {
-                self.name_queries
-                    .set(self.name_queries.get() + 1);
+                self.name_queries.fetch_add(1, Ordering::Relaxed);
                 match (x, y, z) {
                     (0, 63, 0) => Cow::Borrowed("minecraft:oak_fence"),
                     (1, 64, 0) => Cow::Borrowed("minecraft:stone"),
@@ -13726,7 +14280,7 @@ mod tests_filler_player_pure {
             }
         }
 
-        let world = CountingWorld { name_queries: Cell::new(0) };
+        let world = CountingWorld { name_queries: AtomicUsize::new(0) };
         // Feet on the fence top (y=64.5, fence box ends
         // there), east face exactly on the stone column
         // (x+half=1.0): neither dead cell may be queried.
@@ -13734,7 +14288,7 @@ mod tests_filler_player_pure {
         // where the old bounds paid 2*4*1=8.
         assert!(!aabb_collides(
             &world, 0, 0.7, 64.5, 0.5, 1.8, 0.6));
-        assert_eq!(world.name_queries.get(), 3);
+        assert_eq!(world.name_queries.load(Ordering::Relaxed), 3);
         // Positive controls: sinking 0.1 into the fence
         // post still collides, and stepping east into
         // the stone still collides.
@@ -13747,19 +14301,18 @@ mod tests_filler_player_pure {
     #[test]
     fn filler_grounded_steady_sample_skips_fall_scan() {
         use std::borrow::Cow;
-        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // Stone floor at y=63, air elsewhere; counts every
         // `block_name` query the fall scan pays for.
         struct CountingWorld {
-            name_queries: Cell<usize>,
+            name_queries: AtomicUsize,
         }
         impl BlockAccess for CountingWorld {
             fn block_name(&self, _x: i32, y: i32, _z: i32,
                           _dim: i32) -> Cow<'_, str>
             {
-                self.name_queries
-                    .set(self.name_queries.get() + 1);
+                self.name_queries.fetch_add(1, Ordering::Relaxed);
                 if y == 63 {
                     Cow::Borrowed("minecraft:stone")
                 } else {
@@ -13773,7 +14326,7 @@ mod tests_filler_player_pure {
             }
         }
 
-        let world = CountingWorld { name_queries: Cell::new(0) };
+        let world = CountingWorld { name_queries: AtomicUsize::new(0) };
         let (tx, _rx) = flume::bounded(16);
         let mut p = Player::new(
             "127.0.0.1:19132".parse().unwrap(), 1,
@@ -13786,7 +14339,7 @@ mod tests_filler_player_pure {
         p.fall_distance = 5.0;
         assert_eq!(p.observe_authoritative_position(
             &world, (0.5, 64.0, 0.5), true), 0);
-        assert_eq!(world.name_queries.get(), 0);
+        assert_eq!(world.name_queries.load(Ordering::Relaxed), 0);
         assert_eq!(p.fall_peak_y, Some(64.0));
         assert!(!p.fall_airborne);
         assert_eq!(p.fall_distance, 0.0);
@@ -13795,25 +14348,25 @@ mod tests_filler_player_pure {
         // 10-block fall's 7 damage.
         p.observe_authoritative_position(
             &world, (0.5, 74.0, 0.5), false);
-        assert!(world.name_queries.get() > 0);
+        assert!(world.name_queries.load(Ordering::Relaxed) > 0);
         assert!(p.fall_airborne);
-        world.name_queries.set(0);
+        world.name_queries.store(0, Ordering::Relaxed);
         assert_eq!(p.observe_authoritative_position(
             &world, (0.5, 64.0, 0.5), true), 7);
-        assert!(world.name_queries.get() > 0);
+        assert!(world.name_queries.load(Ordering::Relaxed) > 0);
         assert_eq!(p.last_fall_damage, 7);
         // Grounded again: scan skipped, and the queued
         // damage is left for the survival tick to drain.
-        world.name_queries.set(0);
+        world.name_queries.store(0, Ordering::Relaxed);
         assert_eq!(p.observe_authoritative_position(
             &world, (0.5, 64.0, 0.5), true), 0);
-        assert_eq!(world.name_queries.get(), 0);
+        assert_eq!(world.name_queries.load(Ordering::Relaxed), 0);
         assert_eq!(p.last_fall_damage, 7);
     }
 
     #[test]
     fn filler_sleep_wake_position_matches_candidates() {
-        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // The alloc-free scan must stay element-for-element
         // identical to the Vec API: same order, same
@@ -13835,23 +14388,73 @@ mod tests_filler_player_pure {
                 cands.iter().copied().find(|p| *p == last));
         }
         let bed = (10, 64, 10);
-        let probes = Cell::new(0);
+        let probes = AtomicUsize::new(0);
         assert_eq!(sleep_wake_position(bed, &|_| {
-            probes.set(probes.get() + 1);
+            probes.fetch_add(1, Ordering::Relaxed);
             false
         }), Some((11, 64, 10)));
-        assert_eq!(probes.get(), 1);
-        probes.set(0);
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        probes.store(0, Ordering::Relaxed);
         assert_eq!(sleep_wake_position(bed, &|_| {
-            probes.set(probes.get() + 1);
+            probes.fetch_add(1, Ordering::Relaxed);
             true
         }), None);
-        assert_eq!(probes.get(), 9);
+        assert_eq!(probes.load(Ordering::Relaxed), 9);
         // Exact preference order around a normal bed.
         assert_eq!(sleep_wake_candidates(bed), vec![
             (11, 64, 10), (9, 64, 10), (10, 64, 11),
             (10, 64, 9), (11, 64, 11), (11, 64, 9),
             (9, 64, 11), (9, 64, 9), (10, 65, 10),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod tests_lane47_packet_send {
+    use super::*;
+
+    #[test]
+    fn funnel_diverts_eligible_and_preserves_order() {
+        // Global gate/queue: reset first and last so a
+        // parallel test never observes this mask (other
+        // tests' players are pre-Play, hence undiverted).
+        set_packet_send_intercept_mask([0; 16]);
+        clear_packet_send_intercepts();
+        let (tx, rx) = flume::bounded(16);
+        let addr: SocketAddr =
+            "127.0.0.1:47947".parse().unwrap();
+        let mut p = Player::new(
+            addr, 1, (0.5, 64.0, 0.5), 0, false, 8, tx);
+        // Pre-Play: never diverted, even allowlisted.
+        let mut mask = [0u64; 16];
+        mask[0] = 1 << 9; // Text
+        set_packet_send_intercept_mask(mask);
+        p.send_packet(vec![9, 1]);
+        assert!(take_packet_send_intercepts().is_empty());
+        assert!(matches!(rx.try_recv(),
+            Ok(Outbound::Batch(_))));
+        // Play: eligible diverted, later packets ride
+        // behind as passthrough, heavy/chunk ids are
+        // passthrough only (never fired).
+        p.phase = PlayerStateKind::Play;
+        p.send_packet(vec![9, 2]);            // eligible
+        p.send_packet(vec![25, 3]);           // passthrough
+        p.send_batch(vec![vec![76, 4],        // heavy
+                          vec![0x3A, 5]]);    // LevelChunk
+        assert!(rx.try_recv().is_err());
+        let entries = take_packet_send_intercepts();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].packet_id, Some(9));
+        assert_eq!(entries[0].origin, "server");
+        assert!(entries[1..].iter()
+            .all(|e| e.packet_id.is_none()));
+        assert_eq!(&*entries[1].packet, &[25, 3]);
+        // Gate closed again: direct, no divert.
+        set_packet_send_intercept_mask([0; 16]);
+        p.send_packet(vec![9, 6]);
+        assert!(take_packet_send_intercepts().is_empty());
+        assert!(matches!(rx.try_recv(),
+            Ok(Outbound::Batch(_))));
+        clear_packet_send_intercepts();
     }
 }

@@ -671,6 +671,22 @@ pub struct RakNetServer {
     pub max_mtu: u16,
 }
 
+/// True for a well-formed unconnected ping (0x01/0x02,
+/// exactly id+time+magic+client guid, zero padding only) --
+/// the exact shape [`RakNetServer::handle_offline_outcome`]
+/// answers with a pong. server.rs uses this to funnel only
+/// real pings to the game thread for `server.ping`; garbage
+/// never reaches plugin dispatch.
+pub fn is_unconnected_ping(data: &[u8]) -> bool {
+    matches!(
+        data.first(),
+        Some(&ID_UNCONNECTED_PING)
+            | Some(&ID_UNCONNECTED_PING_OPEN_CONNECTIONS))
+        && data.len() >= 33
+        && data[9..25] == MAGIC
+        && data[33..].iter().all(|b| *b == 0)
+}
+
 impl RakNetServer {
     pub fn new(server_guid: i64, max_mtu: u16) -> Self {
         Self { server_guid, max_mtu }
@@ -683,7 +699,20 @@ impl RakNetServer {
     /// The `MCPE;...` server-list string (only the MOTD field
     /// escapes `;`; gamemode display from velors-core).
     pub fn motd_string(&self, config: &Config, online: u32) -> String {
-        let motd = config.motd.replace(';', "\\;");
+        self.motd_string_with(
+            config, &config.motd, online, config.max_players)
+    }
+
+    /// Like [`Self::motd_string`] with plugin-rewritten
+    /// (`server.ping`) MOTD / counts. Callers sanitise/clamp
+    /// the rewrites first (server.rs ping funnel); the `;`
+    /// escape here keeps a rewritten MOTD from shifting the
+    /// later pong fields.
+    pub fn motd_string_with(
+        &self, config: &Config, motd_text: &str,
+        online: u32, max_players: u32,
+    ) -> String {
+        let motd = motd_text.replace(';', "\\;");
         // Display spelling owned by velors-core game_mode
         // (adventure/spectator no longer collapse to survival).
         let gamemode = velors_core::game_mode::GameMode::from_id_clamped(
@@ -692,7 +721,7 @@ impl RakNetServer {
         .bedrock_display_name();
         format!(
             "MCPE;{motd};{PROTOCOL_VERSION};{MINECRAFT_VERSION};{online};{};{};{};{gamemode};",
-            config.max_players, self.server_guid, config.server_name
+            max_players, self.server_guid, config.server_name
         )
     }
 
@@ -722,11 +751,7 @@ impl RakNetServer {
             // drew a pong. Zero padding stays tolerated, as
             // everywhere else in this file. (OCR1 below is
             // exempt: its padding *is* the MTU probe.)
-            ID_UNCONNECTED_PING | ID_UNCONNECTED_PING_OPEN_CONNECTIONS
-                if data.len() >= 33
-                    && data[9..25] == MAGIC
-                    && data[33..].iter().all(|b| *b == 0) =>
-            {
+            _ if is_unconnected_ping(data) => {
                 // BH-lane13: name length is BE u16; an over-long
                 // MOTD/server-name truncated the count and the
                 // client parsed a corrupt server-list entry.
@@ -4054,6 +4079,20 @@ mod tests {
         let mut ping2 = ping.clone();
         ping2[0] = 0x02;
         assert_eq!(srv.handle_offline(&ping2, addr(), &motd).unwrap()[0], 0x1C);
+        // server.ping funnel gate: only the well-formed shape.
+        assert!(is_unconnected_ping(&ping));
+        assert!(is_unconnected_ping(&ping2));
+        assert!(!is_unconnected_ping(&bad));
+        assert!(!is_unconnected_ping(&ping[..20]));
+        let mut tail = ping.clone();
+        tail.push(1);
+        assert!(!is_unconnected_ping(&tail),
+            "nonzero tail is garbage, never funnelled");
+        // Plugin-rewritten MOTD/counts ride the same layout;
+        // ';' in the rewrite cannot shift later fields.
+        let rewritten = srv.motd_string_with(&cfg, "hi;there", 7, 99);
+        assert!(rewritten.starts_with("MCPE;hi\\;there;"), "{rewritten}");
+        assert!(rewritten.contains(";7;99;"), "{rewritten}");
     }
 
     #[test]

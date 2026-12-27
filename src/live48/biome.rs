@@ -13037,7 +13037,11 @@ mod tests {
         assert_eq!(BIOME_LUSH_CAVES, biome_params::BIOME_LUSH_CAVES);
         assert_eq!(BIOME_DRIPSTONE_CAVES, biome_params::BIOME_DRIPSTONE_CAVES);
         assert_eq!(BIOME_DEEP_DARK, biome_params::BIOME_DEEP_DARK);
-        assert_eq!(CAVE_BIOME_IDS, biome_params::CAVE_BIOME_IDS);
+        // biome_params also carries sulfur caves (4 ids);
+        // this module's table is the original three, in
+        // the same order at the head of that list.
+        assert_eq!(
+            biome_params::CAVE_BIOME_IDS[..3], CAVE_BIOME_IDS);
         assert_eq!(BIOME_LUSH_CAVES, crate::worldgen::BIOME_LUSH_CAVES);
         assert_eq!(
             BIOME_DRIPSTONE_CAVES,

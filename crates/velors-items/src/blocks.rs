@@ -286,7 +286,7 @@ pub struct StateFacts {
     /// but whose snapshot carries no `liquid_depth`, so the exact
     /// amount is unknown rather than fabricated as a source's 8.
     #[allow(dead_code)] // crate-only; read by tests/snapshot restore only
-    pub(crate) fluid_level: u8,
+    pub fluid_level: u8,
     #[allow(dead_code)] // crate-only; read by tests/snapshot restore only
     pub(crate) fluid_falling: bool,
     #[allow(dead_code)] // crate-only; read by tests/snapshot restore only

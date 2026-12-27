@@ -46,6 +46,11 @@ pub mod ids {
     pub const PK_TAKE_ITEM_ACTOR: u64 = 0x11;
     pub const PK_MOVE_ACTOR_ABSOLUTE: u64 = 0x12;
     pub const PK_MOVE_PLAYER: u64 = 0x13;
+    /// RiderJump (legacy client-authoritative): LE f32
+    /// jump strength 0..1, sent on releasing a charged
+    /// horse jump. Lane 34 handles it beside the
+    /// auth-input charge release (deduped).
+    pub const PK_RIDER_JUMP: u64 = 0x14;
     pub const PK_UPDATE_BLOCK: u64 = 0x15;
     pub const PK_LEVEL_EVENT: u64 = 0x19;
     pub const PK_BLOCK_EVENT: u64 = 0x1A;
@@ -730,6 +735,9 @@ pub struct PlayerState {
     pub sprinting: bool,
     pub sneaking: bool,
     pub flying: bool,
+    /// Plugin-gated allow-flight override (player.allow_flight_change):
+    /// None = vanilla gamemode derivation (creative/spectator).
+    pub allow_flight_override: Option<bool>,
     /// Effective gamemode: 0 survival, 1 creative, 2 adventure, 3 spectator.
     pub gamemode: i32,
     pub op: bool,
@@ -761,6 +769,14 @@ pub struct PlayerState {
     /// metadata derive from this, never a hardcoded 0.6/1.8/1.0.
     pub dimensions: (f64, f64),
     pub build_platform: i32,
+    /// Client locale from the login ClientData JWT
+    /// `LanguageCode` claim (e.g. "en_US", "fa_IR"),
+    /// sanitised by `sanitize_locale`; empty = client
+    /// sent none / unusable value (unknown, never a
+    /// fabricated default). Bedrock has no mid-session
+    /// client-settings packet, so this only changes at
+    /// login (see server.rs `apply_player_locale`).
+    pub locale: String,
     pub skin: SkinClaims,
     pub last_auth_tick: u64,
     /// 072-animations pose state (metadata flags): without
@@ -795,6 +811,7 @@ impl Default for PlayerState {
             sprinting: false,
             sneaking: false,
             flying: false,
+            allow_flight_override: None,
             gamemode: 0,
             // Member by default: operator is granted only
             // from ops.txt / an explicit op-all opt-in at
@@ -817,6 +834,7 @@ impl Default for PlayerState {
             attr_overrides: velors_world::attributes::live::BedrockLiveAttributes::new(),
             dimensions: (0.6, 1.8),
             build_platform: 0,
+            locale: String::new(),
             skin: SkinClaims::default(),
             last_auth_tick: 0,
             use_flags: 0, blocking: false, sleeping: false,
@@ -3002,8 +3020,12 @@ fn player_state_abilities(
         operator: bedrock.operator,
         teleport: bedrock.teleport,
         invulnerable: bedrock.invulnerable,
-        flying: bedrock.flying,
-        allow_flight: bedrock.allow_flight,
+        flying: bedrock.no_clip
+            || (player.allow_flight_override
+                    .unwrap_or(bedrock.allow_flight)
+                && player.flying),
+        allow_flight: player.allow_flight_override
+            .unwrap_or(bedrock.allow_flight),
         infinite_resources: bedrock.infinite_resources,
         lightning: false,
         muted: false,
@@ -3043,7 +3065,9 @@ pub fn entity_metadata_bytes(player: &PlayerState, full: bool) -> Vec<u8> {
         player.gamemode,
     )
     .map(|mode| mode.rules());
-    if mode_rules.is_some_and(|rules| rules.can_fly) {
+    if player.allow_flight_override.unwrap_or(
+        mode_rules.is_some_and(|rules| rules.can_fly))
+    {
         flags |= 1 << 21;
     }
     if mode_rules.is_some_and(|rules| rules.invisible) {
@@ -4708,6 +4732,42 @@ pub fn block_entity_nbt_bytes(
             }
             w.list_start("sherds", 8, 0);
         }
+        FlowerPot => {
+            // Bedrock FlowerPot BE: PlantBlock is a block-state
+            // compound {name, states, version} (PocketMine tile
+            // FlowerPot addAdditionalSpawnData); empty pot sends
+            // no PlantBlock. Stored slot name is the canonical
+            // plant item id, which is also its block id.
+            if let Some(plant) = entity.slots.first()
+                .and_then(|s| s.as_ref()).filter(|s| !s.is_empty()) {
+                w.compound_start("PlantBlock");
+                w.string("name", &plant.name);
+                w.compound_start("states");
+                // Default plant states (age_bit/tip/...):
+                // an empty states compound is not a valid
+                // state for bamboo/saplings/propagules.
+                if let Some(def) =
+                    registry().blocks.get(&plant.name)
+                {
+                    for (key, value) in def.default_states() {
+                        match value {
+                            crate::registry::StateValue::Str(v) =>
+                                w.string(&key, &v),
+                            crate::registry::StateValue::Int(v)
+                                if key.ends_with("_bit")
+                                    || matches!(key.as_str(),
+                                        "tip" | "hanging") =>
+                                w.byte(&key, v as i8),
+                            crate::registry::StateValue::Int(v) =>
+                                w.int(&key, v as i32),
+                        }
+                    }
+                }
+                w.end();
+                w.int("version", 18168865);
+                w.end();
+            }
+        }
         Campfire => {
             for i in 0..4 {
                 if let Some(item) = entity.slots.get(i)
@@ -4797,6 +4857,141 @@ pub fn block_actor_data_packet(
     let nbt = block_entity_nbt_bytes(entity)?;
     Some(block_actor_data_packet_raw(
         (entity.pos.x, entity.pos.y, entity.pos.z), &nbt))
+}
+
+/// OpenSign (0x12F): UBlockPos + isFrontSide bool. Server ->
+/// client only; tells the client to open the sign text editor
+/// for that side. The client answers with a BlockActorData
+/// carrying the edited FrontText/BackText compound.
+pub fn open_sign_packet(pos: BlockPos, front: bool) -> Vec<u8> {
+    let mut w = pkt(PK_OPEN_SIGN);
+    w.block_pos(pos.0, pos.1, pos.2); // UBlockPos
+    w.bool(front);
+    w.finish()
+}
+
+/// One side's sign text: exactly 4 lines, each sanitised
+/// (control characters stripped, § formatting kept as typed
+/// on Bedrock) and capped at the vanilla 384-char line limit.
+pub type SignLines = [String; 4];
+
+pub(crate) fn sanitise_sign_line(line: &str) -> String {
+    line.chars()
+        .filter(|c| !c.is_control())
+        .take(384)
+        .collect()
+}
+
+fn sign_lines_from_text(text: &str) -> SignLines {
+    let mut lines: SignLines = Default::default();
+    for (slot, part) in lines.iter_mut()
+        .zip(text.split('\n'))
+    {
+        *slot = sanitise_sign_line(part.strip_suffix('\r')
+            .unwrap_or(part));
+    }
+    lines
+}
+
+/// Parsed client -> server BlockActorData sign edit. A side
+/// is `None` when the compound carried no text for it; the
+/// caller applies only the side it opened the editor for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignEditData {
+    pub pos: BlockPos,
+    pub front: Option<SignLines>,
+    pub back: Option<SignLines>,
+}
+
+fn nbt_string(tag: Option<&velors_core::nbt::Tag>)
+    -> Option<String>
+{
+    match tag {
+        Some(velors_core::nbt::Tag::String(s)) =>
+            s.to_string().ok(),
+        _ => None,
+    }
+}
+
+fn sign_side_lines(
+    root: &velors_core::nbt::Tag,
+    compound_key: &str,
+    legacy_prefix: &str,
+) -> Option<SignLines> {
+    if let Some(side) = root.get(compound_key) {
+        // Bedrock shape: FrontText/BackText { Text: "a\nb" }.
+        if let Some(text) = nbt_string(side.get("Text")) {
+            return Some(sign_lines_from_text(&text));
+        }
+        // Java-shaped messages list, if a client sends it.
+        if let Some(velors_core::nbt::Tag::List(items)) =
+            side.get("messages")
+        {
+            let mut lines: SignLines = Default::default();
+            for (slot, item) in lines.iter_mut().zip(items) {
+                if let Some(text) = nbt_string(Some(item)) {
+                    *slot = sanitise_sign_line(&text);
+                }
+            }
+            return Some(lines);
+        }
+        // Text1..Text4 inside the side compound.
+        let mut lines: SignLines = Default::default();
+        let mut any = false;
+        for (i, slot) in lines.iter_mut().enumerate() {
+            if let Some(text) = nbt_string(
+                side.get(&format!("Text{}", i + 1)))
+            {
+                *slot = sanitise_sign_line(&text);
+                any = true;
+            }
+        }
+        if any {
+            return Some(lines);
+        }
+    }
+    // Legacy flat Text1..Text4 (front) at the root.
+    let mut lines: SignLines = Default::default();
+    let mut any = false;
+    for (i, slot) in lines.iter_mut().enumerate() {
+        if let Some(text) = nbt_string(
+            root.get(&format!("{}{}", legacy_prefix, i + 1)))
+        {
+            *slot = sanitise_sign_line(&text);
+            any = true;
+        }
+    }
+    any.then_some(lines)
+}
+
+/// Parse a client BlockActorData payload (UBlockPos + network
+/// NBT) as a sign edit. `None` for a malformed position/NBT
+/// or a compound with no sign text on either side. Only the
+/// text is read: colour/glow/wax fields in the compound are
+/// never trusted from the client.
+pub fn parse_sign_edit_packet(payload: &[u8])
+    -> Option<SignEditData>
+{
+    let mut reader = Reader::new(payload);
+    let pos = reader.block_pos()?;
+    let nbt = &payload[reader.pos..];
+    if nbt.is_empty() || nbt.len() > 32_768 {
+        return None;
+    }
+    let (root, _used) = crate::config::persistence::nbt::read_network(
+        nbt,
+        velors_core::nbt::Limits {
+            max_bytes: 32_768,
+            max_nodes: 4_096,
+            max_depth: 32,
+        },
+    ).ok()?;
+    let front = sign_side_lines(&root, "FrontText", "Text");
+    let back = sign_side_lines(&root, "BackText", "BackText");
+    if front.is_none() && back.is_none() {
+        return None;
+    }
+    Some(SignEditData { pos, front, back })
 }
 
 /// Chunk-payload block-entity tail: concatenated network-NBT
@@ -5086,6 +5281,103 @@ pub fn remove_actor_packet(runtime_id: i64) -> Vec<u8> {
     let mut w = pkt(PK_REMOVE_ACTOR);
     w.varint(runtime_id);
     w.finish()
+}
+
+/// Runtime ids an outbound entity-scoped packet is *about*
+/// (lane07 vanish): the per-player hide filter in
+/// `Player::send_batch_shared` drops the packet for a viewer
+/// who hid any of these ids. Only packet shapes whose layout
+/// this file (or server.rs's inline builders, same shapes)
+/// actually emits are decoded; anything else returns
+/// `[None, None]` and is never filtered. Two slots because
+/// TakeItemActor (item + picker) and SetActorLink (vehicle +
+/// rider) name two entities — either one hidden hides the
+/// packet, since it would reveal the hidden one's position.
+/// PlayerSkin carries only a uuid, so it is not decoded: a
+/// skin update for a player absent from the viewer's player
+/// list renders nothing. LevelEvent/LevelSoundEvent carry a
+/// position, not an entity, and stay unfiltered (vanish is
+/// visual-entity hiding, not world-effect hiding).
+pub fn packet_entity_runtime_ids(
+    packet: &[u8],
+) -> [Option<i64>; 2] {
+    let none = [None, None];
+    let mut r = Reader::new(packet);
+    let Some((pid, _, _)) = r.packet_header() else {
+        return none;
+    };
+    let vu = |r: &mut Reader| {
+        r.varuint().and_then(|v| i64::try_from(v).ok())
+    };
+    match pid as u64 {
+        // Varint unique id first (== runtime id here).
+        PK_ADD_ACTOR | PK_REMOVE_ACTOR | PK_ADD_ITEM_ACTOR
+        | PK_ADD_PAINTING => [r.varint(), None],
+        // Varuint runtime id first.
+        PK_TAKE_ITEM_ACTOR => {
+            let item = vu(&mut r);
+            [item, vu(&mut r)]
+        }
+        PK_MOVE_ACTOR_ABSOLUTE | PK_MOVE_PLAYER
+        | PK_MOB_EFFECT | PK_UPDATE_ATTRIBUTES
+        | PK_MOB_EQUIPMENT | PK_MOB_ARMOR_EQUIPMENT
+        | PK_ACTOR_EVENT | PK_PLAYER_ACTION
+        | PK_SET_ACTOR_DATA | PK_SET_ACTOR_MOTION => {
+            [vu(&mut r), None]
+        }
+        // Varint vehicle, varint rider.
+        PK_SET_ACTOR_LINK => {
+            let vehicle = r.varint();
+            [vehicle, r.varint()]
+        }
+        // Varint action, then varuint runtime id.
+        PK_ANIMATE => {
+            let _ = r.varint();
+            [vu(&mut r), None]
+        }
+        // Varint gamemode, then varint runtime id.
+        PK_UPDATE_PLAYER_GAME_TYPE => {
+            let _ = r.varint();
+            [r.varint(), None]
+        }
+        // Uuid + username, then varuint runtime id.
+        PK_ADD_PLAYER => {
+            if r.uuid().is_none() || r.string().is_none() {
+                return none;
+            }
+            [vu(&mut r), None]
+        }
+        // Type byte + count; only the single-entry ADD form
+        // this server emits carries a runtime id (REMOVE is
+        // uuid-only and must reach viewers so a tab entry
+        // never strands).
+        PK_PLAYER_LIST => {
+            if r.u8() != Some(0) || r.varuint() != Some(1)
+                || r.uuid().is_none()
+            {
+                return none;
+            }
+            [r.varint(), None]
+        }
+        _ => none,
+    }
+}
+
+/// Is `packet` about an entity in `hidden` (lane07 vanish)?
+/// The viewer's own runtime id is never filtered: a plugin
+/// cannot hide a player from themselves (the applier refuses
+/// it too; this is the choke-point backstop so a stray entry
+/// can never blank the local player).
+pub fn packet_hidden_from(
+    packet: &[u8],
+    hidden: &std::collections::HashSet<i64>,
+    own_runtime_id: i64,
+) -> bool {
+    if hidden.is_empty() {
+        return false;
+    }
+    packet_entity_runtime_ids(packet).into_iter().flatten()
+        .any(|id| id != own_runtime_id && hidden.contains(&id))
 }
 
 pub fn add_actor_packet(entity: &ActorState) -> Vec<u8> {
@@ -6825,6 +7117,9 @@ pub struct LoginInfo {
     pub waterdog_ip: Option<String>,
     pub skin: SkinClaims,
     pub build_platform: i32,
+    /// ClientData `LanguageCode`, sanitised; empty =
+    /// absent/unusable.
+    pub locale: String,
 }
 
 pub fn uuid_to_string(u: &[u8; 16]) -> String {
@@ -7093,6 +7388,37 @@ fn skin_claims_from_json(claims: &Json) -> SkinClaims {
     }
 }
 
+/// Sanitise a client-reported locale (`LanguageCode`):
+/// verbatim when it is a short BCP-47-ish tag
+/// (`en_US`, `fa_IR`, `zh_Hans_CN`, `es-419`), empty
+/// otherwise. The claim is attacker-controlled and lands
+/// in plugin snapshots/logs, so length and charset are
+/// bounded here, at the single parse owner; an unusable
+/// value reads as unknown, never a guessed default.
+pub fn sanitize_locale(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 32 {
+        return String::new();
+    }
+    let mut parts = raw.split(['_', '-']);
+    let Some(lang) = parts.next() else {
+        return String::new();
+    };
+    if !(2..=3).contains(&lang.len())
+        || !lang.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return String::new();
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 8
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return String::new();
+        }
+    }
+    raw.to_string()
+}
+
 /// Parse Login payload (after packet id). Never fails: like Python, any
 /// malformation falls back to username "Player" + offline uuid5.
 pub fn parse_login(payload: &[u8]) -> LoginInfo {
@@ -7105,6 +7431,7 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
         waterdog_ip: None,
         skin: SkinClaims::default(),
         build_platform: 0,
+        locale: String::new(),
     };
     let mut player_uuid: Option<[u8; 16]> = None;
     if payload.len() >= 4 {
@@ -7204,6 +7531,12 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
                                     extra_str("Waterdog_XUID");
                                 info.waterdog_ip =
                                     extra_str("Waterdog_IP");
+                                info.locale = sanitize_locale(
+                                    &claims.get("LanguageCode")
+                                        .and_then(|v| {
+                                            v.as_bedrock_str()
+                                        })
+                                        .unwrap_or_default());
                             }
                         }
                     }
@@ -7469,6 +7802,391 @@ pub fn parse_interact(payload: &[u8]) -> ParseResult<Interact> {
     };
     rd_finish(&r, "Interact")?;
     Ok(Interact { action, target_runtime_id, position })
+}
+
+/// BookEdit (0x61) in protocol 766 (gophertunnel
+/// `packet/book_edit.go` at p766): action byte, inventory
+/// slot byte, page byte, secondary page byte, then text,
+/// photo name, title, author and xuid strings. Every field
+/// is always on the wire; which ones carry meaning depends
+/// on the action (text/photo for replace+add, title/author
+/// for sign, secondary page for swap). The slot-first
+/// varint form is a later protocol, not 766.
+pub const BOOK_ACTION_REPLACE_PAGE: u8 = 0;
+pub const BOOK_ACTION_ADD_PAGE: u8 = 1;
+pub const BOOK_ACTION_DELETE_PAGE: u8 = 2;
+pub const BOOK_ACTION_SWAP_PAGES: u8 = 3;
+pub const BOOK_ACTION_SIGN: u8 = 4;
+/// Vanilla Bedrock book limits (Minecraft Wiki, Book and
+/// Quill): 50 pages, 256 characters per page, 16-character
+/// signing title. Author has no wiki-stated cap; 64 is this
+/// server's anti-book-bomb bound, not a vanilla claim.
+pub const BOOK_MAX_PAGES: usize = 50;
+pub const BOOK_MAX_PAGE_CHARS: usize = 256;
+pub const BOOK_MAX_TITLE_CHARS: usize = 16;
+pub const BOOK_MAX_AUTHOR_CHARS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookEdit {
+    pub action: u8,
+    pub slot: u8,
+    pub page: u8,
+    pub secondary_page: u8,
+    pub text: String,
+    pub photo_name: String,
+    pub title: String,
+    pub author: String,
+    pub xuid: String,
+}
+
+pub fn parse_book_edit(payload: &[u8]) -> ParseResult<BookEdit> {
+    let mut r = Reader::new(payload);
+    let out = BookEdit {
+        action: rd_u8(&mut r)?,
+        slot: rd_u8(&mut r)?,
+        page: rd_u8(&mut r)?,
+        secondary_page: rd_u8(&mut r)?,
+        text: rd_string(&mut r)?,
+        photo_name: rd_string(&mut r)?,
+        title: rd_string(&mut r)?,
+        author: rd_string(&mut r)?,
+        xuid: rd_string(&mut r)?,
+    };
+    if out.action > BOOK_ACTION_SIGN {
+        return Err(format!(
+            "bad BookEdit action {}", out.action));
+    }
+    // Book-bomb bound at the parser: a real 766 client sends
+    // at most a 256-char page and short signing fields, so
+    // anything far past that is not a book edit to apply.
+    if out.text.len() > 4096
+        || out.photo_name.len() > 512
+        || out.title.len() > 512
+        || out.author.len() > 512
+        || out.xuid.len() > 512
+    {
+        return Err("BookEdit field too long".to_string());
+    }
+    rd_finish(&r, "BookEdit")?;
+    Ok(out)
+}
+
+/// Book contents as stored in Bedrock item NBT: `pages` is a
+/// list of compounds each holding a `text` string; a signed
+/// (written) book adds `title`, `author`, `xuid` strings and
+/// a `generation` int (0 original, 1 copy, 2 copy of copy,
+/// 3 tattered).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BookData {
+    pub pages: Vec<String>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub xuid: Option<String>,
+    pub generation: i32,
+}
+
+pub fn book_pages_valid(pages: &[String]) -> bool {
+    pages.len() <= BOOK_MAX_PAGES
+        && pages.iter().all(|p| {
+            p.chars().count() <= BOOK_MAX_PAGE_CHARS
+        })
+}
+
+/// Apply one BookEdit action to the current pages. `None`
+/// = the edit is not one vanilla would accept (page out of
+/// range, page cap, overlong page text); the caller
+/// discards it and resyncs. Replace at `page == len`
+/// appends: a fresh book's first typed page arrives as a
+/// replace of page 0 while the server NBT still has no
+/// pages. Sign leaves the pages untouched (the caller
+/// validates the whole book before signing it).
+pub fn apply_book_edit_pages(
+    pages: &[String], edit: &BookEdit,
+) -> Option<Vec<String>> {
+    let page = edit.page as usize;
+    let text_ok = edit.text.chars().count()
+        <= BOOK_MAX_PAGE_CHARS;
+    let mut out = pages.to_vec();
+    match edit.action {
+        BOOK_ACTION_REPLACE_PAGE => {
+            if !text_ok || page > out.len()
+                || page >= BOOK_MAX_PAGES
+            {
+                return None;
+            }
+            if page == out.len() {
+                out.push(edit.text.clone());
+            } else {
+                out[page] = edit.text.clone();
+            }
+        }
+        BOOK_ACTION_ADD_PAGE => {
+            if !text_ok || page > out.len()
+                || out.len() >= BOOK_MAX_PAGES
+            {
+                return None;
+            }
+            out.insert(page, edit.text.clone());
+        }
+        BOOK_ACTION_DELETE_PAGE => {
+            if page >= out.len() {
+                return None;
+            }
+            out.remove(page);
+        }
+        BOOK_ACTION_SWAP_PAGES => {
+            let other = edit.secondary_page as usize;
+            if page >= out.len() || other >= out.len() {
+                return None;
+            }
+            out.swap(page, other);
+        }
+        BOOK_ACTION_SIGN => {}
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn book_nbt_root(
+    bytes: &[u8],
+) -> Option<velors_core::nbt::NamedTag> {
+    let (root, used) = velors_core::nbt::read_bedrock_named(
+        bytes,
+        velors_core::nbt::Limits {
+            max_bytes: bytes.len(),
+            max_nodes: bytes.len() + 1,
+            max_depth: 32,
+        },
+    )
+    .ok()?;
+    if used != bytes.len()
+        || !matches!(
+            root.tag, velors_core::nbt::Tag::Compound(_))
+    {
+        velors_core::nbt::discard_tag(root.tag);
+        return None;
+    }
+    Some(root)
+}
+
+/// Read the book fields out of a stack's item NBT. Absent or
+/// malformed NBT reads as a blank book (the edit path then
+/// rewrites it; `book_nbt_bytes` refuses to flatten a
+/// malformed compound, so nothing else is silently lost).
+/// Page entries are compounds with `text`; bare string
+/// entries (Java-shaped/plugin-made) are also read.
+pub fn book_data_from_nbt(nbt: Option<&[u8]>) -> BookData {
+    let Some(bytes) = nbt.filter(|b| !b.is_empty()) else {
+        return BookData::default();
+    };
+    let Some(root) = book_nbt_root(bytes) else {
+        return BookData::default();
+    };
+    let mut data = BookData::default();
+    if let Some(pages) = root.tag.get("pages")
+        .and_then(|t| t.as_list())
+    {
+        data.pages = pages.iter().map(|entry| {
+            entry.get("text")
+                .and_then(|t| t.as_string())
+                .or_else(|| entry.as_string())
+                .unwrap_or_default()
+        }).collect();
+    }
+    data.title = root.tag.get("title")
+        .and_then(|t| t.as_string());
+    data.author = root.tag.get("author")
+        .and_then(|t| t.as_string());
+    data.xuid = root.tag.get("xuid")
+        .and_then(|t| t.as_string());
+    data.generation = root.tag.get("generation")
+        .and_then(|t| t.as_i64())
+        .map(|g| g.clamp(0, 3) as i32)
+        .unwrap_or(0);
+    velors_core::nbt::discard_tag(root.tag);
+    data
+}
+
+/// Serialize book fields back into item NBT, preserving
+/// every other root entry the stack already carried
+/// (custom name, enchants, lore, plugin NBT). Signing
+/// writes title/author/xuid/generation; an unsigned edit
+/// strips those four so a writable book never carries a
+/// stale signature. `None` = existing NBT is malformed
+/// (refuse rather than flatten it) or the result would
+/// pass the 64KiB item-NBT bound. An unsigned blank book
+/// with nothing else on it returns `Some(empty)`: the
+/// canonical no-NBT form, which the caller stores as
+/// `None` (distinct from the `None` refusal above).
+pub fn book_nbt_bytes(
+    existing: Option<&[u8]>, data: &BookData, signed: bool,
+) -> Option<Vec<u8>> {
+    use velors_core::nbt::Tag;
+    let mut root = match existing.filter(|b| !b.is_empty()) {
+        Some(bytes) => book_nbt_root(bytes)?,
+        None => velors_core::nbt::NamedTag {
+            name: "".into(),
+            tag: Tag::compound([] as [(&str, Tag); 0]),
+        },
+    };
+    let Tag::Compound(map) = &mut root.tag else {
+        velors_core::nbt::discard_tag(root.tag);
+        return None;
+    };
+    for key in ["pages", "title", "author", "xuid",
+                "generation"] {
+        map.remove(
+            &velors_core::nbt::JavaString::from(key));
+    }
+    if !signed && data.pages.is_empty() && map.is_empty() {
+        velors_core::nbt::discard_tag(root.tag);
+        return Some(Vec::new());
+    }
+    map.insert("pages".into(), Tag::List(
+        data.pages.iter().map(|text| Tag::compound([
+            ("text", Tag::string(text)),
+        ])).collect()));
+    if signed {
+        map.insert("title".into(), Tag::string(
+            data.title.as_deref().unwrap_or_default()));
+        map.insert("author".into(), Tag::string(
+            data.author.as_deref().unwrap_or_default()));
+        if let Some(xuid) = data.xuid.as_deref()
+            .filter(|x| !x.is_empty())
+        {
+            map.insert("xuid".into(), Tag::string(xuid));
+        }
+        map.insert("generation".into(),
+            Tag::Int(data.generation.clamp(0, 3)));
+    }
+    let out = velors_core::nbt::write_bedrock_named(
+        &root,
+        velors_core::nbt::Limits {
+            max_bytes: 65_536,
+            max_nodes: usize::MAX,
+            max_depth: 129,
+        },
+    )
+    .ok();
+    velors_core::nbt::discard_tag(root.tag);
+    out
+}
+
+#[cfg(test)]
+mod book_edit_tests {
+    use super::*;
+
+    fn payload(edit: &BookEdit) -> Vec<u8> {
+        let mut out = vec![
+            edit.action, edit.slot, edit.page,
+            edit.secondary_page];
+        for s in [&edit.text, &edit.photo_name, &edit.title,
+                  &edit.author, &edit.xuid] {
+            assert!(s.len() < 128);
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        out
+    }
+
+    fn edit(action: u8, page: u8, text: &str) -> BookEdit {
+        BookEdit {
+            action, slot: 2, page, secondary_page: 0,
+            text: text.to_string(), photo_name: String::new(),
+            title: String::new(), author: String::new(),
+            xuid: String::new(),
+        }
+    }
+
+    #[test]
+    fn parse_book_edit_766_layout() {
+        let mut sign = edit(BOOK_ACTION_SIGN, 0, "");
+        sign.title = "Tale".into();
+        sign.author = "Zuri".into();
+        sign.xuid = "123".into();
+        assert_eq!(parse_book_edit(&payload(&sign)).unwrap(),
+                   sign);
+        let mut bad = payload(&sign);
+        bad[0] = 5;
+        assert!(parse_book_edit(&bad).is_err());
+        let mut trailing = payload(&sign);
+        trailing.push(0);
+        assert!(parse_book_edit(&trailing).is_err());
+    }
+
+    #[test]
+    fn apply_book_edit_pages_actions() {
+        // First typed page of a fresh book: replace page 0
+        // with no server pages yet appends.
+        let pages = apply_book_edit_pages(
+            &[], &edit(BOOK_ACTION_REPLACE_PAGE, 0, "one"))
+            .unwrap();
+        assert_eq!(pages, ["one"]);
+        let pages = apply_book_edit_pages(
+            &pages, &edit(BOOK_ACTION_ADD_PAGE, 0, "zero"))
+            .unwrap();
+        assert_eq!(pages, ["zero", "one"]);
+        let mut swap = edit(BOOK_ACTION_SWAP_PAGES, 0, "");
+        swap.secondary_page = 1;
+        let pages = apply_book_edit_pages(&pages, &swap)
+            .unwrap();
+        assert_eq!(pages, ["one", "zero"]);
+        let pages = apply_book_edit_pages(
+            &pages, &edit(BOOK_ACTION_DELETE_PAGE, 1, ""))
+            .unwrap();
+        assert_eq!(pages, ["one"]);
+        // Out-of-range and overlong edits are refused.
+        assert!(apply_book_edit_pages(
+            &pages, &edit(BOOK_ACTION_DELETE_PAGE, 1, ""))
+            .is_none());
+        assert!(apply_book_edit_pages(
+            &pages, &edit(BOOK_ACTION_REPLACE_PAGE, 5, "x"))
+            .is_none());
+        let long = "x".repeat(BOOK_MAX_PAGE_CHARS + 1);
+        assert!(apply_book_edit_pages(
+            &pages, &edit(BOOK_ACTION_REPLACE_PAGE, 0, &long))
+            .is_none());
+        let full: Vec<String> = (0..BOOK_MAX_PAGES)
+            .map(|_| String::new()).collect();
+        assert!(apply_book_edit_pages(
+            &full, &edit(BOOK_ACTION_ADD_PAGE, 0, "x"))
+            .is_none());
+    }
+
+    #[test]
+    fn book_nbt_round_trip_and_signing() {
+        let data = BookData {
+            pages: vec!["one".into(), "two".into()],
+            ..Default::default()
+        };
+        let bytes = book_nbt_bytes(None, &data, false)
+            .unwrap();
+        assert_eq!(book_data_from_nbt(Some(&bytes)), data);
+        // Signing adds title/author/xuid/generation and
+        // keeps the pages; an unsigned rewrite strips them.
+        let signed = BookData {
+            title: Some("Tale".into()),
+            author: Some("Zuri".into()),
+            xuid: Some("123".into()),
+            generation: 0,
+            ..data.clone()
+        };
+        let bytes = book_nbt_bytes(
+            Some(&bytes), &signed, true).unwrap();
+        assert_eq!(book_data_from_nbt(Some(&bytes)), signed);
+        let bytes = book_nbt_bytes(
+            Some(&bytes), &data, false).unwrap();
+        assert_eq!(book_data_from_nbt(Some(&bytes)), data);
+        // Blank unsigned book = no NBT; malformed existing
+        // NBT is refused, never flattened.
+        assert_eq!(book_nbt_bytes(
+            None, &BookData::default(), false),
+            Some(Vec::new()));
+        assert_eq!(book_nbt_bytes(
+            Some(&[0x0a, 0x00]), &data, false), None);
+        assert_eq!(book_data_from_nbt(Some(&[0x0a, 0x00])),
+                   BookData::default());
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -10185,7 +10903,7 @@ mod tests {
         let auth_claims = r#"{"xname":"Steve","xid":"123456789","leguuid":"12345678-1234-5678-1234-567812345678"}"#;
         let auth_jwt = format!("{}.{}.sig", b64url(b"{\"alg\":\"none\"}"), b64url(auth_claims.as_bytes()));
         let auth_json = format!("{{\"chain\":[\"{}\"]}}", auth_jwt);
-        let client_claims = r#"{"DeviceOS":7,"SkinId":"Standard_Custom","ArmSize":"slim"}"#;
+        let client_claims = r#"{"DeviceOS":7,"SkinId":"Standard_Custom","ArmSize":"slim","LanguageCode":"fa_IR"}"#;
         let client_jwt = format!("{}.{}.sig", b64url(b"{\"alg\":\"none\"}"), b64url(client_claims.as_bytes()));
         let mut blob = Vec::new();
         blob.extend_from_slice(&(auth_json.len() as u32).to_le_bytes());
@@ -10203,12 +10921,23 @@ mod tests {
         assert_eq!(uuid_to_string(&info.uuid), "12345678-1234-5678-1234-567812345678");
         assert_eq!(info.build_platform, 7);
         assert_eq!(info.skin.arm_size, "slim");
+        assert_eq!(info.locale, "fa_IR");
         // Fallback on garbage.
         let info = parse_login(&[0, 1]);
+        assert_eq!(info.locale, "");
         assert_eq!(info.username, "Player");
         assert_eq!(info.uuid, uuid5_oid("offline:Player"));
         // Python: uuid.uuid5(uuid.NAMESPACE_OID, "offline:Player")
         assert_eq!(uuid_to_string(&info.uuid), "6746009b-ea8a-57ee-b197-f56c747e8a76");
+        // Locale sanitiser: real tags verbatim, hostile /
+        // malformed claims read as unknown.
+        assert_eq!(sanitize_locale("en_US"), "en_US");
+        assert_eq!(sanitize_locale(" zh_Hans_CN "), "zh_Hans_CN");
+        assert_eq!(sanitize_locale("es-419"), "es-419");
+        assert_eq!(sanitize_locale(""), "");
+        assert_eq!(sanitize_locale("en US"), "");
+        assert_eq!(sanitize_locale("en_US;rm"), "");
+        assert_eq!(sanitize_locale(&"a".repeat(64)), "");
     }
 
     #[test]
@@ -11143,6 +11872,37 @@ mod tests {
             block_entity_nbt_bytes(&chest).unwrap().len()
             + block_entity_nbt_bytes(&ender).unwrap().len());
         assert_eq!(tail[0], 0x0A);
+    }
+
+    #[test]
+    fn sign_edit_packet_round_trip() {
+        use crate::containers::{
+            BlockEntity, BlockPos, ContainerKind};
+        // OpenSign: id 0x12F varuint (0xAF 0x02), UBlockPos,
+        // front bool.
+        let pkt = open_sign_packet((1, 64, -2), true);
+        assert_eq!(pkt, vec![0xAF, 0x02, 0x02, 0x40, 0x03, 1]);
+        assert_eq!(open_sign_packet((1, 64, -2), false)[5], 0);
+        // Client answer: BlockActorData payload built from the
+        // same BE NBT the server sends parses back to both
+        // sides' lines.
+        let mut sign = BlockEntity::new(ContainerKind::Sign,
+            BlockPos::new(0, 1, 64, -2));
+        sign.sign_lines = ["hello".into(), "§aworld".into(),
+                           "".into(), "four".into()];
+        sign.sign_back_lines = ["back".into(), "".into(),
+                                "".into(), "".into()];
+        let full = block_actor_data_packet(&sign).unwrap();
+        let parsed = parse_sign_edit_packet(&full[1..])
+            .expect("sign edit parses");
+        assert_eq!(parsed.pos, (1, 64, -2));
+        assert_eq!(parsed.front.as_ref().unwrap(),
+                   &sign.sign_lines);
+        assert_eq!(parsed.back.as_ref().unwrap(),
+                   &sign.sign_back_lines);
+        // Malformed / textless compounds refuse.
+        assert!(parse_sign_edit_packet(&[]).is_none());
+        assert!(parse_sign_edit_packet(&full[1..4]).is_none());
     }
 
     #[test]
@@ -14632,6 +15392,45 @@ mod tests {
                  0x00, 0x00, 0x80, 0x42, 0, 0, 0, 0,
                  0, 64, 0]);
         assert_eq!(remove_actor_packet(42), vec![0x0E, 84]);
+        // Lane07 vanish: entity-scoped packets name their
+        // runtime id(s); world packets name none.
+        assert_eq!(packet_entity_runtime_ids(
+            &remove_actor_packet(42)), [Some(42), None]);
+        assert_eq!(packet_entity_runtime_ids(
+            &move_actor_absolute_raw(
+                42, (0.0, 64.0, 0.0), true, 0.0, 0.0, 0.0)),
+            [Some(42), None]);
+        assert_eq!(packet_entity_runtime_ids(
+            &take_item_actor_packet(9, 42)),
+            [Some(9), Some(42)]);
+        assert_eq!(packet_entity_runtime_ids(
+            &set_actor_link_packet(42, 7, 1)),
+            [Some(7), Some(42)]);
+        assert_eq!(packet_entity_runtime_ids(
+            &animate_packet(42, 1, 0.0)), [Some(42), None]);
+        let p = sample_player();
+        assert_eq!(packet_entity_runtime_ids(
+            &add_player_packet(&p)),
+            [Some(p.runtime_id), None]);
+        assert_eq!(packet_entity_runtime_ids(
+            &player_list_packet(&p)),
+            [Some(p.runtime_id), None]);
+        // REMOVE list entries are uuid-only: never filtered,
+        // so a tab entry cannot strand.
+        assert_eq!(packet_entity_runtime_ids(
+            &player_list_remove_packet(&p.uuid)),
+            [None, None]);
+        assert_eq!(packet_entity_runtime_ids(
+            &set_time_packet(1000)), [None, None]);
+        let hidden: std::collections::HashSet<i64> =
+            [42].into_iter().collect();
+        assert!(packet_hidden_from(
+            &remove_actor_packet(42), &hidden, 7));
+        // Own runtime id is never filtered.
+        assert!(!packet_hidden_from(
+            &remove_actor_packet(42), &hidden, 42));
+        assert!(!packet_hidden_from(
+            &remove_actor_packet(43), &hidden, 7));
         assert_eq!(actor_event_packet(42, 3, -1),
                    vec![0x1B, 42, 3, 1]);
         assert_eq!(player_action_packet(42, 1, (1, 64, -2), 0),

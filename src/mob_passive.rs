@@ -2034,9 +2034,32 @@ pub fn saved_sheep_color(value: Option<i64>) -> u8 {
         .unwrap_or(0)
 }
 
+/// Which block a sheep eats (`EatBlockGoal`): the grass
+/// block below wins; otherwise short/tall grass or a fern
+/// at its feet. Anything else is returned as-is (not edible,
+/// so no eat starts / an interrupted eat does not finish).
+/// The facade caller used to pass only `block_below`, so a
+/// sheep standing in tall grass on dirt never ate it.
+pub fn sheep_edible_block<'a>(block_below: &'a str,
+                              block_at_feet: &'a str) -> &'a str {
+    if block_below == "minecraft:grass_block" {
+        block_below
+    } else if matches!(block_at_feet, "minecraft:short_grass"
+                       | "minecraft:tall_grass"
+                       | "minecraft:fern"
+                       | "minecraft:large_fern") {
+        block_at_feet
+    } else {
+        block_below
+    }
+}
+
 /// `EatBlockGoal`: sheep eats grass/tall grass, regrows wool.
 /// Timer 40 ticks; eating turns grass block to dirt (coordinator
-/// applies block change), baby sheep grow faster.
+/// applies block change), baby sheep grow faster. Start
+/// cadence (vanilla `canUse` random gate) lives in the
+/// species-tick caller, not here, so this stays the pure
+/// 40-tick eat state machine.
 pub fn sheep_eat_block_tick(
     state: &mut AnimalState, block_below: &str, events: &mut Vec<PassiveEvent>,
 ) -> bool {
@@ -5361,7 +5384,27 @@ pub fn tick_passive_species(
             }
         }
         Species::Sheep => {
-            sheep_eat_block_tick(state, input.block_below, &mut events);
+            // EatBlockGoal: panic interrupts the eat (the
+            // goal stops, no regrow); a fresh eat starts
+            // only on the vanilla canUse roll
+            // (nextInt(reducedTickDelay(baby ? 10 : 1000))
+            // == 0), not instantly every 40 ticks on grass
+            // -- the old unconditional start turned fields
+            // to dirt in a continuous eat loop. A running
+            // eat always counts down.
+            if state.panicking {
+                state.eat_block_timer = 0;
+            } else if state.eat_block_timer > 0
+                || rng.next_int(crate::mob_ai::
+                    reduced_tick_delay(
+                        if state.is_baby() { 10 } else { 1000 }))
+                    == 0
+            {
+                sheep_eat_block_tick(state,
+                    sheep_edible_block(input.block_below,
+                                       input.block_at_feet),
+                    &mut events);
+            }
         }
         Species::Cod | Species::Salmon | Species::TropicalFish
         | Species::Pufferfish | Species::Tadpole => {
@@ -10145,6 +10188,21 @@ mod tests_bh_sheep_eat_block_recheck {
         // Swapping to another edible plant still finishes.
         let (st, _ev, done) = run("minecraft:tall_grass");
         assert!(done && !st.sheared);
+        // Edible-block choice: grass below wins, else the
+        // plant at the feet (tall grass on dirt was never
+        // eaten when only block_below was passed).
+        assert_eq!(sheep_edible_block("minecraft:grass_block",
+                                      "minecraft:tall_grass"),
+                   "minecraft:grass_block");
+        assert_eq!(sheep_edible_block("minecraft:dirt",
+                                      "minecraft:tall_grass"),
+                   "minecraft:tall_grass");
+        assert_eq!(sheep_edible_block("minecraft:dirt",
+                                      "minecraft:fern"),
+                   "minecraft:fern");
+        assert_eq!(sheep_edible_block("minecraft:stone",
+                                      "minecraft:air"),
+                   "minecraft:stone");
         // A non-edible block never starts an eat.
         let mut st = AnimalState::default();
         let mut ev = Vec::new();

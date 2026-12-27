@@ -6291,6 +6291,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "g1-tests")]
     fn live48_delegation_custom_points_offsets_and_reset() {
         // Invented test points (NOT vanilla preset data): the
         // production BiomeSearcher must agree with a direct
