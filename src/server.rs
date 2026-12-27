@@ -3558,6 +3558,265 @@ mod chunk_unload_tests {
     }
 }
 
+#[cfg(test)]
+mod weather_tests {
+    use super::{
+        advance_weather_timers, normalize_weather_name,
+        normalized_weather_name, parse_kv_timer,
+        sample_weather_duration, weather_level_events,
+        weather_name_for, weather_parameters_for_kind,
+        world_state_from_kv,
+    };
+
+    fn timers(
+        raining: bool, thundering: bool, clear: i32,
+        rain: i32, thunder: i32,
+    ) -> (bool, bool, i32, i32, i32) {
+        (raining, thundering, clear, rain, thunder)
+    }
+
+    fn step(
+        state: &mut (bool, bool, i32, i32, i32),
+        seed: u64,
+    ) -> &'static str {
+        let (raining, thundering, clear, rain, thunder) = state;
+        let mut rng = crate::entities::Rng::new(seed);
+        advance_weather_timers(
+            raining, thundering, clear, rain, thunder, &mut rng,
+        )
+    }
+
+    #[test]
+    fn weather_names_and_aliases_are_canonical() {
+        assert_eq!(weather_name_for(false, false), "clear");
+        // Vanilla isThundering() requires rain; a hidden
+        // thundering flag stays effective clear.
+        assert_eq!(weather_name_for(false, true), "clear");
+        assert_eq!(weather_name_for(true, false), "rain");
+        assert_eq!(weather_name_for(true, true), "thunder");
+
+        for (raw, want) in [
+            ("clear", "clear"), (" sunny ", "clear"),
+            ("SUN", "clear"), ("rain", "rain"),
+            ("Raining", "rain"), ("thunder", "thunder"),
+            ("ThunderStorm", "thunder"), (" storm ", "thunder"),
+        ] {
+            assert_eq!(normalized_weather_name(raw), Some(want), "{raw}");
+            assert_eq!(normalize_weather_name(raw), want, "{raw}");
+        }
+        assert_eq!(normalized_weather_name("snow"), None);
+        assert_eq!(normalized_weather_name(""), None);
+        // Commands/plugins reject unknown names before this
+        // low-level fallback; unknown maps to clear.
+        assert_eq!(normalize_weather_name("snow"), "clear");
+    }
+
+    #[test]
+    fn weather_command_parameters_match_vanilla_and_clamp() {
+        assert_eq!(
+            weather_parameters_for_kind("clear", 100),
+            (100, 0, false, false));
+        assert_eq!(
+            weather_parameters_for_kind("sunny", 0),
+            (0, 0, false, false));
+        assert_eq!(
+            weather_parameters_for_kind("rain", 200),
+            (0, 200, true, false));
+        assert_eq!(
+            weather_parameters_for_kind("thunder", 300),
+            (0, 300, true, true));
+        assert_eq!(
+            weather_parameters_for_kind("clear", -7),
+            (0, 0, false, false));
+        assert_eq!(
+            weather_parameters_for_kind("rain", -7),
+            (0, 0, true, false));
+        assert_eq!(
+            weather_parameters_for_kind("clear", i32::MAX),
+            (i32::MAX, 0, false, false));
+    }
+
+    #[test]
+    fn weather_level_events_follow_bedrock_ids() {
+        assert_eq!(
+            weather_level_events("clear", "rain"),
+            vec![(3001, 10000)]);
+        assert_eq!(
+            weather_level_events("rain", "thunder"),
+            vec![(3002, 10000)]);
+        assert_eq!(
+            weather_level_events("clear", "thunder"),
+            vec![(3001, 10000), (3002, 10000)]);
+        assert_eq!(
+            weather_level_events("rain", "clear"),
+            vec![(3003, 0)]);
+        assert_eq!(
+            weather_level_events("thunder", "rain"),
+            vec![(3004, 0)]);
+        assert_eq!(
+            weather_level_events("thunder", "clear"),
+            vec![(3003, 0), (3004, 0)]);
+        assert!(weather_level_events("rain", "rain").is_empty());
+        assert!(weather_level_events("clear", "clear").is_empty());
+    }
+
+    #[test]
+    fn weather_duration_sampling_is_inclusive_vanilla_range() {
+        let mut sampled =
+            crate::entities::Rng::new(0x5eed_2026_1214);
+        let mut expected =
+            crate::entities::Rng::new(0x5eed_2026_1214);
+        for _ in 0..200 {
+            let rain =
+                sample_weather_duration(&mut sampled, "rain");
+            assert!((12_000..=24_000).contains(&rain));
+            assert_eq!(
+                rain, expected.randint(12_000, 24_000));
+            let thunder =
+                sample_weather_duration(&mut sampled, "thunder");
+            assert!((3_600..=15_600).contains(&thunder));
+            assert_eq!(
+                thunder, expected.randint(3_600, 15_600));
+            let clear =
+                sample_weather_duration(&mut sampled, "clear");
+            assert!((12_000..=180_000).contains(&clear));
+            assert_eq!(
+                clear, expected.randint(12_000, 180_000));
+        }
+    }
+
+    #[test]
+    fn fresh_weather_timers_sample_delays_then_toggle() {
+        let mut s = timers(false, false, 0, 0, 0);
+        assert_eq!(step(&mut s, 1), "clear");
+        assert!(!s.0 && !s.1);
+        assert!((12_000..=180_000).contains(&s.3));
+        assert!((12_000..=180_000).contains(&s.4));
+        // Negative hostile timers clamp to 0 and resample delays
+        // rather than toggling or wrapping.
+        let mut hostile = timers(false, false, -9, -5, -1);
+        assert_eq!(step(&mut hostile, 2), "clear");
+        assert!(!hostile.0 && !hostile.1);
+        assert!((12_000..=180_000).contains(&hostile.3));
+        assert!((12_000..=180_000).contains(&hostile.4));
+
+        let mut due = timers(false, false, 0, 1, 1);
+        assert_eq!(step(&mut due, 3), "thunder");
+        assert!(due.0 && due.1);
+        assert_eq!((due.2, due.3, due.4), (0, 0, 0));
+        // Next tick samples fresh durations for the active
+        // rain + thunder state.
+        assert_eq!(step(&mut due, 4), "thunder");
+        assert!(due.0 && due.1);
+        assert!((12_000..=24_000).contains(&due.3));
+        assert!((3_600..=15_600).contains(&due.4));
+    }
+
+    #[test]
+    fn hidden_thunder_and_rain_toggle_independently() {
+        // thundering without rain is effective clear.
+        let mut hidden = timers(false, true, 0, 2, 9);
+        assert_eq!(step(&mut hidden, 5), "clear");
+        assert!(!hidden.0 && hidden.1);
+        assert_eq!((hidden.3, hidden.4), (1, 8));
+        // Both timers reach 0 on the same tick: each flag
+        // toggles independently, so rain starts and hidden
+        // thunder ends -> rain.
+        let mut both = timers(false, true, 0, 1, 1);
+        assert_eq!(step(&mut both, 6), "rain");
+        assert!(both.0 && !both.1);
+        // Rain ending while thunder stays hidden on its timer.
+        let mut ending = timers(true, false, 0, 1, 50);
+        assert_eq!(step(&mut ending, 7), "clear");
+        assert!(!ending.0 && !ending.1);
+        assert_eq!((ending.3, ending.4), (0, 49));
+    }
+
+    #[test]
+    fn clear_weather_time_counts_down_then_flips_both_flags() {
+        let mut s = timers(true, true, 2, 0, 0);
+        // First tick: force clear, timers set 0/1 from the
+        // pre-clear flags.
+        assert_eq!(step(&mut s, 8), "clear");
+        assert_eq!(s, (false, false, 1, 0, 0));
+        // Second tick schedules 1-tick timers while forcing clear.
+        assert_eq!(step(&mut s, 9), "clear");
+        assert_eq!(s, (false, false, 0, 1, 1));
+        // First tick after clearWeatherTime hits 0: both
+        // timers expire together and flip both flags -> thunder.
+        assert_eq!(step(&mut s, 10), "thunder");
+        assert!(s.0 && s.1);
+
+        // clearWeatherTime already clear: resets both timers
+        // to 1 and clears flags.
+        let mut from_clear = timers(false, false, 1, 42, 43);
+        assert_eq!(step(&mut from_clear, 11), "clear");
+        assert_eq!(from_clear, (false, false, 0, 1, 1));
+        assert_eq!(step(&mut from_clear, 12), "thunder");
+
+        // From rain-only: clear forces clear, then the 1-tick
+        // thunder timer expires hidden while rain resamples
+        // its off delay -> remains effective clear.
+        let mut rain_only = timers(true, false, 1, 0, 0);
+        assert_eq!(step(&mut rain_only, 13), "clear");
+        assert_eq!(rain_only, (false, false, 0, 0, 1));
+        assert_eq!(step(&mut rain_only, 14), "clear");
+        assert!(!rain_only.0 && rain_only.1);
+        assert_eq!(rain_only.2, 0);
+        assert!((12_000..=180_000).contains(&rain_only.3));
+        assert_eq!(rain_only.4, 0);
+    }
+
+    #[test]
+    fn kv_weather_parsing_reads_flags_timers_and_clamps_hostile() {
+        assert_eq!(parse_kv_timer("150"), 150);
+        assert_eq!(parse_kv_timer("0"), 0);
+        assert_eq!(parse_kv_timer("-1"), 0);
+        assert_eq!(parse_kv_timer("not-a-number"), 0);
+        assert_eq!(
+            parse_kv_timer("999999999999999999999"), 0);
+        assert_eq!(
+            parse_kv_timer(&(i64::from(i32::MAX) + 10).to_string()),
+            i32::MAX);
+        assert_eq!(
+            parse_kv_timer(&i64::MIN.to_string()), 0);
+
+        let rec = world_state_from_kv(
+            "weather=thunder\ndifficulty=2\n").unwrap();
+        assert!(rec.raining && rec.thundering);
+        assert_eq!(
+            (rec.rain_time, rec.thunder_time,
+             rec.clear_weather_time),
+            (0, 0, 0));
+        assert_eq!(rec.difficulty, 2);
+
+        let rec = world_state_from_kv(
+            "weather=rain\nraining=true\nthundering=true\n\
+             rain-time=150\nthunder-time=9999999999\n\
+             clear-weather-time=-7\n").unwrap();
+        assert!(rec.raining && rec.thundering);
+        assert_eq!(
+            (rec.rain_time, rec.thunder_time,
+             rec.clear_weather_time),
+            (150, i32::MAX, 0));
+
+        // Explicit flag lines win over a reordered legacy
+        // weather line (hostile/crafted text).
+        let rec = world_state_from_kv(
+            "raining=false\nthundering=false\nweather=thunder\n")
+            .unwrap();
+        assert!(!rec.raining && !rec.thundering);
+        assert_eq!(rec.rain_time, 0);
+        let rec = world_state_from_kv(
+            "weather=clear\nraining=1\nthundering=false\n")
+            .unwrap();
+        assert!(rec.raining && !rec.thundering);
+
+        // No known key at all is not a world snapshot.
+        assert!(world_state_from_kv("future=1\n").is_none());
+    }
+}
+
 #[cfg(all(test, feature = "core-tests"))]
 mod checkerboard_server_tests {
     use super::{Config, GenOptions, World};
@@ -9684,7 +9943,14 @@ struct Game {
     next_runtime: i64,
     time_of_day: i64,
     total_ticks: u64,
+    /// Effective derived weather name (`clear`/`rain`/`thunder`):
+    /// thunder requires rain, matching vanilla `isThundering()`.
     weather: String,
+    raining: bool,
+    thundering: bool,
+    clear_weather_time: i32,
+    rain_time: i32,
+    thunder_time: i32,
     difficulty: i32,
     /// Effective hardcore flag for this world (locked from the
     /// persisted world state once created; config seeds new worlds).
@@ -9801,7 +10067,6 @@ struct Game {
     /// it before writing its own set, so two generations
     /// never interleave on disk.
     snapshot_writer: Option<std::thread::JoinHandle<()>>,
-    last_weather_change: u64,
     /// Lane52: tick before which a cancelled sleep
     /// time_skip is not re-gated (SleepReady fires every
     /// tick while players stay in bed).
@@ -10514,16 +10779,29 @@ fn gamerules_from_config(cfg: &Config) -> Vec<(String, GameRuleValue)> {
     rules
 }
 
+/// KV weather timer: hostile/overflowing text clamps into
+/// 0..=i32::MAX instead of wrapping negative or panicking.
+fn parse_kv_timer(v: &str) -> i32 {
+    v.parse::<i64>()
+        .unwrap_or(0)
+        .clamp(0, i64::from(i32::MAX)) as i32
+}
+
 /// BH-hooks: parse the legacy KV level-snapshot.txt into a
 /// WorldStateRecord (the KV fallback when no NBT state is
 /// readable). Only the keys write_snapshot emits; spawn and
 /// gamerules are absent in KV, so callers must not apply
-/// those fields from a KV record.
+/// those fields from a KV record. Weather flags/timers are
+/// read when present; older snapshots carrying only `weather`
+/// derive the flags with zeroed timers.
 fn world_state_from_kv(text: &str)
     -> Option<persistence::WorldStateRecord>
 {
     let mut rec = persistence::WorldStateRecord::default();
     let mut seen = false;
+    let mut legacy_weather: Option<String> = None;
+    let mut explicit_raining: Option<bool> = None;
+    let mut explicit_thundering: Option<bool> = None;
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim();
@@ -10542,8 +10820,33 @@ fn world_state_from_kv(text: &str)
                 seen = true;
             }
             "weather" => {
-                rec.thundering = v == "thunder";
-                rec.raining = rec.thundering || v == "rain";
+                // Legacy line only: derive flags after the loop
+                // so explicit `raining`/`thundering` lines win
+                // regardless of order (hostile reordered text).
+                legacy_weather =
+                    Some(v.to_ascii_lowercase());
+                seen = true;
+            }
+            "raining" => {
+                explicit_raining =
+                    Some(matches!(v, "true" | "1"));
+                seen = true;
+            }
+            "thundering" => {
+                explicit_thundering =
+                    Some(matches!(v, "true" | "1"));
+                seen = true;
+            }
+            "rain-time" => {
+                rec.rain_time = parse_kv_timer(v);
+                seen = true;
+            }
+            "thunder-time" => {
+                rec.thunder_time = parse_kv_timer(v);
+                seen = true;
+            }
+            "clear-weather-time" => {
+                rec.clear_weather_time = parse_kv_timer(v);
                 seen = true;
             }
             "difficulty" => {
@@ -10553,6 +10856,21 @@ fn world_state_from_kv(text: &str)
             }
             _ => {}
         }
+    }
+    if let Some(legacy) = legacy_weather {
+        if explicit_raining.is_none() {
+            rec.raining =
+                legacy == "rain" || legacy == "thunder";
+        }
+        if explicit_thundering.is_none() {
+            rec.thundering = legacy == "thunder";
+        }
+    }
+    if let Some(raining) = explicit_raining {
+        rec.raining = raining;
+    }
+    if let Some(thundering) = explicit_thundering {
+        rec.thundering = thundering;
     }
     seen.then_some(rec)
 }
@@ -11029,6 +11347,145 @@ impl velors_world::teleport_consume::BedrockTeleportHost
     }
 }
 
+/// Outcome of a gated natural weather transition.
+enum NaturalWeatherOutcome {
+    /// A `before` listener cancelled; nothing changed.
+    Cancelled,
+    /// The gate passed (possibly rewriting the weather); `changed`
+    /// is true only when the committed effective weather differed
+    /// from the previous one and an `after` event fired.
+    Applied { weather: String, changed: bool },
+}
+
+/// Canonical effective weather name, when the input names one.
+/// Plugin rewrites with an unknown spelling keep the requested
+/// weather instead of silently clearing it.
+fn normalized_weather_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "clear" | "sunny" | "sun" => Some("clear"),
+        "rain" | "raining" => Some("rain"),
+        "thunder" | "thunderstorm" | "storm" => Some("thunder"),
+        _ => None,
+    }
+}
+
+/// Canonical effective weather names accepted from commands/plugins.
+fn normalize_weather_name(name: &str) -> &'static str {
+    normalized_weather_name(name).unwrap_or("clear")
+}
+
+/// Effective weather name from the two vanilla flags:
+/// thunder is only visible while raining.
+fn weather_name_for(raining: bool, thundering: bool) -> &'static str {
+    if raining {
+        if thundering { "thunder" } else { "rain" }
+    } else {
+        "clear"
+    }
+}
+
+/// Bedrock LevelEvent weather transitions: 3001 start rain,
+/// 3002 start thunder, 3003 stop rain, 3004 stop thunder.
+/// Wire data convention kept: 10000 on start, 0 on stop.
+/// Returns the (event, data) pairs for a weather string change.
+fn weather_level_events(previous: &str, next: &str) -> Vec<(i64, i64)> {
+    let was_rain = matches!(previous, "rain" | "thunder");
+    let was_thunder = previous == "thunder";
+    let is_rain = matches!(next, "rain" | "thunder");
+    let is_thunder = next == "thunder";
+    let mut events = Vec::new();
+    if is_rain && !was_rain {
+        events.push((3001, 10000));
+    } else if !is_rain && was_rain {
+        events.push((3003, 0));
+    }
+    if is_thunder && !was_thunder {
+        events.push((3002, 10000));
+    } else if !is_thunder && was_thunder {
+        events.push((3004, 0));
+    }
+    events
+}
+
+/// Vanilla `advanceWeatherCycle` timer/flag step (`UniformInt`
+/// ranges are inclusive; `Rng::randint` is inclusive too).
+/// Returns the new effective weather name; the caller gates
+/// any effective change before committing its flags.
+fn advance_weather_timers(
+    raining: &mut bool,
+    thundering: &mut bool,
+    clear_weather_time: &mut i32,
+    rain_time: &mut i32,
+    thunder_time: &mut i32,
+    rng: &mut entities::Rng,
+) -> &'static str {
+    let mut r = *raining;
+    let mut t = *thundering;
+    let mut clear = (*clear_weather_time).max(0);
+    let mut rain = (*rain_time).max(0);
+    let mut thunder = (*thunder_time).max(0);
+    if clear > 0 {
+        clear -= 1;
+        thunder = if t { 0 } else { 1 };
+        rain = if r { 0 } else { 1 };
+        t = false;
+        r = false;
+    } else {
+        if thunder > 0 {
+            thunder -= 1;
+            if thunder == 0 {
+                t = !t;
+            }
+        } else if t {
+            thunder = rng.randint(3_600, 15_600);
+        } else {
+            thunder = rng.randint(12_000, 180_000);
+        }
+        if rain > 0 {
+            rain -= 1;
+            if rain == 0 {
+                r = !r;
+            }
+        } else if r {
+            rain = rng.randint(12_000, 24_000);
+        } else {
+            rain = rng.randint(12_000, 180_000);
+        }
+    }
+    *raining = r;
+    *thundering = t;
+    *clear_weather_time = clear;
+    *rain_time = rain;
+    *thunder_time = thunder;
+    weather_name_for(r, t)
+}
+
+/// Vanilla weather command parameter tuple
+/// (`setWeatherParameters(clear, time, raining, thundering)`).
+/// Negative durations clamp to 0 like the timer fields.
+fn weather_parameters_for_kind(
+    kind: &str, duration: i32,
+) -> (i32, i32, bool, bool) {
+    let duration = duration.max(0);
+    match normalize_weather_name(kind) {
+        "rain" => (0, duration, true, false),
+        "thunder" => (0, duration, true, true),
+        _ => (duration, 0, false, false),
+    }
+}
+
+/// Vanilla `/weather` default duration ranges (inclusive,
+/// matching the Java reference `weather.rs` sampling).
+fn sample_weather_duration(
+    rng: &mut entities::Rng, kind: &str,
+) -> i32 {
+    match normalize_weather_name(kind) {
+        "rain" => rng.randint(12_000, 24_000),
+        "thunder" => rng.randint(3_600, 15_600),
+        _ => rng.randint(12_000, 180_000),
+    }
+}
+
 impl Game {
     fn new(shared: Arc<Shared>, world: Arc<World>,
            entity_pool: Option<Arc<rayon::ThreadPool>>) -> Self {
@@ -11143,18 +11600,24 @@ impl Game {
              mut init_weather, mut init_difficulty) = (
             cfg.initial_time_of_day.rem_euclid(24000),
             0u64, "clear".to_string(), cfg.difficulty);
+        let mut init_raining = false;
+        let mut init_thundering = false;
+        let mut init_clear_weather_time = 0i32;
+        let mut init_rain_time = 0i32;
+        let mut init_thunder_time = 0i32;
         let mut init_hardcore = cfg.hardcore;
         let mut world_spawn = world.spawn_point();
         if let Some((rec, from_nbt)) = loaded_state {
             init_time_of_day = rec.day_time.rem_euclid(24000);
             init_total_ticks = rec.time_ticks.max(0) as u64;
-            init_weather = if rec.thundering {
-                "thunder".into()
-            } else if rec.raining {
-                "rain".into()
-            } else {
-                "clear".into()
-            };
+            init_raining = rec.raining;
+            init_thundering = rec.thundering;
+            init_weather =
+                weather_name_for(init_raining, init_thundering)
+                    .into();
+            init_clear_weather_time = rec.clear_weather_time.max(0);
+            init_rain_time = rec.rain_time.max(0);
+            init_thunder_time = rec.thunder_time.max(0);
             init_difficulty = rec.difficulty.clamp(0, 3);
             if from_nbt {
                 // Persisted hardcore flag is the world's locked
@@ -11182,6 +11645,16 @@ impl Game {
         if init_hardcore {
             // Hardcore worlds are locked to Hard difficulty.
             init_difficulty = 3;
+        }
+        if !cfg.weather_enabled {
+            // weather-enabled=false locks the world clear even
+            // when the save/config carried precipitation/timers.
+            init_weather = "clear".into();
+            init_raining = false;
+            init_thundering = false;
+            init_clear_weather_time = 0;
+            init_rain_time = 0;
+            init_thunder_time = 0;
         }
         // Imported main: level.dat time applies on a
         // fresh velors state (a saved level-state above
@@ -11819,6 +12292,11 @@ impl Game {
             time_of_day: init_time_of_day,
             total_ticks: init_total_ticks,
             weather: init_weather,
+            raining: init_raining,
+            thundering: init_thundering,
+            clear_weather_time: init_clear_weather_time,
+            rain_time: init_rain_time,
+            thunder_time: init_thunder_time,
             difficulty: init_difficulty,
             hardcore: init_hardcore,
             gamerules: {
@@ -11893,7 +12371,6 @@ impl Game {
             entity_pool,
             last_autosave: Instant::now(),
             snapshot_writer: None,
-            last_weather_change: 0,
             time_skip_retry_after: 0,
             plugin_lightning_origin: false,
             plugins,
@@ -13367,12 +13844,19 @@ impl Game {
                         set_time_packet(self.time_of_day), None, None);
                 }
                 "world.set_weather" => {
-                    let weather = action.get("weather")
-                        .and_then(|w| w.as_str()).unwrap_or("clear")
-                        .to_string();
+                    let weather = normalize_weather_name(
+                        action.get("weather")
+                            .and_then(|w| w.as_str()).unwrap_or("clear"));
                     if self.config().weather_enabled {
-                        self.set_weather_broadcast(&weather);
-                        self.last_weather_change = self.total_ticks;
+                        // Host gate already fired weather_change /
+                        // thunder_change; apply directly so this
+                        // arm never double-fires. Default sampled
+                        // duration matches `/weather` without an
+                        // explicit duration.
+                        let duration =
+                            self.sample_weather_duration(weather);
+                        self.apply_weather_parameters_for_kind(
+                            weather, duration);
                     } else {
                         log_line("[plugins] world.set_weather refused: \
                                   weather-enabled=false");
@@ -15504,13 +15988,13 @@ impl Game {
     /// edge thunder_change before (thundering rewrite
     /// upgrades to thunder / downgrades to rain, cancel
     /// keeps the old weather). None = cancelled. Plugin
-    /// set_weather actions apply via set_weather_broadcast
+    /// set_weather actions apply the vanilla parameter tuple
     /// directly and never pass here, so no double-fire.
     fn gate_natural_weather(
         &mut self, next: &str, cause: &str,
     ) -> Option<(String, bool)> {
         let previous = self.weather.clone();
-        let mut weather = next.to_string();
+        let mut weather = normalize_weather_name(next).to_string();
         if self.plugins.has_listeners(
             "world.weather_change", "before")
         {
@@ -15520,17 +16004,14 @@ impl Game {
                     "previous_weather": previous,
                     "dimension": 0, "cause": cause,
                 }))?;
-            weather = match crate::plugins::event_outcome(
+            let rewritten = crate::plugins::event_outcome(
                 "world.weather_change", &ev)
-                .str_or("weather", &weather)
-                .to_lowercase().as_str()
+                .str_or("weather", &weather).to_string();
+            if let Some(normalized) =
+                normalized_weather_name(&rewritten)
             {
-                "clear" | "sunny" | "sun" => "clear".into(),
-                "rain" | "raining" => "rain".into(),
-                "thunder" | "thunderstorm" | "storm" =>
-                    "thunder".into(),
-                _ => weather,
-            };
+                weather = normalized.into();
+            }
         }
         let mut thunder_gated = false;
         if (previous == "thunder") != (weather == "thunder")
@@ -15556,27 +16037,31 @@ impl Game {
                 weather
             };
         }
-        Some((weather, thunder_gated))
+        Some((normalize_weather_name(&weather).into(), thunder_gated))
     }
 
     /// Lane52: gate + apply + after for a natural weather
     /// transition (weather cycle, /weather, sleep clearing
-    /// thunder). Returns true only when the weather
-    /// actually changed; a rewrite back to the current
-    /// weather is a no-change (before fired, no after,
-    /// like a cancel). Thunder after fires on any
+    /// thunder). Returns Cancelled on a before-gate cancel;
+    /// Applied.changed is true only when the effective
+    /// weather changed and the after events fired. A rewrite
+    /// back to the current weather is Applied { changed: false }
+    /// (before fired, no after). Thunder after fires on any
     /// committed thunder edge, gated or not.
     fn apply_natural_weather(
         &mut self, next: &str, cause: &str,
-    ) -> bool {
+    ) -> NaturalWeatherOutcome {
         let previous = self.weather.clone();
         let Some((weather, thunder_gated)) =
             self.gate_natural_weather(next, cause)
         else {
-            return false;
+            return NaturalWeatherOutcome::Cancelled;
         };
         if weather == previous {
-            return false;
+            return NaturalWeatherOutcome::Applied {
+                weather,
+                changed: false,
+            };
         }
         self.set_weather_broadcast(&weather);
         self.fire_plugin_after("world.weather_change", json!({
@@ -15597,7 +16082,10 @@ impl Game {
                     "dimension": 0, "cause": cause,
                 }));
         }
-        true
+        NaturalWeatherOutcome::Applied {
+            weather,
+            changed: true,
+        }
     }
 
     /// Lane52 natural time_change gate (command /time
@@ -17623,7 +18111,7 @@ impl Game {
         self.tick_rate = fresh.tick_rate;
         self.save_enabled = fresh.autosave_enabled;
         if !fresh.weather_enabled {
-            self.weather = "clear".into();
+            self.force_clear_weather();
         }
         // Only a max-world-size change itself re-seeds the
         // border size (0/negative = huge vanilla border,
@@ -19772,9 +20260,12 @@ impl Game {
         self.save_all_players();
         let mobs: usize = self.dims.iter().map(|d| d.mobs.len()).sum();
         let level_text = format!(
-            "# velors world snapshot ({})\nlevel-name={}\nlevel-seed={}\nlevel-type={}\ntime-of-day={}\ntotal-ticks={}\nweather={}\ndifficulty={}\nplayers-online={}\nmobs={}\nblock-edits={}\ncached-chunks={}\n",
+            "# velors world snapshot ({})\nlevel-name={}\nlevel-seed={}\nlevel-type={}\ntime-of-day={}\ntotal-ticks={}\nweather={}\nraining={}\nthundering={}\nrain-time={}\nthunder-time={}\nclear-weather-time={}\ndifficulty={}\nplayers-online={}\nmobs={}\nblock-edits={}\ncached-chunks={}\n",
             reason, cfg.level_name, cfg.world_seed, cfg.world_type,
             self.time_of_day, self.total_ticks, self.weather,
+            self.raining, self.thundering,
+            self.rain_time.max(0), self.thunder_time.max(0),
+            self.clear_weather_time.max(0),
             self.difficulty,
             self.players.values().filter(|p| p.spawned).count(),
             mobs, self.world.edit_count(), self.world.cached_chunks());
@@ -19938,12 +20429,11 @@ impl Game {
                     self.world_spawn.2.floor() as i32],
                 time_ticks: self.total_ticks as i64,
                 day_time: self.time_of_day,
-                raining: matches!(
-                    self.weather.as_str(), "rain" | "thunder"),
-                rain_time: 0,
-                thundering: self.weather == "thunder",
-                thunder_time: 0,
-                clear_weather_time: 0,
+                raining: self.raining,
+                rain_time: self.rain_time.max(0),
+                thundering: self.thundering,
+                thunder_time: self.thunder_time.max(0),
+                clear_weather_time: self.clear_weather_time.max(0),
                 last_played_unix: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs()).unwrap_or(0),
@@ -56694,61 +57184,130 @@ impl Game {
         }
     }
 
-    /// Set weather and tell online overworld players, so
-    /// rain/thunder is visible without rejoining. Bedrock
-    /// LevelEvent: 3001 start rain, 3002 stop rain,
-    /// 3003 start thunder, 3004 stop thunder.
-    fn set_weather_broadcast(&mut self, next: &str) {
-        if self.weather == next {
-            return;
+    /// Set the two weather flags, derive the effective name, and
+    /// tell online overworld players through Bedrock LevelEvent:
+    /// 3001 START_RAINING, 3002 START_THUNDERSTORM,
+    /// 3003 STOP_RAINING, 3004 STOP_THUNDERSTORM. Existing wire
+    /// convention kept: data 10000 on start, 0 on stop.
+    /// Returns true when the effective weather changed.
+    fn set_weather_flags(&mut self, raining: bool, thundering: bool)
+        -> bool
+    {
+        let previous = self.weather.clone();
+        let next = weather_name_for(raining, thundering);
+        self.raining = raining;
+        self.thundering = thundering;
+        if self.weather != next {
+            self.weather = next.into();
         }
-        let was_rain = matches!(self.weather.as_str(), "rain" | "thunder");
-        let was_thunder = self.weather == "thunder";
-        let is_rain = matches!(next, "rain" | "thunder");
-        let is_thunder = next == "thunder";
-        self.weather = next.into();
+        if previous == next {
+            return false;
+        }
         let pos = self.world_spawn;
-        if is_rain && !was_rain {
-            self.broadcast_level_event(3001, pos, 10000, None, 0);
-        } else if !is_rain && was_rain {
-            self.broadcast_level_event(3002, pos, 0, None, 0);
+        for (event, data) in weather_level_events(&previous, next) {
+            self.broadcast_level_event(
+                event, pos, data, None, 0);
         }
-        if is_thunder && !was_thunder {
-            self.broadcast_level_event(3003, pos, 10000, None, 0);
-        } else if !is_thunder && was_thunder {
-            self.broadcast_level_event(3004, pos, 0, None, 0);
-        }
+        true
     }
 
-    /// Automatic weather changes (weather-enabled + doweathercycle).
+    /// Low-level effective weather setter used by direct callers;
+    /// maps clear/rain/thunder onto the vanilla flags.
+    fn set_weather_broadcast(&mut self, next: &str) {
+        let (raining, thundering) = match normalize_weather_name(next) {
+            "rain" => (true, false),
+            "thunder" => (true, true),
+            _ => (false, false),
+        };
+        self.set_weather_flags(raining, thundering);
+    }
+
+    /// Vanilla `MinecraftServer.setWeatherParameters(clear, time,
+    /// raining, thundering)` timer/flag assignment (no gate: the
+    /// caller has already gated command/plugin changes).
+    fn apply_weather_parameters(
+        &mut self,
+        clear: i32,
+        time: i32,
+        raining: bool,
+        thundering: bool,
+    ) {
+        self.clear_weather_time = clear.max(0);
+        self.rain_time = time.max(0);
+        self.thunder_time = time.max(0);
+        self.set_weather_flags(raining, thundering);
+    }
+
+    /// Apply the vanilla parameter tuple for a clear/rain/thunder
+    /// kind and an explicit/sampled duration.
+    fn apply_weather_parameters_for_kind(
+        &mut self, kind: &str, duration: i32,
+    ) {
+        let (clear, time, raining, thundering) =
+            weather_parameters_for_kind(kind, duration);
+        self.apply_weather_parameters(
+            clear, time, raining, thundering);
+    }
+
+    /// Vanilla `/weather` default duration ranges (samples only
+    /// when the command omitted the duration).
+    fn sample_weather_duration(&mut self, kind: &str) -> i32 {
+        sample_weather_duration(&mut self.rng, kind)
+    }
+
+    /// `weather-enabled=false`: lock to clear without firing plugin
+    /// weather gates (documented forced-clear path).
+    fn force_clear_weather(&mut self) {
+        self.raining = false;
+        self.thundering = false;
+        self.clear_weather_time = 0;
+        self.rain_time = 0;
+        self.thunder_time = 0;
+        self.set_weather_flags(false, false);
+    }
+
+    /// Automatic vanilla weather cycle: rain/thunder timers with
+    /// clearWeatherTime forcing clear; gated per effective change.
     fn tick_weather_cycle(&mut self) {
         let cfg = self.config();
         if !cfg.weather_enabled {
-            self.set_weather_broadcast("clear");
+            self.force_clear_weather();
             return;
         }
         if !self.gamerule_bool("doweathercycle", true) {
             return;
         }
-        if self.total_ticks - self.last_weather_change
-            < cfg.weather_cycle_interval_ticks {
-            return;
+        let old_raining = self.raining;
+        let old_thundering = self.thundering;
+        let old_effective = self.weather.clone();
+        let next = advance_weather_timers(
+            &mut self.raining,
+            &mut self.thundering,
+            &mut self.clear_weather_time,
+            &mut self.rain_time,
+            &mut self.thunder_time,
+            &mut self.rng,
+        );
+        if next != old_effective.as_str() {
+            let outcome =
+                self.apply_natural_weather(next, "natural");
+            match outcome {
+                NaturalWeatherOutcome::Applied { changed: true, .. } => {
+                    log_line(format!(
+                        "[weather] changed to {}", self.weather));
+                }
+                _ => {
+                    // Cancelled/rewritten back: timers advanced,
+                    // effective flags stay on the old weather.
+                    self.raining = old_raining;
+                    self.thundering = old_thundering;
+                    self.weather = old_effective;
+                }
+            }
         }
-        self.last_weather_change = self.total_ticks;
-        let roll = self.rng.f64();
-        let next = if roll < 0.65 {
-            "clear"
-        } else if roll < 0.9 {
-            "rain"
-        } else {
-            "thunder"
-        };
-        if next != self.weather
-            && self.apply_natural_weather(next, "natural")
-        {
-            log_line(format!(
-                "[weather] changed to {}", self.weather));
-        }
+        // When next == old_effective (e.g. hidden thundering
+        // flag while clear) the advanced flags/timers were
+        // already written above and no event/broadcast fires.
     }
 
     /// Lane 12 (world.chunk_unload): in-use chunks inline
@@ -58112,8 +58671,22 @@ impl Game {
         };
         self.time_of_day = target;
         self.broadcast(set_time_packet(target), None, None);
-        if self.weather == "thunder" {
-            self.apply_natural_weather("clear", "sleep");
+        // Vanilla sleep: when doweathercycle is true and it is
+        // raining, resetWeatherCycle clears precipitation and
+        // both weather timers (clearWeatherTime is untouched).
+        if self.raining
+            && self.gamerule_bool("doweathercycle", true)
+        {
+            if let NaturalWeatherOutcome::Applied {
+                weather,
+                changed: true,
+            } = self.apply_natural_weather("clear", "sleep")
+            {
+                if weather == "clear" {
+                    self.rain_time = 0;
+                    self.thunder_time = 0;
+                }
+            }
         }
         self.fire_plugin_after("world.time_skip", json!({
             "skip_amount": (target - previous).rem_euclid(24000),
@@ -67627,19 +68200,40 @@ impl Game {
                         }));
                 }
             }
-            Effect::SetWeather { weather, .. } => {
+            Effect::SetWeather { weather, duration } => {
                 if self.config().weather_enabled {
-                    // Lane52: /weather gated like the
-                    // natural cycle (weather_change +
-                    // thunder edge), cause=command.
-                    if self.apply_natural_weather(
+                    // Lane52: /weather gated like the natural
+                    // cycle (weather_change + thunder edge),
+                    // cause=command. Timers apply only when the
+                    // gate did not cancel; an unchanged effective
+                    // weather still retimes the cycle (vanilla
+                    // /weather clear 100 while clear). An omitted
+                    // duration samples the default range of the
+                    // final (possibly plugin-rewritten) weather.
+                    match self.apply_natural_weather(
                         &weather, "command")
                     {
-                        self.last_weather_change =
-                            self.total_ticks;
+                        NaturalWeatherOutcome::Cancelled => {}
+                        NaturalWeatherOutcome::Applied {
+                            weather: final_weather, ..
+                        } => {
+                            let duration = duration
+                                .map(|d| {
+                                    d.clamp(
+                                        0,
+                                        i64::from(i32::MAX),
+                                    ) as i32
+                                })
+                                .unwrap_or_else(|| {
+                                    self.sample_weather_duration(
+                                        &final_weather)
+                                });
+                            self.apply_weather_parameters_for_kind(
+                                &final_weather, duration);
+                        }
                     }
                 } else {
-                    log_line("[weather] /weather refused:                               weather-enabled=false");
+                    log_line("[weather] /weather refused: weather-enabled=false");
                 }
             }
             Effect::SetDifficulty { difficulty } => {
