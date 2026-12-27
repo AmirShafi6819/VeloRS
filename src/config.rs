@@ -1245,9 +1245,9 @@ const _: () = {
         intersection_count(
             &GAMERULE_PROPERTY_KEYS,
             &ALL_PARSE_ONLY_KEYS
-        ) == 5
+        ) == 4
     );
-    assert!(GAMERULE_PROPERTY_KEYS.len() - 5 == 30);
+    assert!(GAMERULE_PROPERTY_KEYS.len() - 4 == 31);
     assert!(disjoint(
         &CONFIG_VETO_GAMERULE_KEYS,
         &ALL_PARSE_ONLY_KEYS
