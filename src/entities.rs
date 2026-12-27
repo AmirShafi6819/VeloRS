@@ -5573,6 +5573,18 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     if e.short == "creeper" && e.fuse > 0 && !e.dead {
         flags |= 1 << 10; // IGNITED
     }
+    // BUGFIX #5: Wither spawn-charge telegraph. health_fraction
+    // was already synced via the health attribute, but clients
+    // never got the CHARGED flag, the WITHER_INVULNERABLE_TIME
+    // key (48), or the scale growth that goes with the charge.
+    let wither_charge_ticks_left: i32 = if let
+        crate::mob_hostile::HostileMachine::WitherCharge(c) = &e.hostile
+    {
+        if c.invulnerable() { c.ticks_left } else { 0 }
+    } else { 0 };
+    if wither_charge_ticks_left > 0 {
+        flags |= 1 << 27; // CHARGED
+    }
     // Bow/crossbow draw pose: USING_ITEM flag (4) + key 25.
     // `charge` is the draw timer for ranged mobs (see mob_ai).
     // The pose value owns the wire flag
@@ -5629,6 +5641,12 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     let meta_scale = if e.short == "tnt" {
         velors_gameplay::tnt::PrimedTnt::anim_scale(
             e.fuse.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    } else if wither_charge_ticks_left > 0 {
+        // BUGFIX #5: grow 0.5 -> 1.0 over the charge, same
+        // ticks-remaining ratio health_fraction already uses.
+        let done = 1.0 - wither_charge_ticks_left as f64
+            / crate::mob_hostile::WITHER_CHARGE_TICKS as f64;
+        e.scale * (0.5 + done * 0.5)
     } else {
         e.scale
     };
@@ -5666,6 +5684,12 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
         flags2 |= 1 << (107 - 64);
     }
     enc(92, 7, &move |w| { w.varint(flags2); });
+    // BUGFIX #5: WITHER_INVULNERABLE_TIME (key 48) — ticks
+    // remaining in the spawn charge, paired with the CHARGED
+    // flag above; 0 once the charge ends.
+    if e.short == "wither" {
+        enc(48, 2, &move |w| { w.varint(wither_charge_ticks_left as i64); });
+    }
     enc(38, 3, &|w| { w.lef32(meta_scale as f32); }); // SCALE
     enc(53, 3, &|w| { w.lef32(width as f32); });
     enc(54, 3, &|w| { w.lef32(height as f32); });
