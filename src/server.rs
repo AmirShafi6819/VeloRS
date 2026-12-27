@@ -61846,6 +61846,18 @@ impl Game {
                     Some(dimension),
                 );
             }
+            EntityEvent::LevelEvent {
+                event,
+                position,
+                data,
+                dimension,
+            } => {
+                self.broadcast_level_event(
+                    event,
+                    (position[0] as f32, position[1] as f32, position[2] as f32),
+                    data, None, dimension,
+                );
+            }
             EntityEvent::EggThrow {
                 player_id, egg_id, position, dimension,
                 num_hatches, hatching_type,
@@ -62954,6 +62966,14 @@ impl Game {
                         None => return,
                     };
                 if cause == "enderman" {
+                    // BUGFIX #8: particle swirl at both
+                    // ends of the teleport, not just sound.
+                    self.broadcast_level_event(
+                        crate::animations::level_event::
+                            PARTICLES_TELEPORT,
+                        (from[0] as f32, from[1] as f32,
+                         from[2] as f32),
+                        0, None, dimension);
                     self.apply_entity_event(
                         EntityEvent::Sound {
                             name: "mob.endermen.portal"
@@ -62961,6 +62981,12 @@ impl Game {
                             position: to, volume: 1.0,
                             pitch: 1.0, dimension,
                         });
+                    self.broadcast_level_event(
+                        crate::animations::level_event::
+                            PARTICLES_TELEPORT,
+                        (to[0] as f32, to[1] as f32,
+                         to[2] as f32),
+                        0, None, dimension);
                 }
                 self.apply_entity_event(
                     EntityEvent::MobMoved {

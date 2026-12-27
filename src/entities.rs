@@ -2141,6 +2141,10 @@ pub enum EntityEvent {
     Sound { name: String, position: DVec3, volume: f64, pitch: f64,
             dimension: i32 },
     Particle { name: String, position: DVec3, dimension: i32 },
+    /// BUGFIX #8: generic LevelEvent-particle push (no
+    /// matching Particle variant exists for events like
+    /// the teleport particle swirl, LevelEvent 2013).
+    LevelEvent { event: i64, position: DVec3, data: i64, dimension: i32 },
     SpawnMob { kind: String, position: DVec3, dimension: i32, baby: bool,
                size: Option<i32>, persistent: bool, natural: bool,
                velocity: DVec3, color: Option<i32> },
@@ -8375,10 +8379,25 @@ fn enderman_teleport(e: &mut Mob, world: &dyn BlockAccess,
                         cause: "enderman",
                     });
                 } else {
+                    // BUGFIX #8: teleport particle swirl at
+                    // both the origin and destination, not
+                    // just the sound.
+                    events.push(EntityEvent::LevelEvent {
+                        event: crate::animations::level_event::
+                            PARTICLES_TELEPORT,
+                        position: from, data: 0,
+                        dimension: e.dimension,
+                    });
                     events.push(EntityEvent::Sound {
                         name: "mob.endermen.portal".into(),
                         position: e.position, volume: 1.0,
                         pitch: 1.0, dimension: e.dimension,
+                    });
+                    events.push(EntityEvent::LevelEvent {
+                        event: crate::animations::level_event::
+                            PARTICLES_TELEPORT,
+                        position: e.position, data: 0,
+                        dimension: e.dimension,
                     });
                     events.push(EntityEvent::MobMoved {
                         id: e.runtime_id, position: e.position,
