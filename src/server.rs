@@ -4664,7 +4664,23 @@ fn encode_dimension_chunk(
 // Shared state + task plumbing
 // ---------------------------------------------------------------------------
 
+/// In-flight verified login: only a result matching the same
+/// `session_gen` and arriving before `expires_at` is accepted.
+struct PendingAuth {
+    session_gen: u64,
+    expires_at: u64,
+    info: crate::packets::LoginInfo,
+}
+
 enum GameMsg {
+    /// Async authentication result from `AuthWorkers` (worker
+    /// thread, never the tick thread). Carries the session gen
+    /// so a rejoin/expiry cannot apply an old identity.
+    AuthResult {
+        addr: SocketAddr,
+        session_gen: u64,
+        result: Result<crate::auth::AuthSuccess, crate::auth::AuthError>,
+    },
     /// `session_gen` is the SessionHandle generation that
     /// spawned this session. Every session-scoped message
     /// carries it so a fast same-addr rejoin can never be
@@ -8193,7 +8209,10 @@ fn take_next_outbound_windowed(
         }
     }
     let control_queued = pending.iter().any(|o| matches!(
-        o, Outbound::Close | Outbound::SetCompression(_)));
+        o,
+        Outbound::Close
+            | Outbound::SetCompression(_)
+            | Outbound::EnableEncryption(_)));
     let chunk_blocked = |packets: &[SharedPacket]| -> bool {
         if control_queued || !is_chunk_stream_batch(packets) {
             return false;
@@ -8232,7 +8251,8 @@ fn take_next_outbound_windowed(
                 }
                 match entry {
                     Outbound::Close
-                    | Outbound::SetCompression(_) => true,
+                    | Outbound::SetCompression(_)
+                    | Outbound::EnableEncryption(_) => true,
                     Outbound::Batch(p) => {
                         batch_blocks_heavy(
                             p, packets, gate.spawn_sent_at)
@@ -8276,7 +8296,8 @@ fn take_next_outbound_windowed(
                             let big_blocked = pending.iter()
                                 .any(|entry| match entry {
                                     Outbound::Close
-                                    | Outbound::SetCompression(_) =>
+                                    | Outbound::SetCompression(_)
+                                    | Outbound::EnableEncryption(_) =>
                                         true,
                                     Outbound::Batch(p) =>
                                         batch_blocks_heavy(
@@ -8319,7 +8340,8 @@ fn take_next_outbound_windowed(
                         }
                         match entry {
                             Outbound::Close
-                            | Outbound::SetCompression(_) => true,
+                            | Outbound::SetCompression(_)
+                            | Outbound::EnableEncryption(_) => true,
                             Outbound::Batch(p) => {
                                 (j < i && is_heavy_join_batch(p))
                                     || batch_blocks_heavy(
@@ -8763,6 +8785,9 @@ async fn session_task(
                 }
             }
             Event::Outbound(Outbound::SetCompression(on)) => conn.set_compression(on),
+            Event::Outbound(Outbound::EnableEncryption(cipher)) => {
+                conn.enable_encryption(cipher);
+            }
             Event::Outbound(Outbound::Close) => {
                 close_after_flush = true;
                 let before: usize = pending.iter()
@@ -9683,6 +9708,17 @@ struct BedrockGridScratch {
 struct Game {
     shared: Arc<Shared>,
     world: Arc<World>,
+    /// Fixed-size authentication worker pool (lazily created on the
+    /// first verified login; `None` fails closed, never tick-blocks).
+    auth_workers: Option<crate::auth::AuthWorkers>,
+    /// Trusted-root verifier (Mojang root). `None` if the embedded
+    /// root key cannot be parsed, in which case verified login fails
+    /// closed instead of trusting unverified claims.
+    auth_verifier: Option<crate::auth::AuthVerifier>,
+    /// Logins awaiting background crypto verification.
+    pending_auth: HashMap<SocketAddr, PendingAuth>,
+    /// Consumed login-evidence digests (replay blacklist, TTL bounded).
+    auth_replay: crate::auth::ReplayCache,
     /// Multiworld registry (extra worlds beside the main
     /// one), shared with the plugin manager so worlds.*
     /// host calls answer synchronously. Lock briefly,
@@ -11837,6 +11873,10 @@ impl Game {
         world.set_chunk_unload_events(true);
         let world_light_cache = world.light_cache.clone();
         let game = Game {
+            auth_workers: None,
+            auth_verifier: crate::auth::AuthVerifier::mojang(),
+            pending_auth: HashMap::new(),
+            auth_replay: crate::auth::ReplayCache::new(),
             resource_pack,
             pack_transfers: HashMap::new(),
             default_gamemode: cfg.gamemode,
@@ -12208,6 +12248,10 @@ impl Game {
                 "effect": name, "amplifier": amp,
                 "duration": ticks,
             })).collect::<Vec<_>>());
+        // Verified identity keys (`xuid:`/`uuid:`) only; empty for
+        // unverified offline sessions.
+        record["identity_keys"] = json!(p.auth_identity_keys);
+        record["authenticated"] = json!(p.authenticated);
         record
     }
 
@@ -16963,6 +17007,55 @@ impl Game {
     }
 
 
+    fn banned_reason_for(&self, keys: &[String]) -> Option<String> {
+        keys.iter().find_map(|k| self.bans.get(k).cloned())
+    }
+
+    fn is_operator_for(&self, keys: &[String]) -> bool {
+        self.config().op_all_players
+            || keys.iter().any(|k| self.ops.contains(k))
+    }
+
+    fn is_whitelisted_for(&self, keys: &[String]) -> bool {
+        !self.whitelist_enabled
+            || keys.iter().any(|k| {
+                self.whitelist.contains(k) || self.ops.contains(k)
+            })
+    }
+
+    /// Safe name -> verified identity migration for ops, whitelist,
+    /// bans and plugin permission grants. Runs only with an
+    /// authenticated identity key (`xuid:`/`uuid:`); each persisted
+    /// file keeps a `.bak` of its pre-migration contents.
+    fn migrate_verified_identity_access(
+        &mut self,
+        legacy_name: &str,
+        identity: &crate::auth::VerifiedIdentity,
+    ) -> bool {
+        let Some(identity_key) = crate::auth::verified_identity_key(identity)
+        else {
+            return false;
+        };
+        let mut lists_changed = false;
+        lists_changed |= crate::auth::migrate_set_entry(
+            &mut self.ops, legacy_name, &identity_key);
+        lists_changed |= crate::auth::migrate_set_entry(
+            &mut self.whitelist, legacy_name, &identity_key);
+        lists_changed |= crate::auth::migrate_ban_entry(
+            &mut self.bans, legacy_name, &identity_key);
+        if lists_changed {
+            self.persist_access_lists();
+        }
+        let grants_changed = self.plugins
+            .migrate_grant_identity(legacy_name, &identity_key);
+        if lists_changed || grants_changed {
+            log_line(format!(
+                "[auth] migrated access entries for {} -> {}",
+                legacy_name, identity_key));
+        }
+        lists_changed || grants_changed
+    }
+
     /// Persist ops/whitelist/bans/ip-bans to their
     /// name-list files. Every mutation (in-game command
     /// effect, plugin action, console) writes through
@@ -17673,7 +17766,15 @@ impl Game {
                     continue;
                 }
                 let uname = player.username().to_lowercase();
-                if let Some(reason) = self.bans.get(&uname) {
+                let mut access_keys = vec![uname.clone()];
+                for key in &player.auth_identity_keys {
+                    if !access_keys.iter().any(|k| k == key) {
+                        access_keys.push(key.clone());
+                    }
+                }
+                if let Some(reason) = access_keys.iter()
+                    .find_map(|k| self.bans.get(k))
+                {
                     kicks.push((*addr, format!(
                         "You are banned from this server: {reason}")));
                     continue;
@@ -17686,10 +17787,13 @@ impl Game {
                          server: {reason}")));
                     continue;
                 }
-                let is_op = op_all || self.ops.contains(&uname);
+                let is_op = op_all || access_keys.iter()
+                    .any(|k| self.ops.contains(k));
                 if self.whitelist_enabled
-                    && !self.whitelist.contains(&uname)
-                    && !is_op
+                    && !access_keys.iter().any(|k| {
+                        self.whitelist.contains(k)
+                            || self.ops.contains(k)
+                    })
                 {
                     kicks.push((*addr,
                         "You are not white-listed on this server"
@@ -20403,6 +20507,9 @@ impl Game {
                     self.handle_game_packet(addr, &packet);
                 }
             }
+            GameMsg::AuthResult { addr, session_gen, result } => {
+                self.handle_auth_result(addr, session_gen, result);
+            }
             GameMsg::Disconnected { addr, session_gen } => {
                 // Only the owning generation may drop the
                 // player; a stale disconnect after a fast
@@ -20550,6 +20657,7 @@ impl Game {
         reason: &str,
     ) {
         crate::player::purge_packet_send_intercepts(addr);
+        self.pending_auth.remove(&addr);
         self.use_pose.remove(&addr);
         self.swing_gates.remove(&addr);
         self.use_start_tick.remove(&addr);
@@ -21536,6 +21644,126 @@ impl Game {
         }
     }
 
+    /// Queue a login for background JWT/crypto verification. Runs
+    /// only on the tick thread and never blocks: parsing evidence and
+    /// all signature/ECDH work happen on the fixed-size worker pool.
+    /// The online-mode gate currently keeps verified login disabled
+    /// (fail-closed); this is the future-gated wiring, exercised by
+    /// the auth module tests and the result handler below.
+    #[allow(dead_code)]
+    fn begin_verified_login(
+        &mut self,
+        addr: SocketAddr,
+        info: crate::packets::LoginInfo,
+        session_gen: u64,
+    ) {
+        if self.pending_auth.contains_key(&addr) {
+            return;
+        }
+        let now = crate::auth::current_unix_time();
+        let evidence = match crate::auth::prepare_login_evidence(
+            &info.raw_auth_json, &info.client_data_jwt, now)
+        {
+            Ok(e) => e,
+            Err(e) => {
+                self.disconnect(addr, &format!(
+                    "Authentication failed ({})", e.code()));
+                return;
+            }
+        };
+        let Some(verifier) = self.auth_verifier.clone() else {
+            self.disconnect(
+                addr, "Authentication failed (trusted root unavailable)");
+            return;
+        };
+        if self.auth_workers.is_none() {
+            self.auth_workers = crate::auth::AuthWorkers::new(2);
+        }
+        let expires_at = evidence.expires_at;
+        let replay_digest = evidence.replay_digest;
+        let tx = self.shared.game_tx.clone();
+        let submitted = match self.auth_workers.as_ref() {
+            Some(workers) => workers.submit(move || {
+                let now = crate::auth::current_unix_time();
+                let result = evidence
+                    .verify(&verifier, now, true)
+                    .map(|identity| crate::auth::AuthSuccess {
+                        identity,
+                        replay_digest,
+                        expires_at,
+                    });
+                let _ = tx.send(GameMsg::AuthResult {
+                    addr,
+                    session_gen,
+                    result,
+                });
+            }),
+            None => false,
+        };
+        if !submitted {
+            self.disconnect(
+                addr, "Authentication failed (verification unavailable)");
+            return;
+        }
+        self.pending_auth.insert(addr, PendingAuth {
+            session_gen,
+            expires_at,
+            info,
+        });
+    }
+
+    /// Tick-thread completion of `begin_verified_login`. A stale
+    /// result (rejoin/expiry) is dropped; replay, failure and invalid
+    /// sessions are disconnected without touching trusted state.
+    fn handle_auth_result(
+        &mut self,
+        addr: SocketAddr,
+        session_gen: u64,
+        result: Result<crate::auth::AuthSuccess, crate::auth::AuthError>,
+    ) {
+        let Some(pending) = self.pending_auth.remove(&addr) else {
+            return;
+        };
+        if pending.session_gen != session_gen
+            || self.player_session_gen.get(&addr) != Some(&session_gen)
+            || !self.players.get(&addr)
+                .map(|p| login_allowed(p.phase))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let now = crate::auth::current_unix_time();
+        if pending.expires_at <= now {
+            self.disconnect(addr, "Authentication timed out");
+            return;
+        }
+        let success = match result {
+            Ok(success) => success,
+            Err(e) => {
+                log_line(format!(
+                    "[auth] login rejected for {}: {}", addr, e.code()));
+                self.disconnect(
+                    addr, "Authentication failed (invalid credentials)");
+                return;
+            }
+        };
+        if !success.identity.authenticated {
+            self.disconnect(addr, "Authentication failed (not authenticated)");
+            return;
+        }
+        const MAX_REPLAY_ENTRIES: usize = 4096;
+        if !self.auth_replay.check_and_insert(
+            success.replay_digest, now, success.expires_at,
+            MAX_REPLAY_ENTRIES,
+        ) {
+            log_line(format!(
+                "[auth] replayed login evidence rejected for {}", addr));
+            self.disconnect(addr, "Authentication failed (replayed login)");
+            return;
+        }
+        self.handle_login_inner(addr, pending.info, Some(success.identity));
+    }
+
     fn handle_login(&mut self, addr: SocketAddr, payload: &[u8]) {
         // Phase guard before parsing: duplicate Login in
         // Raknet/Packs/Spawn/Play has no effect at all.
@@ -21561,7 +21789,34 @@ impl Game {
                  login refused");
             return;
         }
-        let mut info = parse_login(payload);
+        let info = parse_login(payload);
+        self.handle_login_inner(addr, info, None);
+    }
+
+    fn handle_login_inner(
+        &mut self,
+        addr: SocketAddr,
+        mut info: crate::packets::LoginInfo,
+        verified: Option<crate::auth::VerifiedIdentity>,
+    ) {
+        // XUID/UUID/name are taken from verified claims only: an
+        // authenticated session overwrites whatever the unverified
+        // login blob claimed before any plugin or access check sees it.
+        let verified_keys: Vec<String> = if let Some(identity) = &verified {
+            info.username = identity.username.clone();
+            info.uuid = identity.uuid;
+            info.identity = identity.xuid.clone();
+            crate::auth::identity_lookup_keys(
+                identity.xuid.as_deref(), &identity.uuid)
+        } else {
+            Vec::new()
+        };
+        // Safe name -> identity migration for ops/whitelist/bans/
+        // permissions runs once per verified login before lookups.
+        if let Some(identity) = &verified {
+            self.migrate_verified_identity_access(
+                &identity.username, identity);
+        }
         // Translated session: the Login packet must carry the
         // same protocol the peek dispatched on; a mismatch means
         // the session's adapter would encode for the wrong
@@ -21609,7 +21864,13 @@ impl Game {
             }
         }
         let uname = info.username.to_lowercase();
-        if let Some(reason) = self.bans.get(&uname).cloned() {
+        let mut access_keys = vec![uname.clone()];
+        for key in &verified_keys {
+            if !access_keys.iter().any(|k| k == key) {
+                access_keys.push(key.clone());
+            }
+        }
+        if let Some(reason) = self.banned_reason_for(&access_keys) {
             self.disconnect(addr, &format!("You are banned from this server: {}", reason));
             return;
         }
@@ -21629,21 +21890,23 @@ impl Game {
             );
             return;
         }
-        if self.whitelist_enabled
-            && !self.whitelist.contains(&uname)
-            && !self.ops.contains(&uname)
-        {
+        if !self.is_whitelisted_for(&access_keys) {
             self.disconnect(addr, "You are not white-listed on this server");
             return;
         }
-        // A reconnect with the same name replaces the old
-        // session immediately. Otherwise the ghost counts for
-        // max-players, night-skip and teleport selectors until
-        // its socket timeout.
+        // A reconnect with the same name -- or, for verified logins,
+        // the same stable XUID/UUID under a changed name -- replaces
+        // the old session immediately. Otherwise the ghost counts for
+        // max-players, night-skip and teleport selectors until its
+        // socket timeout. Unverified offline sessions never match by
+        // identity keys (their keys list is empty).
         let duplicates: Vec<SocketAddr> = self.players.iter()
             .filter(|(a, p)| **a != addr
                 && (p.initialized || p.spawned)
-                && p.username().eq_ignore_ascii_case(&info.username))
+                && (p.username().eq_ignore_ascii_case(&info.username)
+                    || (!verified_keys.is_empty()
+                        && p.auth_identity_keys.iter()
+                            .any(|k| verified_keys.contains(k)))))
             .map(|(a, _)| *a)
             .collect();
         for dup in duplicates {
@@ -21668,7 +21931,7 @@ impl Game {
             })
             .count() as u32;
         if online >= self.config().max_players
-            && !self.ops.contains(&uname) {
+            && !self.is_operator_for(&access_keys) {
             self.disconnect(addr, "Server is full");
             return;
         }
@@ -21723,10 +21986,22 @@ impl Game {
         // op-all-players=true (private server). Assign, do
         // not just grant: the old code only set op=true, so
         // the constructor's op-all default stuck to everyone.
-        let is_op = self.ops.contains(&uname)
-            || self.config().op_all_players;
+        let is_op = self.is_operator_for(&access_keys);
         let default_gamemode = self.default_gamemode;
         let force_gamemode = self.config().force_gamemode;
+        let handshake = match verified.as_ref() {
+            Some(identity) => match crate::auth::create_server_handshake(
+                &identity.client_key,
+            ) {
+                Some(v) => Some(v),
+                None => {
+                    self.disconnect(
+                        addr, "Authentication failed (handshake)");
+                    return;
+                }
+            },
+            None => None,
+        };
         let Some(player) = self.players.get_mut(&addr) else {
             return;
         };
@@ -21737,6 +22012,11 @@ impl Game {
         player.state.skin = info.skin;
         player.state.build_platform = info.build_platform;
         player.state.op = is_op;
+        player.auth_identity_keys = verified_keys;
+        player.authenticated = verified
+            .as_ref()
+            .map(|v| v.authenticated)
+            .unwrap_or(false);
         if !player.gamemode_set || force_gamemode {
             player.state.gamemode = default_gamemode;
             player.inv.gamemode = default_gamemode;
@@ -21784,7 +22064,20 @@ impl Game {
         let Some(player) = self.players.get_mut(&addr) else {
             return;
         };
-        log_line(format!("[+] {} logging in (offline mode{}) skin: {}", player.username(),
+        if let Some((handshake_jwt, cipher)) = handshake {
+            // Unencrypted ServerToClientHandshake first, then switch
+            // the session transport to the derived AES-256-CTR stream.
+            player.send_packet(
+                server_to_client_handshake_packet(&handshake_jwt));
+            let _ = player.outbound.try_send(
+                Outbound::EnableEncryption(cipher));
+        }
+        log_line(format!("[+] {} logging in ({}{}) skin: {}", player.username(),
+            if verified.is_some() {
+                "authenticated"
+            } else {
+                "offline mode"
+            },
             match (&forwarded_ip, &info.waterdog_xuid) {
                 (Some(ip), Some(xuid)) => format!(", via WaterdogPE ip={ip} xuid={xuid}"),
                 (Some(ip), None) => format!(", via WaterdogPE ip={ip}"),
@@ -56397,6 +56690,23 @@ impl Game {
     fn tick_sessions(&mut self) {
         self.tick_join_packets();
         self.tick_dimension_packets();
+        // Expire pending verified logins + prune the replay cache at
+        // most once a minute (bounded memory, never blocks).
+        let auth_now = crate::auth::current_unix_time();
+        self.auth_replay.prune(auth_now);
+        let expired_auth: Vec<SocketAddr> = self.pending_auth.iter()
+            .filter(|(_, p)| p.expires_at <= auth_now)
+            .map(|(a, _)| *a)
+            .collect();
+        for addr in expired_auth {
+            self.pending_auth.remove(&addr);
+            if self.players.get(&addr)
+                .map(|p| login_allowed(p.phase))
+                .unwrap_or(false)
+            {
+                self.disconnect(addr, "Authentication timed out");
+            }
+        }
         // Idle physics + 15s timeout + idle-timeout kick.
         let now_ms = (monotonic_now() * 1000.0) as u64;
         let addrs: Vec<SocketAddr> = self.players.keys().copied().collect();
@@ -67139,10 +67449,18 @@ impl Game {
                 .map(|p| p.state.op).unwrap_or(false);
             let player_name = self.players.get(&addr)
                 .map(|p| p.username().to_string()).unwrap_or_default();
+            let mut permission_keys = vec![player_name.clone()];
+            if let Some(player) = self.players.get(&addr) {
+                for key in &player.auth_identity_keys {
+                    if !permission_keys.iter().any(|k| k == key) {
+                        permission_keys.push(key.clone());
+                    }
+                }
+            }
             if head == "plugins" || head == "pl" {
                 if !is_op
-                    && !self.plugins.has_permission(
-                        &player_name, "velors.plugins", false)
+                    && !self.plugins.has_permission_keys(
+                        &permission_keys, "velors.plugins", false)
                 {
                     return commands::CommandResult {
                         success: false,
@@ -67168,8 +67486,8 @@ impl Game {
                 self.plugins.find_command(&head)
             {
                 if let Some(node) = &cmd.permission {
-                    if !self.plugins.has_permission(
-                        &player_name, node, is_op)
+                    if !self.plugins.has_permission_keys(
+                        &permission_keys, node, is_op)
                     {
                         return commands::CommandResult {
                             success: false,

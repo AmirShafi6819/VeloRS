@@ -9989,18 +9989,60 @@ impl PluginManager {
         // Velors no_follow (see save_kv); plugins dir is
         // the trusted root.
         let root = self.plugins_dir();
+        let path = root.join("permissions.json");
+        // Keep the previous grants as `.bak` before replacing: an
+        // identity migration or a failed/truncated write must never
+        // destroy the only copy of a player's permission nodes.
+        if let Ok(previous) = std::fs::read(&path) {
+            let _ = velors_core::no_follow::write_in(
+                &root.join("permissions.json.bak"),
+                &previous, true, &root);
+        }
         let _ = velors_core::no_follow::write_in(
-            &root.join("permissions.json"),
+            &path,
             Json::Object(map).to_string().as_bytes(), false, &root);
+    }
+
+    /// Move a legacy name-keyed grant set onto a verified identity key
+    /// (`xuid:...` / `uuid:...`), merging with any existing grant and
+    /// persisting with a `.bak` copy first. The legacy entry is removed
+    /// so a name-spoofing client can no longer inherit the grants.
+    pub fn migrate_grant_identity(
+        &mut self,
+        legacy_name: &str,
+        identity_key: &str,
+    ) -> bool {
+        let legacy = legacy_name.to_lowercase();
+        let key = identity_key.to_lowercase();
+        if legacy.is_empty() || key.is_empty() || legacy == key {
+            return false;
+        }
+        let Some(nodes) = self.grants.remove(&legacy) else {
+            return false;
+        };
+        self.grants.entry(key).or_default().extend(nodes);
+        self.save_grants();
+        true
     }
 
     pub fn has_permission(&self, player: &str, node: &str, is_op: bool)
         -> bool
     {
+        self.has_permission_keys(&[player.to_string()], node, is_op)
+    }
+
+    /// Identity-aware permission check: a verified session passes its
+    /// name plus `xuid:`/`uuid:` keys, so a grant migrated to a stable
+    /// identity follows the player across renames.
+    pub fn has_permission_keys(
+        &self,
+        player_keys: &[String],
+        node: &str,
+        is_op: bool,
+    ) -> bool {
         if is_op {
             return true;
         }
-        let granted = self.grants.get(&player.to_lowercase());
         // Exact node, bare `*`, or a trailing `.*`
         // wildcard (`demo.*` covers `demo.kit` and
         // `demo.kit.sub`, never bare `demo` or the
@@ -10009,19 +10051,21 @@ impl PluginManager {
         // or the grant is a silent no-op. A `*` in any
         // other position matches nothing (fail closed;
         // grant now refuses to store such nodes).
-        let has_grant = |n: &str| granted
-            .map(|g| g.iter().any(|grant| {
-                grant == "*" || grant == n
-                    || grant.strip_suffix('*')
-                        .map(|prefix| {
-                            prefix.len() > 1
-                                && prefix.ends_with('.')
-                                && n.len() > prefix.len()
-                                && n.starts_with(prefix)
-                        })
-                        .unwrap_or(false)
-            }))
-            .unwrap_or(false);
+        let has_grant = |n: &str| player_keys.iter().any(|key| {
+            self.grants.get(&key.to_lowercase())
+                .map(|g| g.iter().any(|grant| {
+                    grant == "*" || grant == n
+                        || grant.strip_suffix('*')
+                            .map(|prefix| {
+                                prefix.len() > 1
+                                    && prefix.ends_with('.')
+                                    && n.len() > prefix.len()
+                                    && n.starts_with(prefix)
+                            })
+                            .unwrap_or(false)
+                }))
+                .unwrap_or(false)
+        });
         if has_grant(node) {
             return true;
         }
@@ -12517,7 +12561,15 @@ impl PluginManager {
                                     .unwrap_or(true)
                         }).cloned())
                 };
-                let (player, is_op) = match args.get("player") {
+                let identity_keys = |rec: &Json| -> Vec<String> {
+                    rec.get("identity_keys")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|k| {
+                            k.as_str().map(|s| s.to_lowercase())
+                        }).collect())
+                        .unwrap_or_default()
+                };
+                let (player, is_op, keys) = match args.get("player") {
                     Some(Json::String(_)) => {
                         let name = Self::host_text(
                             call, args, "player", 64, true)?;
@@ -12541,7 +12593,10 @@ impl PluginManager {
                             .and_then(|r| r.get("op"))
                             .and_then(|o| o.as_bool())
                             .unwrap_or(false);
-                        (name, is_op)
+                        let keys = rec.as_ref()
+                            .map(identity_keys)
+                            .unwrap_or_default();
+                        (name, is_op, keys)
                     }
                     Some(v @ (Json::Number(_)
                               | Json::Object(_))) => {
@@ -12589,7 +12644,8 @@ impl PluginManager {
                                 let is_op = rec.get("op")
                                     .and_then(|o| o.as_bool())
                                     .unwrap_or(false);
-                                (s(&rec, "name"), is_op)
+                                let keys = identity_keys(&rec);
+                                (s(&rec, "name"), is_op, keys)
                             }
                             None => return Err(
                                 "not_found: player (id/record \
@@ -12604,8 +12660,13 @@ impl PluginManager {
                          (name, runtime id, or record)"
                             .into()),
                 };
+                let mut lookup: Vec<String> =
+                    Vec::with_capacity(keys.len() + 1);
+                lookup.push(player.clone());
+                lookup.extend(keys);
                 Ok(json!({"result":
-                    self.has_permission(&player, &node, is_op)}))
+                    self.has_permission_keys(
+                        &lookup, &node, is_op)}))
             }
             "permissions.grant" | "permissions.revoke" => {
                 // Bounded player/node: grants persist to
@@ -22197,6 +22258,45 @@ entry = "main.py"
             assert!(call(&mut mgr, args).is_err());
         }
         assert!(mgr.drain_actions().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_grants_migrate_to_identity_with_backup() {
+        let dir = temp_dir("perm-migrate");
+        let perms = dir.join("plugins").join("permissions.json");
+        std::fs::write(&perms, r#"{"steve":["demo.kit"]}"#).unwrap();
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        assert!(mgr.has_permission("Steve", "demo.kit", false));
+        assert!(mgr.migrate_grant_identity(
+            "Steve", "xuid:2535412345678901"));
+        // Legacy name no longer authorizes a name-spoofing client.
+        assert!(!mgr.has_permission("Steve", "demo.kit", false));
+        assert!(mgr.has_permission_keys(
+            &["NewName".to_string(),
+              "xuid:2535412345678901".to_string()],
+            "demo.kit",
+            false));
+        // Snapshot-driven host call follows the verified identity key.
+        mgr.set_snapshot(
+            json!([{
+                "id": 1, "name": "NewName", "op": false,
+                "identity_keys": ["xuid:2535412345678901"],
+            }]),
+            json!({}));
+        let res = mgr.handle_host_call(
+            "demo", "player.has_permission",
+            &json!({"player": {"id": 1, "name": "NewName"},
+                    "node": "demo.kit"})).unwrap();
+        assert_eq!(res["result"], json!(true));
+        // The previous file survives as permissions.json.bak and the
+        // new file holds the migrated identity-keyed grant.
+        let bak = std::fs::read_to_string(
+            dir.join("plugins").join("permissions.json.bak")).unwrap();
+        assert!(bak.contains("\"steve\""));
+        let new_text = std::fs::read_to_string(&perms).unwrap();
+        assert!(new_text.contains("xuid:2535412345678901"));
+        assert!(!new_text.contains("\"steve\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

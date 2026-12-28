@@ -1514,6 +1514,16 @@ pub fn play_status_packet(status: i32) -> Vec<u8> {
     w.finish()
 }
 
+/// ServerToClientHandshake (0x03): signed ES384 JWT naming the
+/// server's ephemeral P-384 public key (`x5u`) and the base64
+/// 16-byte salt. Sent unencrypted; every later batch body is
+/// encrypted with the derived AES-256-CTR key + checksum.
+pub fn server_to_client_handshake_packet(jwt: &str) -> Vec<u8> {
+    let mut w = pkt(PK_SERVER_TO_CLIENT_HANDSHAKE);
+    w.string(jwt);
+    w.finish()
+}
+
 pub fn disconnect_packet(message: &str) -> Vec<u8> {
     let mut w = pkt(PK_DISCONNECT);
     w.varint(0);
@@ -7120,6 +7130,12 @@ pub struct LoginInfo {
     /// ClientData `LanguageCode`, sanitised; empty =
     /// absent/unusable.
     pub locale: String,
+    /// Raw login auth JSON (`chain`/`Certificate`/`Token`)
+    /// captured for asynchronous verification. Empty when the
+    /// login blob was malformed.
+    pub raw_auth_json: String,
+    /// Raw ClientData JWT captured for signature verification.
+    pub client_data_jwt: String,
 }
 
 pub fn uuid_to_string(u: &[u8; 16]) -> String {
@@ -7432,6 +7448,8 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
         skin: SkinClaims::default(),
         build_platform: 0,
         locale: String::new(),
+        raw_auth_json: String::new(),
+        client_data_jwt: String::new(),
     };
     let mut player_uuid: Option<[u8; 16]> = None;
     if payload.len() >= 4 {
@@ -7447,6 +7465,9 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
                     u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
                 if auth_len <= blob.len() - 4 {
                     let auth_text = String::from_utf8_lossy(&blob[4..4 + auth_len]);
+                    if !auth_text.is_empty() {
+                        info.raw_auth_json = auth_text.clone().into_owned();
+                    }
                     if let Some(auth) = parse_json(&auth_text) {
                         // Real 1.21.50 clients send {"Token": "<jwt>"};
                         // older/offline clients send {"chain": [...]}.
@@ -7518,6 +7539,9 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
                             u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
                         if cd_len <= rest.len() - 4 {
                             let cd_text = String::from_utf8_lossy(&rest[4..4 + cd_len]);
+                            if !cd_text.is_empty() {
+                                info.client_data_jwt = cd_text.clone().into_owned();
+                            }
                             if let Some(claims) = decode_jwt_claims(&cd_text) {
                                 info.skin = skin_claims_from_json(&claims);
                                 info.build_platform = info.skin.device_os;

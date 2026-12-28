@@ -383,6 +383,11 @@ pub enum Outbound {
     Batch(Vec<SharedPacket>),
     /// Turn batch compression on/off (after NetworkSettings is sent).
     SetCompression(bool),
+    /// Enable transport encryption after the unencrypted
+    /// ServerToClientHandshake batch queued ahead of this control
+    /// entry has been sent. All later batch bodies (after 0xFE)
+    /// are encrypted/checksummed; inbound batches are decrypted.
+    EnableEncryption(crate::auth::PacketCipher),
     /// Flush everything queued before this, then close the session.
     Close,
 }
@@ -619,6 +624,13 @@ pub struct Player {
     pub state: PlayerState,
     /// Authoritative inventory (mirrored into `state` on demand).
     pub inv: Inventory,
+    /// Stable identity keys (`xuid:<id>`, `uuid:<uuid>`) from a
+    /// verified authentication result, primary first. Empty for
+    /// unverified/offline sessions, which keep name-keyed access.
+    pub auth_identity_keys: Vec<String>,
+    /// True only when the login evidence was verified against a
+    /// trusted root (never set from unverified offline claims).
+    pub authenticated: bool,
     pub phase: PlayerStateKind,
     /// Multi-version session adapter, created lazily at
     /// RequestNetworkSettings once the client protocol is
@@ -1061,6 +1073,8 @@ impl Player {
                 std::sync::atomic::AtomicUsize::new(0)),
             state,
             inv,
+            auth_identity_keys: Vec::new(),
+            authenticated: false,
             phase: PlayerStateKind::Raknet,
             adapter: None,
             translated_spawn_sent: false,

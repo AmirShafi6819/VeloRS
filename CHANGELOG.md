@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Bedrock login authentication foundation: pure-Rust P-384/ES384/ECDH,
+  JWT chain verification to the trusted Mojang root, strict algorithm and
+  expiry/not-before checks, client-key binding and ClientData validation,
+  replay cache, and AES-256-CTR handshake encryption. Identity
+  (`XUID`/`UUID`/name) comes only from verified claims, and access lists,
+  bans, whitelist, ops and plugin permission grants migrate safely to
+  stable `xuid:`/`uuid:` keys with `.bak` backups. Offline mode is
+  unchanged; `online-mode=true` stays fail-closed until real-client
+  validation.
+
 ## 0.8.6 (2026-12-27)
 
 - Plugin API completed: all 223 catalog events are wired to real
