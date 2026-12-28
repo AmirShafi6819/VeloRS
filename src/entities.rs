@@ -4867,7 +4867,7 @@ fn mob_gear_nbt(enchants: &[(String, i32)], damage: i64)
     }
     velors_items::item_data::bedrock_stack_nbt_merged(
         None, enchants, None, &[], damage,
-        crate::gameplay::enchant_id,
+        crate::inventory::gameplay::enchant_id,
     )
 }
 
