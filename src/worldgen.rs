@@ -2167,6 +2167,54 @@ impl ClimateFlipShadowCounts {
     }
 }
 
+/// Compact column-indexed snapshot for `Gen::feature_snapshot`.
+/// Stores only `(col_height, top_java_name)` per `(x, z)` column in
+/// the radius box (e.g. 625 entries instead of 24,375 hashed cells
+/// for trees) and reads `overlay` directly on lookup.
+struct FeatureSnapshot<'a> {
+    overlay: &'a Overlay,
+    min_x: i32,
+    min_z: i32,
+    max_x: i32,
+    max_z: i32,
+    y_lo: i32,
+    y_hi: i32,
+    width: usize,
+    columns: Vec<(i32, &'static str)>,
+}
+
+impl<'a> FeatureSnapshot<'a> {
+    #[inline]
+    fn get(&self, &(x, y, z): &(i32, i32, i32))
+        -> Option<Option<&'static str>>
+    {
+        if x < self.min_x || x > self.max_x
+            || z < self.min_z || z > self.max_z
+            || y < self.y_lo || y > self.y_hi
+        {
+            return None;
+        }
+        if let Some(short) = overlay_short(self.overlay, x, y, z) {
+            return Some(if short == "air" {
+                None
+            } else {
+                Some(snapshot_java_name(short))
+            });
+        }
+        let idx = (x - self.min_x) as usize * self.width
+            + (z - self.min_z) as usize;
+        let &(col_height, top_java) = self.columns.get(idx)?;
+        let cell = if y > col_height {
+            if y < SEA_LEVEL { Some("water") } else { None }
+        } else if y == col_height {
+            Some(top_java)
+        } else {
+            Some("stone")
+        };
+        Some(cell)
+    }
+}
+
 pub struct Gen {
     pub seed: i64,
     /// Modular generation toggles (server.properties); default all on.
@@ -2190,6 +2238,8 @@ pub struct Gen {
     density: Arc<crate::density::DensityEngine>,
     surface_noises: Arc<SurfaceNoises>,
     density_chunks: FxHashMap<(i32, i32), Rc<crate::density::ChunkDensity>>,
+    /// FIFO insertion order for bounded eviction of `density_chunks`.
+    density_chunk_order: std::collections::VecDeque<(i32, i32)>,
     /// One Velors carving mask per chunk, shared by the
     /// underground pass and forest-rock ground lookup
     /// (`Gen::carving_mask`): whichever pass asks first
@@ -2211,6 +2261,8 @@ pub struct Gen {
     /// no adaptation-bearing piece in reach).
     beardifier_cache: FxHashMap<(i32, i32),
         Option<Arc<crate::density::Beardifier>>>,
+    /// FIFO insertion order for bounded eviction of `beardifier_cache`.
+    beardifier_cache_order: std::collections::VecDeque<(i32, i32)>,
     /// Hook-supplied authoritative beardifier for one centre
     /// chunk (`StructureOverlay::beardifier_pieces` seam);
     /// neighbours still use the worldgen collector. The
@@ -2410,9 +2462,11 @@ impl Gen {
                 crate::live48::material_extensions::vanilla_noises(seed),
                 SEA_LEVEL),
             density_chunks: FxHashMap::default(),
+            density_chunk_order: std::collections::VecDeque::new(),
             carving_mask_cache: FxHashMap::default(),
             beardifier_collection: false,
             beardifier_cache: FxHashMap::default(),
+            beardifier_cache_order: std::collections::VecDeque::new(),
             beardifier_override: None,
             biome_source:
                 crate::live48::biome_source::BedrockBiomeSource::overworld(),
@@ -2512,7 +2566,9 @@ impl Gen {
         // may serve the new one (profile_cache needs no
         // drop: its key already carries the biome).
         self.density_chunks.clear();
+        self.density_chunk_order.clear();
         self.beardifier_cache.clear();
+        self.beardifier_cache_order.clear();
         self.staged_cache.clear();
         self.biome_source.reset_previous();
         self.cave_biome_source.reset_previous();
@@ -3015,6 +3071,7 @@ impl Gen {
         }
         self.beardifier_collection = on;
         self.density_chunks.clear();
+        self.density_chunk_order.clear();
         self.column_cache.clear();
         self.profile_cache.clear();
         self.staged_cache.clear();
@@ -3055,13 +3112,18 @@ impl Gen {
         if let Some(hit) = self.beardifier_cache.get(&(cx, cz)) {
             return hit.clone();
         }
-        if self.beardifier_cache.len() > 256 {
-            self.beardifier_cache.clear();
+        while self.beardifier_cache.len() >= 256 {
+            let Some(old) = self.beardifier_cache_order.pop_front() else {
+                self.beardifier_cache.clear();
+                break;
+            };
+            self.beardifier_cache.remove(&old);
         }
         let collected =
             collect_overworld_beardifier(self.seed, cx, cz);
         self.beardifier_cache
             .insert((cx, cz), collected.clone());
+        self.beardifier_cache_order.push_back((cx, cz));
         collected
     }
 
@@ -3111,14 +3173,19 @@ impl Gen {
         if let Some(g) = self.density_chunks.get(&(cx, cz)) {
             return g.clone();
         }
-        if self.density_chunks.len() > 64 {
-            self.density_chunks.clear();
+        while self.density_chunks.len() >= 128 {
+            let Some(old) = self.density_chunk_order.pop_front() else {
+                self.density_chunks.clear();
+                break;
+            };
+            self.density_chunks.remove(&old);
         }
         let beardifier = self.beardifier_for_chunk(cx, cz);
         let grid = Rc::new(self.density
             .chunk_with_beardifier_caves(
                 cx, cz, beardifier, self.options.caves));
         self.density_chunks.insert((cx, cz), grid.clone());
+        self.density_chunk_order.push_back((cx, cz));
         grid
     }
 
@@ -5001,45 +5068,38 @@ impl Gen {
     /// `None` = air — the reader shape features.rs
     /// entries take, captured up front because the
     /// reader closure cannot borrow `&mut Gen`.
-    fn feature_snapshot(&mut self, overlay: &Overlay,
-                        origin: (i32, i32, i32), radius: i32,
-                        y_lo: i32, y_hi: i32)
-        -> FxHashMap<(i32, i32, i32), Option<&'static str>>
+    /// Compact column-indexed snapshot matching the reader
+    /// shape features.rs entries take, without allocating a
+    /// full 3D `FxHashMap` per tree/feature call (e.g. 625
+    /// column entries instead of 24,375 hashed cells for a
+    /// tree snapshot).
+    fn feature_snapshot<'a>(&mut self, overlay: &'a Overlay,
+                            origin: (i32, i32, i32), radius: i32,
+                            y_lo: i32, y_hi: i32)
+        -> FeatureSnapshot<'a>
     {
-        let mut cells = FxHashMap::default();
-        // Exact box size, so the map never rehashes
-        // mid-fill (tree snapshots are ~24k cells).
         let width = (radius as i64 * 2 + 1).max(0) as usize;
-        let height =
-            (y_hi as i64 - y_lo as i64 + 1).max(0) as usize;
-        cells.reserve(
-            width.saturating_mul(width).saturating_mul(height));
+        let mut columns = Vec::with_capacity(width.saturating_mul(width));
         for x in origin.0 - radius..=origin.0 + radius {
             for z in origin.2 - radius..=origin.2 + radius {
                 let col = self.column_at(x, z);
                 let top = self.surface_profile(x, z, col).0;
-                for y in y_lo..=y_hi {
-                    let name = if let Some(short) =
-                        overlay_short(overlay, x, y, z) {
-                        if short == "air" {
-                            None
-                        } else {
-                            Some(snapshot_java_name(short))
-                        }
-                    } else if y > col.height {
-                        if y < SEA_LEVEL { Some("water") } else { None }
-                    } else if y == col.height {
-                        Some(snapshot_java_name(
-                            top.strip_prefix("minecraft:")
-                                .unwrap_or(top)))
-                    } else {
-                        Some("stone")
-                    };
-                    cells.insert((x, y, z), name);
-                }
+                let top_java = snapshot_java_name(
+                    top.strip_prefix("minecraft:").unwrap_or(top));
+                columns.push((col.height, top_java));
             }
         }
-        cells
+        FeatureSnapshot {
+            overlay,
+            min_x: origin.0 - radius,
+            min_z: origin.2 - radius,
+            max_x: origin.0 + radius,
+            max_z: origin.2 + radius,
+            y_lo,
+            y_hi,
+            width,
+            columns,
+        }
     }
 
     /// Stamp a Velors feature outcome's final cells
@@ -5203,7 +5263,7 @@ impl Gen {
             crate::live48::simple_block::velors_simple_block_cells(
                 java_name, false, origin, &mut frng,
                 |bx, by, bz| snap.get(&(bx, by, bz))
-                    .copied().flatten());
+                    .flatten());
         self.stamp_feature_outcome(overlay, bounds, outcome);
     }
 }
@@ -12497,7 +12557,7 @@ impl Gen {
             rng.next_u32() as i64);
         match crate::features::velors_tree_stamp_cells(
             kind, origin, &mut frng,
-            |bx, by, bz| snap.get(&(bx, by, bz)).copied().flatten())
+            |bx, by, bz| snap.get(&(bx, by, bz)).flatten())
         {
             Some(Ok((stamp, cells))) => {
                 if stamp.skipped_unknown > 0 {
@@ -13227,7 +13287,7 @@ impl Gen {
                     crate::features::velors_huge_mushroom_cells(
                         rng.random() < 0.5, origin, &mut frng,
                         |bx, by, bz| snap.get(&(bx, by, bz))
-                            .copied().flatten());
+                            .flatten());
                 self.stamp_feature_outcome(overlay, bounds, outcome);
             }
         }
@@ -14963,7 +15023,7 @@ impl Gen {
                 crate::live48::block_column::cactus_cells(
                     origin, &mut frng,
                     |bx, by, bz| snap.get(&(bx, by, bz))
-                        .copied().flatten())
+                        .flatten())
                 .and_then(crate::live48::block_column::
                     remap_preset_cells);
             self.stamp_feature_outcome(
@@ -15208,7 +15268,7 @@ impl Gen {
                     &mut frng,
                     |bx, by, bz| snap
                         .get(&(bx, by, bz))
-                        .copied().flatten());
+                        .flatten());
             self.stamp_feature_outcome(
                 overlay, bounds, outcome);
         }
@@ -15355,7 +15415,7 @@ impl Gen {
                     origin, SEA_LEVEL, &mut frng,
                     |bx, by, bz| snap
                         .get(&(bx, by, bz))
-                        .copied().flatten())
+                        .flatten())
                 .and_then(crate::live48::block_column::
                     remap_preset_cells);
             self.stamp_feature_outcome(
@@ -15873,7 +15933,7 @@ impl Gen {
                                 Some("stone")
                             } else {
                                 snap.get(&(bx, by, bz))
-                                    .copied().flatten()
+                                    .flatten()
                             }
                         })
                     .and_then(crate::live48::block_column::
@@ -17425,9 +17485,23 @@ impl Gen {
             _ => false,
         };
         if !same_override {
-            self.density_chunks.clear();
-            self.column_cache.clear();
-            self.profile_cache.clear();
+            let old_chunk = self.beardifier_override
+                .as_ref().map(|(c, _, _)| *c);
+            let new_chunk = new_override
+                .as_ref().map(|(c, _, _)| *c);
+            for chunk in [old_chunk, new_chunk].into_iter().flatten() {
+                self.density_chunks.remove(&chunk);
+            }
+            if old_chunk.is_some() || new_chunk.is_some() {
+                let is_affected = |x: i32, z: i32| {
+                    let c = (x.div_euclid(16), z.div_euclid(16));
+                    Some(c) == old_chunk || Some(c) == new_chunk
+                };
+                self.column_cache
+                    .retain(|&(x, z), _| !is_affected(x, z));
+                self.profile_cache
+                    .retain(|&(x, z, _, _), _| !is_affected(x, z));
+            }
         }
         self.beardifier_override = new_override;
     }
@@ -24923,7 +24997,7 @@ mod tests {
                    "overlay itself keeps the Bedrock name");
         let feature_snap = canopy_gen.feature_snapshot(
             &canopy, (0, 100, 0), 0, 100, 100);
-        assert_eq!(feature_snap.get(&(0, 100, 0)).copied(),
+        assert_eq!(feature_snap.get(&(0, 100, 0)),
                    Some(Some("flowering_azalea_leaves")));
         // Floor scan finds the pocket floor, ceiling
         // scan its ceiling, both only in lush biome.
