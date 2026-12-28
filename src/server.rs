@@ -33845,9 +33845,10 @@ impl Game {
     /// Drop a block container's contents (explosion, setblock
     /// destroy, anvil breaking, support removal): viewers are
     /// closed, contents spill as item entities, stored furnace XP
-    /// pops out as orbs. Shulker/ender contents stay stored
-    /// (containers::break_block). Returns true if a container
-    /// entity existed at the position.
+    /// pops out as orbs. Shulker boxes drop as their item with
+    /// contents and custom name preserved (`break_shulker_box`);
+    /// ender chest contents stay per-player (`break_block`).
+    /// Returns true if a container entity existed at the position.
     fn drop_container_contents(
         &mut self,
         pos: BlockPos,
@@ -33871,6 +33872,30 @@ impl Game {
             self.world.block_name(pos.0, pos.1, pos.2, dim);
         let removal = velors_world::level::removal::
             bedrock_pre_remove(&old_name);
+        let old_kind = self.containers.get(&cpos).map(|e| e.kind);
+        if old_kind == Some(ContainerKind::ShulkerBox) {
+            let item_name = if old_name.contains("shulker_box") {
+                old_name.as_str()
+            } else {
+                "minecraft:shulker_box"
+            };
+            let Some((stack, encoded)) =
+                self.containers.break_shulker_box(&cpos, item_name)
+            else {
+                return false;
+            };
+            self.container_side.retain(|(_, p, _), _| *p != cpos);
+            let (item, side_tree) =
+                Self::cstack_to_item_fresh(&stack);
+            self.register_dropped_side(&item, &side_tree);
+            self.shulker_contents.insert(item.stack_id, encoded);
+            self.spawn_item_entity(
+                item,
+                [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5,
+                 pos.2 as f64 + 0.5],
+                [0.0, 0.15, 0.0], 10, dim);
+            return true;
+        }
         let Some((entity, _drops)) =
             self.containers.break_block(&cpos)
         else {
@@ -43146,13 +43171,22 @@ impl Game {
                         Self::item_to_cstack_with_side(
                             held, Some(&tree))
                     });
-                    if let Some(e) = self.containers.get_mut(&cpos) {
-                        match &box_stack {
+                    let applied = match self.containers.get_mut(&cpos) {
+                        Some(e) => match &box_stack {
                             Some(stack) => e.apply_shulker_drop(
                                 &encoded, stack),
                             None => e.apply_shulker_contents(
                                 &encoded),
-                        };
+                        },
+                        None => false,
+                    };
+                    if !applied {
+                        self.shulker_contents.insert(
+                            held_stack_id, encoded);
+                        log_line(format!(
+                            "warning: shulker contents kept \
+                             (apply failed at {:?}, stack_id={})",
+                            cpos, held_stack_id));
                     }
                 } else if let Some(held) = &held_item {
                     // Renamed box with no captured contents
@@ -55126,22 +55160,32 @@ impl Game {
             dedupe_vault_entries(&mut self.vaults);
         }
         let now = self.total_ticks as i64;
-        // Vault ejection: one stack/sec upward.
-        for vi in 0..self.vaults.len() {
-            if let Some((name, count, meta)) =
-                self.vaults[vi].tick_eject(now)
-            {
-                let pos = self.vaults[vi].pos;
-                self.spawn_item_entity(
-                    ItemStack::new(name, count, meta as u32),
-                    [pos.0 as f64 + 0.5, pos.1 as f64 + 1.2,
-                     pos.2 as f64 + 0.5],
-                    [0.0, 0.25, 0.0], 10, 0);
-                self.broadcast(play_sound_packet(
-                    "block.vault.eject_item",
-                    (pos.0 as f32 + 0.5, pos.1 as f32 + 0.5,
-                     pos.2 as f32 + 0.5), 1.0, 1.0), None, Some(0));
+        // Vault ejection: one stack/sec upward, through
+        // containers::vault_tick_eject_all so enchant and
+        // durability intents survive as side data.
+        let seed = self.world.seed as i64;
+        for eject in containers::vault_tick_eject_all(
+            &mut self.vaults, now, seed)
+        {
+            if let Some(reason) = eject.unmaterialised {
+                log_line(format!(
+                    "warning: vault eject at {:?} \
+                     unmaterialised ({})",
+                    eject.pos, reason));
             }
+            let pos = eject.pos;
+            let (item, side_tree) =
+                Self::cstack_to_item_fresh(&eject.stack);
+            self.register_dropped_side(&item, &side_tree);
+            self.spawn_item_entity(
+                item,
+                [pos.0 as f64 + 0.5, pos.1 as f64 + 1.2,
+                 pos.2 as f64 + 0.5],
+                [0.0, 0.25, 0.0], 10, 0);
+            self.broadcast(play_sound_packet(
+                "block.vault.eject_item",
+                (pos.0 as f32 + 0.5, pos.1 as f32 + 0.5,
+                 pos.2 as f32 + 0.5), 1.0, 1.0), None, Some(0));
         }
         if self.trial_spawners.is_empty() {
             return;
