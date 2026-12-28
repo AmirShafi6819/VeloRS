@@ -181,7 +181,8 @@ impl ResourcePackManager {
             ));
         }
 
-        let mut packs = Vec::with_capacity(entries.len());
+        let mut packs: Vec<ResourcePack> =
+            Vec::with_capacity(entries.len());
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         let mut seen_uuids: HashMap<[u8; 16], usize> = HashMap::new();
         let mut total_bytes = 0usize;
